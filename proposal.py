@@ -79,7 +79,12 @@ _WS = re.compile(r"\s+")
 
 
 def _line(v, cap):
-    return _WS.sub(" ", str(v if v is not None else "")).strip()[:cap]
+    t = _WS.sub(" ", str(v if v is not None else "")).strip()
+    if len(t) <= cap:
+        return t
+    cut = t[:cap + 1]                                 # 6.7: never inside a word ("College of Healt")
+    k = max(cut.rfind(" "), cut.rfind("\u00a0"))
+    return (cut[:k] if k >= cap * 0.6 else t[:cap]).rstrip(" ,;:\u2013\u2014-")
 
 
 def _lines(v, n, cap):
@@ -94,9 +99,14 @@ def _lines(v, n, cap):
     return out
 
 
-def _sentence(t):
-    """A statement as a sentence: a capital first, one full stop last (a question keeps its mark)."""
-    t = _line(t, 400).strip(" .;")
+def _sentence(t, cap=400):
+    """A statement as a sentence: a capital first, one full stop last (a question keeps its mark). 6.7: one too long ends at its
+    last full sentence inside the room, or on a word, never inside one."""
+    t = _WS.sub(" ", str(t if t is not None else "")).strip()
+    if len(t) > cap:
+        ends = [m.end() for m in re.finditer(r"[.!?](?=\s)", t[:cap + 1])]
+        t = t[:ends[-1]] if ends and ends[-1] >= cap * 0.5 else _line(t, cap)
+    t = t.strip(" .;")
     if not t:
         return ""
     t = t[0].upper() + t[1:]
@@ -124,10 +134,10 @@ def clean_plan(raw):
     raw = raw if isinstance(raw, dict) else {}
     p = {
         "title": _line(raw.get("title"), 300).strip(" ."),
-        "general": _sentence(raw.get("general")),
-        "specific": [_sentence(x) for x in _lines(raw.get("specific"), MAX_OBJECTIVES, 300)],
-        "questions": [_line(x, 300) for x in _lines(raw.get("questions"), MAX_OBJECTIVES, 300)],
-        "gap": _sentence(raw.get("gap")),
+        "general": _sentence(raw.get("general"), 600),
+        "specific": [_sentence(x) for x in _lines(raw.get("specific"), MAX_OBJECTIVES, 400)],
+        "questions": [_line(x, 400) for x in _lines(raw.get("questions"), MAX_OBJECTIVES, 400)],
+        "gap": _sentence(raw.get("gap"), 900),
         "design": raw.get("design") if raw.get("design") in DESIGNS else "",
         "design_other": _line(raw.get("design_other"), 120),
         "setting": _line(raw.get("setting"), 200).strip(" ."),
@@ -844,7 +854,8 @@ def ch1_plan_prompt(plan):
     d = DEPTHS[plan.get("depth") or "standard"]
     two = "two paragraphs" if d["words"] >= 6000 else "one paragraph"
     return ("You are writing part of CHAPTER ONE of a research proposal. " + PLAN_RULES + "\n\nWrite these four sections, each after "
-            "its marker on a line of its own, in this order:\n"
+            "its marker on a line of its own, in this order (write the marker only, never the section's number or heading: they are "
+            "added for you):\n"
             "⟦significance⟧ Significance of the Study (" + two + ", 90 to 130 words each): what evidence the study will provide, "
             "and who can use its findings and how (educators, practitioners, managers, policy makers, the institution, later "
             "researchers: only those that fit the plan).\n"
@@ -870,7 +881,8 @@ CH3_HEADS = (("intro", "3.0", "Introduction"), ("design", "3.1", "Study Design")
 def ch3_prompt(plan, sample):
     qual = plan.get("design") in QUALITATIVE
     return ("You are writing CHAPTER THREE (METHODOLOGY) of a research proposal. " + PLAN_RULES + "\n\nWrite these sections, each after "
-            "its marker on a line of its own, in this order (the Sample Size section is written separately: do not write it):\n"
+            "its marker on a line of its own, in this order (write the marker only, never the section's number or heading: they are "
+            "added for you; the Sample Size section is written separately: do not write it):\n"
             "⟦intro⟧ Introduction (one paragraph, 70 to 100 words): what the chapter presents, in the order of its sections.\n"
             "⟦design⟧ Study Design (one paragraph, 90 to 130 words): the design in THE PLAN and why it suits these objectives.\n"
             "⟦setting⟧ Study Setting (one paragraph, 60 to 110 words): where the study will be done, only as THE PLAN names it; "
@@ -921,7 +933,8 @@ def outline_prompt(plan):
 
 def abstract_prompt(plan, sample):
     return ("You are writing the ABSTRACT of a research proposal from what has already been written and agreed. Write four "
-            "labelled parts, each after its marker on a line of its own:\n"
+            "labelled parts, each after its marker on a line of its own (the marker only, never a label such as 'Introduction:': the "
+            "labels are added for you):\n"
             "⟦introduction⟧ two or three sentences on the problem, drawn ONLY from CHAPTER ONE below (reword it; add nothing; "
             "no citations and no figures);\n"
             "⟦aim⟧ one or two sentences giving the aim and what the objectives cover, from THE PLAN;\n"
@@ -1436,15 +1449,75 @@ def objectives_sections(plan):
             {"number": "1.2.3", "heading": "Research Questions", "level": 3, "text": "The study will answer the following questions:\n\n" + ques, "kind": "plan"}]
 
 
-def split_marked(text, keys):
-    """{key: text} from what the AI wrote after each ⟦key⟧ marker."""
+def split_marked(text, keys, heads=None):
+    """{key: text} from what the AI wrote after each ⟦key⟧ marker. 6.7: without a heading it wrote after the marker anyway (the
+    section's own, from heads {key: [headings]} or KEY_HEADS, or its chapter's title): the app and the Word file add it."""
     out = {}
     parts_ = re.split(r"⟦\s*([a-z0-9_]+)\s*⟧", str(text or ""))
     for i in range(1, len(parts_) - 1, 2):
         k = parts_[i].strip().lower()
         if k in keys and k not in out:
-            out[k] = re.sub(r"\n{3,}", "\n\n", parts_[i + 1]).strip()
+            body = re.sub(r"\n{3,}", "\n\n", parts_[i + 1]).strip()
+            h = (heads or {}).get(k) or KEY_HEADS.get(k)
+            out[k] = unhead(body, h) if h else body
     return out
+
+
+# 6.7: the headings a section's words may start with when the AI writes them after its marker (the app and the Word file write
+# each section's number and heading themselves, so the heading stood twice: "1.3 Significance of the Study", then
+# "Significance of the Study")
+KEY_HEADS = {"background": ["Background of the Study", "Background to the Study", "Background"],
+             "problem": ["Problem Statement", "Statement of the Problem"],
+             "significance": ["Significance of the Study"], "scope": ["Scope of the Study"],
+             "limitations": ["Limitations of the Study"], "organisation": ["Organisation of the Study", "Organization of the Study"],
+             "intro": ["Introduction"], "summary": ["Summary of the Literature", "Summary of the Literature Review", "Summary of Literature", "Summary"],
+             "introduction": ["Introduction"], "aim": ["Aim and Objectives", "Aims and Objectives", "Aim/Objectives", "Aim", "Aims", "Objectives", "Purpose"],
+             "methodology": ["Methodology", "Methods", "Method"], "analysis": ["Data Analysis", "Analysis"], "keywords": ["Keywords", "Key words"]}
+KEY_HEADS.update({k: [h] for k, _n, h in CH3_HEADS if k not in KEY_HEADS})
+_UH_CHAPTER = re.compile(r"^(?:chapter\s+(?:one|two|three|four|five|[1-5])\b.*|introduction|literature\s+review|"
+                         r"review\s+of\s+(?:the\s+)?(?:related\s+)?literature|(?:research\s+)?methodology|research\s+proposal)$", re.I)
+
+
+def _uh_norm(t):
+    """A line as a heading reads, to compare: no marks, no number before it, no colon or stop after it."""
+    t = re.sub(r"[*_#`]+", "", str(t or ""))
+    t = re.sub(r"^\s*(?:section\s+)?\d+(?:\.\d+)*\.?\s*[:.)\-\u2013\u2014]?\s*", "", t, flags=re.I)
+    t = re.sub(r"[\s:.\-\u2013\u2014]+$", "", t).replace("&", "and")
+    return re.sub(r"\s+", " ", t).strip().lower()
+
+
+def unhead(text, heads):
+    """6.7: a section's words without what only repeats its heading: a first line that is the heading ("Significance of the
+    Study", "1.3 Significance of the Study:", "**Scope of the Study**") or its chapter's title ("CHAPTER ONE", "INTRODUCTION"),
+    and a heading run into the first sentence ("Scope of the Study: The study will…"). The words themselves never change; a
+    section that was nothing but its heading is left empty (it is asked for again)."""
+    t = str(text or "")
+    hs = [h for h in (heads if isinstance(heads, (list, tuple)) else [heads]) if h]
+    want = {_uh_norm(h) for h in hs} - {""}
+    if not want:
+        return t.strip()
+    for _ in range(4):
+        t = t.lstrip("\n \t")
+        m = re.match(r"([^\n]{1,160})(?:\n|$)", t)
+        if not m:
+            break
+        n = _uh_norm(m.group(1))
+        if n and (n in want or _UH_CHAPTER.match(n)):
+            t = t[m.end():]
+            continue
+        break
+    t = t.lstrip("\n \t")
+    for h in sorted(hs, key=len, reverse=True):
+        words = [re.escape(w) for w in re.sub(r"[/&]", " ", h).split() if w]
+        if not words:
+            continue
+        rx = (r"(?:[*_#]+[ \t]*)?(?:\d+(?:\.\d+)*\.?[ \t]+)?" + r"(?:[ \t]*(?:/|&|and)?[ \t]*)".join(words)
+              + r"[ \t]*(?:[*_]+[ \t]*)?(?::[ \t]*|\.[ \t]+(?=[A-Z])|[ \t]+[\u2013\u2014][ \t]+)")
+        m = re.match(rx, t, re.I)
+        if m and t[m.end():].strip():
+            t = t[m.end():]
+            break
+    return t.strip()
 
 
 def today_words():

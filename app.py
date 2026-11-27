@@ -2769,13 +2769,55 @@ def _clean_text_field(s):
     return _fix_mojibake(s)
 
 
-def _title_case_name(s):
+def _title_case_name(s, tr=None):
+    # 6.7: a Turkish name keeps its letters ("YILMAZ" in "İbrahim YILMAZ" is "Yılmaz", "İBRAHİM" is "İbrahim"); "İ" elsewhere
+    # becomes "i", never "i" and a loose dot
+    if tr is None:
+        tr = bool(re.search(r"[İıŞşĞğ]", s))
+
+    def low_of(w):
+        return (w.replace("I", "ı").replace("İ", "i") if tr else w.replace("İ", "i")).lower()
+
+    def up(c):
+        return "İ" if (tr and c == "i") else c.upper()
+
     def one(w):
-        low = w.lower()
+        low = low_of(w)
         if low in _NAME_PARTICLES:
             return low
-        return "-".join("'".join(x[:1].upper() + x[1:] for x in part.split("'")) for part in low.split("-"))
+        return "-".join("'".join((up(x[:1]) + x[1:]) if x else x for x in part.split("'")) for part in low.split("-"))
     return " ".join(one(w) for w in s.split())
+
+
+def _v67_caps_name(s):
+    """6.7: a name whose surname a publisher deposited in capitals ("Kofi OSEI", "OSEI Kofi A.", "İbrahim YILMAZ", "Maria DE
+    SOUZA"), written as a name is ("Kofi Osei"; "Osei, Kofi A." when the surname comes first). Initials ("KA"), a suffix
+    ("III") and two-letter words are left as they are."""
+    toks = s.split(" ")
+
+    def caps(w):
+        L = [c for c in w if c.isalpha()]
+        return len(L) >= 3 and all(c.isupper() for c in L) and not re.fullmatch(r"[IVX]{2,4}\.?", w)
+    idx = [i for i, w in enumerate(toks) if caps(w)]
+    mixed = [i for i, w in enumerate(toks) if any(c.islower() for c in w) and w.lower().strip(".") not in _NAME_PARTICLES]
+    if not idx or not mixed or any(toks[i].strip(".,;") in _SC_ACRO for i in idx):
+        return s                                      # ("UNICEF Ghana": a group, not a surname in capitals)
+    tr = bool(re.search(r"[İıŞşĞğ]", s))
+    fixed = [_title_case_name(w, tr) if i in idx else w for i, w in enumerate(toks)]
+    for k, w in enumerate(toks):
+        if k not in idx and w.isupper() and w.lower() in _NAME_PARTICLES and k + 1 in idx:
+            fixed[k] = w.lower()                      # ("DE SOUZA" -> "de Souza")
+    if "," not in s:
+        lead = 0
+        while lead < len(toks) and toks[lead].lower().strip(".") in _NAME_PARTICLES:
+            lead += 1
+        run = lead
+        while run < len(toks) and run in idx:
+            run += 1
+        if run > lead and idx[0] == lead and run < len(toks) and all(i >= run for i in mixed):
+            fixed[:lead] = [w.lower() for w in fixed[:lead]]
+            return " ".join(fixed[:run]) + ", " + " ".join(fixed[run:])
+    return " ".join(fixed)
 
 
 def _clean_author(a):
@@ -2793,10 +2835,14 @@ def _clean_author(a):
         return None
     # PubMed's way, surname first and initials after: "Mensah KA" -> "Mensah, K. A.", "van den Berg J" -> "van den Berg, J."
     m = re.fullmatch(r"((?:[a-z\u00e0-\u00ff]{1,5}\s){0,3}[A-Z\u00C0-\u00DE][\w'\u2019\-]+(?:\s[A-Z\u00C0-\u00DE][\w'\u2019\-]+)?)\s([A-Z]{1,3})", s)
-    if m and not m.group(1).isupper():
+    if m and not m.group(1).isupper() and m.group(2) not in ("II", "III"):     # 6.7: "John SMITH III" is a suffix, not I. I. I.
         s = m.group(1) + ", " + " ".join(c + "." for c in m.group(2))
-    elif s.isupper() and len(re.sub(r"[^A-Z]", "", s)) > 3 and not _ORG_WORDS.search(s.title()):
+    elif re.fullmatch(r"([^\W\d_][^\W\d_'’\-]+(?:[ \-][^\W\d_][^\W\d_'’\-]+)?) ([A-Z])", s) and s.isupper() and len(s) > 4:
+        s = _title_case_name(s[:-2]) + ", " + s[-1] + "."                               # 6.7: "MENSAH K" -> "Mensah, K."
+    elif s.isupper() and len(re.sub(r"[^A-ZÀ-ÞĀ-Ž]", "", s)) > 3 and not _ORG_WORDS.search(s.title()):
         s = _title_case_name(s)                                                         # "KOFI MENSAH" -> "Kofi Mensah"
+    elif not _ORG_WORDS.search(s):
+        s = _v67_caps_name(s)                                                           # 6.7: "Kofi OSEI" -> "Kofi Osei"
     letters = [c for c in s if c.isalpha()]
     if len(letters) < 2:
         return None                                                                     # "A*", "-", "A."
@@ -3467,10 +3513,27 @@ def _title_case(t):
     return " ".join(out)
 
 
-def _tidy_title(t):
+# 6.7 (the owner's proposal of 27 Nov 2026: "O072a Association between…"): the number a conference gave an abstract or a
+# poster in its programme, which some indexes print in front of the title. Only shapes no word or name has: a number with a
+# letter after it ("O072a"), a code with a dash or a dot between numbers ("PS1-04", "S12.3"), letters, a dash and three or four
+# figures ("OP-045"), "Abstract 123:"; letters with three figures ("P123") only when the paper is in an abstract book or a
+# conference. "HIV-1", "COVID-19", "K-12", "SF-36", "B12" and "H1N1" are never touched.
+_TT_CODE = re.compile(r"^(?:(?i:abstract|poster|paper|oral|presentation)\s*(?i:no\.?\s*|number\s*)?#?\s*[A-Z]{0,3}[-.]?\d{1,4}[a-z]?|"
+                      r"#\d{1,4}[a-z]?|[A-Z]{1,4}[-.]?\d{2,4}[a-z]|[A-Z]{2,4}-\d{3,4}|[A-Z]{1,3}\d{1,2}[-.]\d{1,3})"
+                      r"\s*[:.–—-]?\s+(?=[A-ZÀ-Þ\"“‘'(])")
+_TT_CODE_BOOK = re.compile(r"^[A-Z]{1,3}\d{3,4}\s*[:.–—-]?\s+(?=[A-ZÀ-Þ\"“‘'(])")
+_TT_BOOK_VENUE = re.compile(r"\b(?:abstracts?|supplement|suppl|congress|conference|proceedings|meeting|symposium|poster|summit|"
+                            r"convention)\b", re.I)
+
+
+def _tidy_title(t, venue=""):
     """A title as published, minus the "Effects Of Peer Tutoring On" quirk of some indexes: a small word inside a title
-    that capitalises every word is lower-cased (safe: no proper name is changed)."""
+    that capitalises every word is lower-cased (safe: no proper name is changed); 6.7: and minus an abstract's number in a
+    conference programme ("O072a Association between…")."""
     t = re.sub(r"\s+", " ", str(t or "")).strip().rstrip(".")
+    m = _TT_CODE.match(t) or (_TT_CODE_BOOK.match(t) if _TT_BOOK_VENUE.search(str(venue or "")) else None)
+    if m and len(t) - m.end() >= 12:
+        t = t[m.end():]
     words = t.split(" ")
     caps = [w for w in words if len(w) > 3 and w[:1].isalpha()]
     if caps and sum(1 for w in caps if w[:1].isupper()) >= 0.8 * len(caps):
@@ -3508,9 +3571,32 @@ def _sc_forms(text):
     return forms
 
 
-def _sentence_case(title, evidence="", subtitle="cap"):
+# 6.7 (the owner's proposal of 27 Nov 2026: titles came out half in capitals, "Social media use and sleep Quality among Nursing
+# students…"): a word the paper's own abstract doesn't have is written as the other papers of the list write it (only small:
+# small; with a capital anywhere: as the title gives it); a country, a region or a city of the server's list keeps its capital.
+# And a title is never left half and half: where a word that nothing shows to be a word or a name would keep its capital beside
+# words written small, the title stays as given (its small words small), since a name is never lowered by a guess (round 51).
+# A title already near sentence case loses only the capitals the papers write only small.
+_SC_PLACES = []
+
+
+def _sc_places():
+    """6.7: the server's countries, regions and cities (the list of _PLACES_RX) found anywhere in a text."""
+    if not _SC_PLACES:
+        p = _PLACES_RX.pattern
+        _SC_PLACES.append(re.compile((p[:-1] if p.endswith("$") else p) + r"(?![a-z'])"))
+    return _SC_PLACES[0]
+
+
+def _sc_pool(sources):
+    """6.7: how a list's papers write each word (their abstracts and what was read of them), for _sentence_case."""
+    return _sc_forms(" ".join(_sc_evidence(x) for x in sources or [] if isinstance(x, dict))[:300000])
+
+
+def _sentence_case(title, evidence="", subtitle="cap", pool=None):
     """The title in sentence case, as far as the paper's own words show which words are names (see above). subtitle: what
-    a subtitle's first word is: "cap" (APA), "low" (Cite Them Right, Vancouver: like any word), "keep" (IEEE: as given)."""
+    a subtitle's first word is: "cap" (APA), "low" (Cite Them Right, Vancouver: like any word), "keep" (IEEE: as given).
+    pool: _sc_pool of the list it is in (6.7)."""
     t = str(title or "")
     letters = [c for c in t if c.isalpha()]
     if len(letters) < 4:
@@ -3518,10 +3604,16 @@ def _sentence_case(title, evidence="", subtitle="cap"):
     allcaps = sum(1 for c in letters if c.isupper()) > 0.85 * len(letters)
     words = list(_SC_WORD.finditer(t))
     big = [m.group(0) for m in words if len(m.group(0)) > 3]
-    if not allcaps and (not big or sum(1 for w in big if w[:1].isupper()) < 0.6 * len(big)):
+    light = not allcaps and (not big or sum(1 for w in big if w[:1].isupper()) < 0.6 * len(big))
+    if light and not pool:
         return t                                  # (already in sentence case, near enough: as given)
     forms = _sc_forms(evidence)
     ev = str(evidence or "")
+    try:                                          # 6.7: a place named in it keeps its capitals
+        spans = [(m.start(), m.end()) for m in _sc_places().finditer(t.lower()) if len(m.group(0).strip(" ,;:.()-'")) >= 4]
+    except Exception:
+        spans = []
+    seen = {"unknown": False, "lowered": False}
 
     def word(w, prev, nxt):
         if re.search(r"\d", w) or (not allcaps and re.search(r"[a-zß-ÿ][A-ZÀ-Þ]", w)):
@@ -3530,9 +3622,16 @@ def _sentence_case(title, evidence="", subtitle="cap"):
             return w                              # (an acronym)
         key = w.lower()
         f = forms.get(key, set())
+        mine = bool(f)
+        if not f and pool:
+            f = pool.get(key, set())              # 6.7: not in its own abstract: as the list's other papers write it
         low = any(x == key for x in f)
         acro = any(x.isupper() and len(x) > 1 for x in f)
         cap = sorted(x for x in f if x[:1].isupper() and not x.isupper())
+        if light:                                 # 6.7: near sentence case: only a word the papers write only small goes small
+            return key if (((low and not cap and not acro) or (key in _SC_SMALL and not cap and not acro)) and w[1:].islower()) else w
+        if not mine and f and (cap or acro):
+            return w                              # 6.7: the other papers write it with a capital somewhere: as the title gives it
         if cap and not low:
             return cap[0]                         # (a name: Kumasi, Ghana, Saharan)
         if acro and not low:
@@ -3545,23 +3644,38 @@ def _sentence_case(title, evidence="", subtitle="cap"):
             return key
         if low or key in _SC_SMALL or allcaps:
             return key
+        if w[:1].isupper():
+            seen["unknown"] = True                # 6.7: nothing shows whether it is a word or a name
         return w                                  # (not in the abstract: as the title gives it)
 
-    out, pos, prev = [], 0, ""
-    for i, m in enumerate(words):
-        w, before = m.group(0), t[pos:m.start()]
-        nxt = words[i + 1].group(0) if i + 1 < len(words) else ""
-        sub = i > 0 and bool(re.search(r"[:?!]|\s[—–]\s", before))
-        if i == 0 or (sub and subtitle == "cap"):
-            new = word(w, prev, nxt) if allcaps else w
-            new = new[:1].upper() + new[1:]
-        elif sub and subtitle == "keep":
-            new = word(w, prev, nxt) if allcaps else w
-        else:
-            new = word(w, prev, nxt)
-        out.append(before + new)
-        pos, prev = m.end(), new
-    return "".join(out) + t[pos:]
+    def build(small_only):
+        out, pos, prev = [], 0, ""
+        for i, m in enumerate(words):
+            w, before = m.group(0), t[pos:m.start()]
+            nxt = words[i + 1].group(0) if i + 1 < len(words) else ""
+            sub = i > 0 and bool(re.search(r"[:?!]|\s[—–]\s", before))
+            if i == 0 or (sub and subtitle == "cap"):
+                new = word(w, prev, nxt) if allcaps else w
+                new = new[:1].upper() + new[1:]
+            elif sub and subtitle == "keep":
+                new = word(w, prev, nxt) if allcaps else w
+            elif not light and any(a <= m.start() and m.end() <= b for a, b in spans):
+                new = "-".join(x[:1].upper() + x[1:].lower() for x in w.split("-")) if allcaps else w     # (6.7: a place)
+            elif small_only:
+                k = w.lower()
+                new = k if (k in _SC_SMALL and w[:1].isupper() and w[1:].islower()) else w
+            else:
+                new = word(w, prev, nxt)
+                if new != w and w[:1].isupper() and new[:1].islower() and w.lower() not in _SC_SMALL:
+                    seen["lowered"] = True
+            out.append(before + new)
+            pos, prev = m.end(), new
+        return "".join(out) + t[pos:]
+
+    got = build(False)
+    if seen["unknown"] and seen["lowered"] and not allcaps and not light:
+        return build(True)                        # 6.7: never half and half: as given, its small words small
+    return got
 
 
 def _sc_evidence(s):
@@ -3741,7 +3855,7 @@ def enrich_sources(sources, style="apa"):
     for s in sources or []:
         e = dict(s)
         e["_names"] = [a for a in (_name_parts(x) for x in (s.get("authors") or [])) if a]
-        e["_title"] = _tidy_title(s.get("title") or "")
+        e["_title"] = _tidy_title(s.get("title") or "", s.get("venue"))
         e["_year"] = str(s.get("year")) if s.get("year") else ""
         out.append(e)
     # the in-text names, before telling works apart
@@ -3790,13 +3904,14 @@ def enrich_sources(sources, style="apa"):
                                   _sort_title(e["_title"])))
             for i, e in enumerate(g):
                 e["_letter"] = "abcdefghijklmnopqrstuvwxyz"[i] if i < 26 else str(i)
+    pool = _sc_pool(out) if style in ("apa", "harvard") else None      # 6.7: the list's papers' own words
     for e in out:
         L = e.get("_letter", "")
         yd = (e["_year"] + L) if e["_year"] else (_no_date(style) + ("-" + L if L and style != "harvard" else (L if L else "")))
         e["year_display"] = yd
         title, venue = e["_title"], str(e.get("venue") or "").strip()
         if style in ("apa", "harvard"):                  # 6.6, round 51: sentence case (APA 6.17, Cite Them Right)
-            title = _sentence_case(title, _sc_evidence(e), "cap" if style == "apa" else "low")
+            title = _sentence_case(title, _sc_evidence(e), "cap" if style == "apa" else "low", pool)
         vol, iss, pages = _biblio_parts(e)
         pre = " [Preprint]" if e.get("preprint") else ""
         doi_url = f"https://doi.org/{e['doi']}" if e.get("doi") else ""
@@ -3837,7 +3952,7 @@ def enrich_sources(sources, style="apa"):
                     ed = [(_initials(a["given"]) + " " if _initials(a["given"]) else "") + a["surname"] for a in eds]
                     body = _end_dot(title)
                     tail = (" In " + (_join_names(ed, " & ") + (" (Ed.), " if len(ed) == 1 else " (Eds.), ") if ed else "")
-                            + f"*{_sentence_case(book, _sc_evidence(e), 'cap')}*" + (f" (pp. {pages})" if pages else "") + "."
+                            + f"*{_sentence_case(book, _sc_evidence(e), 'cap', pool)}*" + (f" (pp. {pages})" if pages else "") + "."
                             + (f" {_end_dot(pub)}" if pub else ""))
                 else:
                     body, tail = _it_dot(title), (f" {_end_dot(pub or venue)}" if (pub or venue) else "")
@@ -3868,7 +3983,7 @@ def enrich_sources(sources, style="apa"):
                 if chap:
                     ed = [_au_inverted_apa(a) for a in eds]
                     special = (f"‘{title}’, in " + (_join_names(ed, " and ", False) + (" (ed.) " if len(ed) == 1 else " (eds) ") if ed else "")
-                               + f"*{_sentence_case(book, _sc_evidence(e), 'low')}*" + (f". {pub}" if pub else "")
+                               + f"*{_sentence_case(book, _sc_evidence(e), 'low', pool)}*" + (f". {pub}" if pub else "")
                                + ((f", pp. {pages}" if "–" in pages else f", p. {pages}") if pages else "") + ".")
                 else:
                     special = _it_dot(title) + (f" {_end_dot(pub or venue)}" if (pub or venue) else "")
@@ -4433,11 +4548,11 @@ def _nlm_pages(pages):
     return f"{a}-{b}" if a and b and a != b else a
 
 
-def numbered_ref(src, style):
+def numbered_ref(src, style, pool=None):
     """One source's reference in Vancouver (NLM, as most universities teach it: up to six authors) or IEEE."""
     names = [a for a in (_name_parts(x) for x in (src.get("authors") or [])) if a]
-    title = _sentence_case(_tidy_title(src.get("title") or ""), _sc_evidence(src),       # 6.6, round 51 (NLM, IEEE)
-                           "low" if style == "vancouver" else "keep")
+    title = _sentence_case(_tidy_title(src.get("title") or "", src.get("venue")), _sc_evidence(src),       # 6.6, round 51 (NLM, IEEE)
+                           "low" if style == "vancouver" else "keep", pool)
     venue = str(src.get("venue") or "").strip()
     year = str(src.get("year") or "")
     vol, iss, pages = _biblio_parts(src)
@@ -4609,13 +4724,14 @@ def numbered_refs(sources, nums, style, marks):
     """The reference list in number order; each with its number's mark (key), its number (n) and its author-date key
     (akey: the next part of a long piece goes on from it)."""
     out = []
+    pool = _sc_pool(sources)                     # 6.7: the list's papers' own words, for each title's sentence case
     for i, n in sorted(nums.items(), key=lambda x: x[1]):
         s = sources[i]
         # 5.4: a reference an earlier part of the piece already lists stays word for word as it was. (Before: it was laid
         # out again from what the app sent back, which holds no authors, volume or pages: the earlier references of a long
         # piece in Vancouver or IEEE lost their authors, or gained "[date unknown]".)
         kept = bool(s.get("_kept") and s.get("ref_text"))
-        out.append({"text": s["ref_text"] if kept else numbered_ref(s, style), "url": s.get("url"), "pdf": s.get("pdf") or None, "doi": s.get("doi") or None,
+        out.append({"text": s["ref_text"] if kept else numbered_ref(s, style, pool), "url": s.get("url"), "pdf": s.get("pdf") or None, "doi": s.get("doi") or None,
                     "key": _mark([n], marks), "n": n, "akey": s.get("citation_key") or "", "group": s.get("group") or _key_group(s.get("citation_key")),
                     "sort": None, "after": (s.get("ref_after") or "") if kept else ""})
     return out
@@ -9251,7 +9367,7 @@ def _c34_write_parts(sources):
     return lines, mark
 
 
-def _c34_write(text, sources, style, request_text, note, started):
+def _c34_write(text, sources, style, request_text, note, started, budget=150):
     """Automatic research writing: every sentence cited, by a source that supports it. Returns (text, cited indices)."""
     if not text:
         return text, set()
@@ -9266,7 +9382,7 @@ def _c34_write(text, sources, style, request_text, note, started):
     # 6.5: checked against the papers' own sentences, by label (see _v65_enforce); what was checked goes into the note
     report = {}
     has_cite = bool(keep_known_citations(text, sources, style)[1])
-    text, unsourced = _v65_enforce(text, request_text, sources, style, started + 150, report, allow_skip=not has_cite)
+    text, unsourced = _v65_enforce(text, request_text, sources, style, started + budget, report, allow_skip=not has_cite)
     ev = report.pop("evidence", None)
     if ev:
         have = note.setdefault("evidence", [])
@@ -9442,7 +9558,7 @@ def _v65_idx(raw, pn, n_sents):
     return sorted(out) or None
 
 
-def _v65_check(kind, request_text, papers, sentences, context, deadline):
+def _v65_check(kind, request_text, papers, sentences, context, deadline, skip_ok=True):
     """For each sentence: the papers' own sentences that state it ("full") or part of it ("part"), by label; or drop; or
     (writing) keep, for a line on what a part covers. Returns {"cite": {i: [(n, [k], v)]}, "doubt": {i: bool}, "drop": {i},
     "keep": {i}}, or None when the check couldn't run."""
@@ -9467,7 +9583,7 @@ def _v65_check(kind, request_text, papers, sentences, context, deadline):
            "{\"n\": 3, \"keep\": true}; a sentence that also says what was found, what causes what, or how much needs its "
            "evidence." if kind == "writing" else "")
         + (" If the REQUEST doesn't call for evidence at all (editing or translating the person's own text, a questionnaire, "
-           "a table they pasted in, a plan, an email), answer {\"skip\": true}." if kind == "writing" else "")
+           "a table they pasted in, a plan, an email), answer {\"skip\": true}." if kind == "writing" and skip_ok else "")
         + (" These sentences are the points of a slide deck: a point that states no fact (it only names a topic or a heading, "
            "or is an activity, an instruction or a question for the audience) is answered {\"n\": 3, \"keep\": true}."
            if kind == "deck" else "")
@@ -9649,7 +9765,7 @@ def _v65_quotes(cites, by_n):
     return " | ".join(out)
 
 
-def _v65_verify(items, deadline, feature="writing", system=None):
+def _v65_verify(items, deadline, feature="writing", system=None, seen=None):
     """6.5, further (the owner, 20 Nov 2026 23:50: "Increase the validity of the research tools further"): a second,
     independent check of the sentences the first check kept. It sees only each sentence and the papers' own sentences
     named for it (not the papers, not the rest of the piece), and says "ok" only when they state all of it.
@@ -9713,6 +9829,8 @@ def _v65_verify(items, deadline, feature="writing", system=None):
         for idx, (key, _s, _q) in enumerate(chunk):
             if got and idx in got:
                 answered += 1
+                if seen is not None:             # 6.7: which items it answered for (a sentence written again needs it)
+                    seen.add(key)
                 if got[idx][0] == "no":
                     no[key] = got[idx][1] or "not stated in its papers"
     return no, answered
@@ -9887,7 +10005,7 @@ def _v65_enforce(text, request_text, sources, style, deadline, report, allow_ski
     results = [None] * n_chunks
 
     def run(ci):
-        return _v65_check("writing", request_text, papers, shown[ci * C34_CHUNK:(ci + 1) * C34_CHUNK], text, deadline)
+        return _v65_check("writing", request_text, papers, shown[ci * C34_CHUNK:(ci + 1) * C34_CHUNK], text, deadline, skip_ok=allow_skip)
 
     if n_chunks == 1:
         results[0] = run(0)
@@ -9903,7 +10021,11 @@ def _v65_enforce(text, request_text, sources, style, deadline, report, allow_ski
     if ran and allow_skip and all(r["skip"] for r in ran):
         logger.info("Citations (writing, 6.5): the request doesn't call for evidence — left as it is")
         return text, 0
+    # 6.7: a part answered "skip" though the piece needs evidence said nothing of its sentences: as if it hadn't run (each then
+    # stands only when it is cited and says nothing its papers don't, and the second check reads it), never "unbacked"
+    results = [None if (r and r.get("skip")) else r for r in results]
     reasons, unchecked = Counter(), 0
+    cut_info = {}              # 6.7: i -> (the check's cites for it, the papers its own citation names): what it may be written from
     plan = {}                  # i -> ("cut", why) | ("keep", None) | ("mark", new text of the sentence)
     verify = []                # (i, the sentence as it will stand, the quotes it rests on)
     ev_for = {}                # i -> (the sentence as it will stand, the cites that back it): what a tapped citation shows
@@ -9913,6 +10035,8 @@ def _v65_enforce(text, request_text, sources, style, deadline, report, allow_ski
         r = results[i // C34_CHUNK] if i // C34_CHUNK < n_chunks else None
         j = i % C34_CHUNK
         old = own(sent)
+        if r is not None and j not in r["keep"] and j not in r["drop"] and j not in r["cite"]:
+            r = None                     # 6.7: the check's answer left this sentence out: it wasn't checked, not found unbacked
         if r is None:
             # no check could look at it: it stays only when it is cited and says nothing its papers don't (figures included)
             unchecked += 1
@@ -9931,6 +10055,7 @@ def _v65_enforce(text, request_text, sources, style, deadline, report, allow_ski
                 bad = ["quote-page"]                  # (6.6, round 53)
             if bad:
                 plan[i] = ("cut", bad[0])
+                cut_info[i] = ([], old)
             else:
                 plan[i] = ("keep", None)
                 verify.append((i, sent, " | ".join((p.get("key") or "") + " " + " ".join(p["sents"]) for p in cited)))
@@ -9941,14 +10066,17 @@ def _v65_enforce(text, request_text, sources, style, deadline, report, allow_ski
         cites = r["cite"].get(j)
         if j in r["drop"] or not cites:
             plan[i] = ("cut", "unbacked")
+            cut_info[i] = ([], old)
             continue
         ok, why = _v65_keep(sent, cites, r["doubt"].get(j, False), by_n, grams)
         if not ok:
             plan[i] = ("cut", why)
+            cut_info[i] = (cites, old)
             continue
         new = {pn for pn, _, _ in cites}
         if old and not (old & new) and unmark(sent) is None:
             plan[i] = ("cut", "wrong source")     # "Mensah (2021) found…", but what Mensah (2021) says doesn't state it
+            cut_info[i] = (cites, old)
             continue
         keep_ids = (old & new) if old & new else new
         final = sent
@@ -9968,22 +10096,96 @@ def _v65_enforce(text, request_text, sources, style, deadline, report, allow_ski
         backing = [c for c in cites if c[0] in keep_ids] or cites
         verify.append((i, final, _v65_quotes(backing, by_n)))
         ev_for[i] = (final, backing)
+    # 6.7: a sentence its papers don't back as written is written again, once, to what they do say, then held to every
+    # rule above and read by the second check like the rest; one that can't be is taken out as before
+    # 6.7: a sentence that stays but leans on the one before it, which went ("Over 56% of those students…", "These findings…",
+    # "However, …"), is written again to stand on its own; it takes that form only if the one before it still goes in the end
+    # and the second check backs the new form (else it stays as it was)
+    # (it fails safe: a fault here leaves every sentence as the checks above left it, as in 6.6)
+    rewritten, lean_alt, lean_prev = set(), {}, {}
+    fix = [i for i in sorted(cut_info) if plan.get(i, ("keep", None))[0] == "cut"]
+    try:
+        order = sorted(range(len(todo)), key=lambda i: todo[i][0])
+        for pos in range(1, len(order)):
+            i, pi = order[pos], order[pos - 1]
+            if i not in ev_for or plan.get(i, ("keep", None))[0] == "cut" or plan.get(pi, ("keep", None))[0] != "cut":
+                continue
+            if text[todo[pi][1]:todo[i][0]].strip():
+                continue                              # (something stands between them: it doesn't lean on the one that went)
+            if _v67_leans(ev_for[i][0]):
+                lean_prev[i] = pi
+    except Exception as e:
+        lean_prev = {}
+        logger.error(f"Citations (writing, 6.7): sentences leaning on others weren't looked for ({_why(e)})")
+    if (fix or lean_prev) and time.time() < deadline - V67_MIN_SECONDS:
+        try:
+            items = []
+            for i in fix[:V67_REWRITE_MAX]:
+                a, b = todo[i]
+                cand = _v67_candidates(text[a:b], cut_info[i][0], cut_info[i][1], papers, by_n)
+                if cand:
+                    items.append((i, text[a:b], plan[i][1], cand, _v67_near(text, a, -1), _v67_near(text, b, 1)))
+            for i in sorted(lean_prev)[:max(0, V67_REWRITE_MAX - len(items))]:
+                a, b = todo[i]
+                cand = _v67_candidates(ev_for[i][0], ev_for[i][1], own(text[a:b]), papers, by_n)
+                if cand:
+                    items.append((i, ev_for[i][0], "lean", cand, "(the sentence before it was taken out)", _v67_near(text, b, 1)))
+            got_rw = _v67_rewrite(items, by_n, request_text, deadline) if items else {}
+        except Exception as e:
+            got_rw = {}
+            logger.error(f"Citations (writing, 6.7): the sentences weren't written again ({_why(e)})")
+        for i, (new_text, labels) in got_rw.items():
+            try:
+                final, cites2 = _v67_place(new_text, labels, sources, style, mark)
+                if not final:
+                    continue
+                ok, _why2 = _v65_keep(final, cites2, False, by_n, grams)
+                if not ok:
+                    continue
+                if i in lean_prev:
+                    if _v67_leans(final):
+                        continue                      # (written again, it still leans on something: it stays as it was)
+                    lean_alt[i] = (final, cites2)
+                    verify.append((("lean", i), final, _v65_quotes(cites2, by_n)))
+                    continue
+                plan[i] = ("mark", final)
+                verify.append((i, final, _v65_quotes(cites2, by_n)))
+                ev_for[i] = (final, cites2)
+                rewritten.add(i)
+            except Exception as e:
+                logger.error(f"Citations (writing, 6.7): a sentence written again wasn't placed ({_why(e)})")
     # the second, independent check (each kept sentence against the papers' sentences named for it; and each table row)
     verify = verify + row_items
     second, second_missing = 0, len(verify)
     rows_no = []
+    seen, no = set(), {}
     if verify:
-        got = _v65_verify(verify, deadline + V65_VERIFY_SECONDS, "writing")
+        got = _v65_verify(verify, deadline + V65_VERIFY_SECONDS, "writing", seen=seen)
         if got is not None:
             no, second = got
-            second_missing = len(verify) - second
+            lean_seen = sum(1 for k in seen if isinstance(k, tuple) and k[0] == "lean")
+            second -= lean_seen                      # 6.7: a standalone form is a second reading, not a sentence of its own
+            second_missing = len(verify) - len(lean_alt) - second
             for i, why in no.items():
+                if isinstance(i, tuple) and i[0] == "lean":
+                    continue                         # 6.7: the standalone form isn't backed: the sentence stays as it was
                 if isinstance(i, tuple):
                     rows_no.append(i[1])
                     logger.info(f"Citations (writing, 6.6): the second check took a table row out: {why}")
                     continue
                 plan[i] = ("cut", "second check")
                 logger.info(f"Citations (writing, 6.5): the second check took a sentence out: {why}")
+    for i in sorted(rewritten):
+        if i not in seen and plan.get(i, ("keep", None))[0] == "mark":
+            plan[i] = ("cut", "unchecked rewrite")   # 6.7: written again but not read by the second check: it doesn't stand
+    rewritten = {i for i in rewritten if plan.get(i, ("keep", None))[0] == "mark"}
+    leaned = 0
+    for i, (final, cites2) in sorted(lean_alt.items()):
+        k = ("lean", i)
+        if k in seen and k not in no and plan.get(lean_prev[i], ("keep", None))[0] == "cut":
+            plan[i] = ("mark", final)                # 6.7: the one it leant on went: it stands on its own, as the second check read it
+            ev_for[i] = (final, cites2)
+            leaned += 1
     kept = 0
     for i in sorted(range(len(todo)), key=lambda i: -todo[i][0]):
         a, b = todo[i]
@@ -10023,14 +10225,15 @@ def _v65_enforce(text, request_text, sources, style, deadline, report, allow_ski
                 evidence.append(e)
     if report is not None:
         for k, v in (("checked", len(todo)), ("kept", kept), ("out", out), ("unchecked", unchecked), ("second", second),
-                     ("second_missing", second_missing)):
+                     ("second_missing", second_missing), ("rewritten", len(rewritten) + leaned)):
             report[k] = report.get(k, 0) + v
         report.setdefault("evidence", []).extend(evidence)
         rs = report.setdefault("reasons", {})
         for k, v in reasons.items():
             rs[k] = rs.get(k, 0) + v
     logger.info(f"Citations (writing, 6.5): {len(todo)} sentences checked in {n_chunks} part(s), {second} checked a second time "
-                f"→ {out} taken out ({dict(reasons) or 'none'}), {unsourced} kept with a note, {unchecked} not checked"
+                f"→ {len(rewritten)} written again to their papers and {leaned} to stand on their own (6.7), "
+                f"{out} taken out ({dict(reasons) or 'none'}), {unsourced} kept with a note, {unchecked} not checked"
                 + (f"; {rows_checked} table rows → {sum(row_why.values())} taken out ({dict(row_why)})" if rows_checked or row_why else ""))
     return text, unsourced
 
@@ -10050,14 +10253,30 @@ def _v65_merge(into, reg):
                 into[k] = into.get(k, 0) + v
 
 
-def _v65_reg_words(reg, papers):
-    """What the person is told of the papers' check with their registries (6.5), in one sentence ("" when nothing)."""
+def _v65_reg_counts(reg, papers):
+    """6.7: what the registry check found, as counts: the papers, those checked with their records, those left out, the
+    preprints cited as published."""
     papers = [p for p in (papers or []) if isinstance(p, dict) and p.get("kind") != "mine"]
     reg = reg if isinstance(reg, dict) else {}
-    n, n_reg = len(papers), sum(1 for p in papers if p.get("registry"))
-    gone = int(reg.get("retracted") or 0)
-    worry = int(reg.get("concern") or 0)
-    bad = sum(int(reg.get(k) or 0) for k in ("wrong_doi", "unknown_doi", "unidentified", "future"))
+    return {"papers": len(papers), "reg": sum(1 for p in papers if p.get("registry")),
+            "retracted": int(reg.get("retracted") or 0), "concern": int(reg.get("concern") or 0),
+            "bad": sum(int(reg.get(k) or 0) for k in ("wrong_doi", "unknown_doi", "unidentified", "future")),
+            "unreached": bool(reg.get("unreached")), "preprints": sum(1 for p in papers if p.get("preprint_doi"))}
+
+
+def _v65_reg_words(reg, papers):
+    """What the person is told of the papers' check with their registries (6.5), in one sentence ("" when nothing)."""
+    out = _v65_reg_text(_v65_reg_counts(reg, papers))
+    fixed = _v65_corrected_words(papers)                 # 6.6, round 94
+    if fixed:
+        out = (out + " " if out else "") + fixed
+    return out
+
+
+def _v65_reg_text(c):
+    """_v65_reg_words's words, from _v65_reg_counts (6.7: or from a proposal's parts added together)."""
+    n, n_reg, gone, worry, bad = c["papers"], c["reg"], c["retracted"], c["concern"], c["bad"]
+    reg = {"unreached": c.get("unreached")}
     if n and n_reg == n:
         line = "each paper\u2019s details were checked with its publisher\u2019s record"
     elif n_reg:
@@ -10074,19 +10293,21 @@ def _v65_reg_words(reg, papers):
         line = (line + ", and " if line else "") + left + (" was" if gone + worry + bad == 1 else " were") + " left out"
     out = (line[0].upper() + line[1:] + ".") if line else ""
     # 6.6, round 3: a preprint published since is cited as the published paper (its own record, abstract and free copy)
-    pub = sum(1 for p in papers if p.get("preprint_doi"))
+    pub = c["preprints"]
     if pub:
         out = (out + " " if out else "") + (f"{pub} preprint{'' if pub == 1 else 's'} {'is' if pub == 1 else 'are'} cited as the published "
                                             f"paper{'' if pub == 1 else 's'} {'it' if pub == 1 else 'they'} became.")
-    fixed = _v65_corrected_words(papers)                 # 6.6, round 94
-    if fixed:
-        out = (out + " " if out else "") + fixed
     return out
 
 
 def _v65_corrected_words(papers):
     """6.6, round 94: the papers its journal has published a correction to, named, so that the figures used from them are
     checked against the correction (an abstract may be from before it). "" when none."""
+    return _v65_corrected_text(_v65_corrected_rows(papers))
+
+
+def _v65_corrected_rows(papers):
+    """6.7: [(who and year, the correction's year or 0)] of the papers with a published correction."""
     rows = []
     for p in papers or []:
         if not isinstance(p, dict) or not p.get("corrected"):
@@ -10098,6 +10319,10 @@ def _v65_corrected_words(papers):
             who = "One paper"
         y = p.get("corrected") if isinstance(p.get("corrected"), int) and not isinstance(p.get("corrected"), bool) else 0
         rows.append((f"{who} ({p['year']})" if p.get("year") else who, y))
+    return rows
+
+
+def _v65_corrected_text(rows):
     if not rows:
         return ""
     if len(rows) == 1:
@@ -10112,16 +10337,340 @@ def _v65_corrected_words(papers):
 def _v65_designs(papers):
     """6.6, round 11: what kinds of study a piece of research writing rests on, said as Research a question says it
     (_rs_designs_line), from each cited paper's own abstract (and what was read of the paper itself)."""
+    return _v65_designs_text(_v65_design_rows(papers))
+
+
+def _v65_design_rows(papers):
+    """6.7: each paper's design (or None when its abstract doesn't say)."""
     rows = []
     for p in papers or []:
         try:
             ab, body = _v65_sents(p)
         except Exception:
             ab, body = [], []
-        rows.append({"design": _rs_design(ab) or _rs_design(body) or ("Review" if p.get("kind") == "review" else None), "cited": True,
-                     "kind": p.get("kind") or "article"})
-    line = _rs_designs_line(rows)
+        rows.append(_rs_design(ab) or _rs_design(body) or ("Review" if p.get("kind") == "review" else None))
+    return rows
+
+
+def _v65_designs_text(designs):
+    line = _rs_designs_line([{"design": d, "cited": True, "kind": "article"} for d in designs])
     return line.replace("The answer rests on ", "Its papers: ", 1) if line else ""
+
+
+
+# ---- 6.7: a sentence its papers don't back as written is written again to what they say (not just taken out)
+# The owner's proposal of 22 Nov 2026 (the live log): the checks took 32 of the 33 sentences of its background out, and 30 of
+# 31, 26 of 29 and 16 of 22 of its literature review: what was left was nearly empty. Every one went for a good reason (a
+# figure its paper doesn't give, a place, only part of it backed, words copied, nothing in the papers), but a researcher
+# whose sentence says more than its paper rewrites it to what the paper says: so does RamzAI now, once, for each sentence the
+# check took out. The new sentence may use only the paper sentences offered for it (those the check named, those of the
+# papers its own citation names, and those of any paper that share most of its words), it gets its citation from the labels
+# it rests on, and it is held to every rule a sentence is held to (its figures in those sentences, the claim rules, in its own
+# words), then read by the second, independent check: one the second check doesn't read or doesn't back goes, as before.
+V67_MIN_SECONDS = 30           # the time a rewrite needs before the writing's deadline (else the sentences go, as before)
+V67_REWRITE_MAX = 60           # sentences written again in one piece (a proposal's part has about 30 that need evidence)
+V67_CANDIDATES = 6             # paper sentences offered for each, from at most three papers
+V67_CHUNK = 15                 # sentences per rewrite request (run side by side)
+_V67_STOP = set("that this with from were been have their they which these those than also into among about after before more "
+                "most such other some only when where while being does between within across over under upon each both very "
+                "study studies paper papers found showed reported results result among there here what whose".split())
+_V67_WHY = {"unbacked": "the papers named don’t state it", "part": "its papers back only part of it",
+            "copied": "it copies a run of words from a paper", "quote-page": "it quotes a paper, and a quotation needs a page",
+            "background": "it gives what a paper says of earlier work as that paper’s own finding",
+            "wrong source": "the paper it names doesn’t state it",
+            "lean": ("the sentence before it was taken out, so it must stand on its own: say who or what it is about instead of "
+                     "“those”, “these”, “this” or “they”, and leave out a joining word (“However”, “Similarly”, “Therefore”) "
+                     "that leans on the sentence before")}
+# 6.7: a sentence that leans on the one before it: it opens with a word that points back ("These…", "However, …", "Its…") or
+# speaks of "those/these/such" people or things (not "those who…", "such as")
+_V67_LEAN_START = re.compile(
+    r"^\W*(?:(?:these|this|that|both|they|their|its|the\s+latter|the\s+former|such)\b|those\b(?!\s+(?:who|whom|whose|that|which|"
+    r"with|without|in|aged|of|from|at|on|living|attending|using|working)\b)|(?:similarly|likewise|in\s+contrast|by\s+contrast|"
+    r"however|moreover|furthermore|additionally|also|in\s+addition|consequently|therefore|thus|hence|nevertheless|nonetheless|"
+    r"conversely|on\s+the\s+other\s+hand|in\s+the\s+same\s+vein|in\s+line\s+with\s+this|as\s+a\s+result|yet)\b)", re.I)
+_V67_LEAN_IN = re.compile(
+    r"\b(?:these|those)\s+(?!who\b|whom\b|whose\b|that\b|which\b|with\b|without\b|in\b|aged\b|of\b|from\b|at\b|on\b|living\b|"
+    r"attending\b|using\b|working\b)[a-z]|\bsuch\s+(?!as\b|that\b|a\b|an\b)[a-z]{3,}|\bthe\s+(?:same|latter|former)\b|"
+    r"\b(?:this|that)\s+(?:finding|figure|rate|trend|pattern|population|group|sample|cohort|age\s+group)\b", re.I)
+
+
+def _v67_leans(sentence):
+    """True when a sentence leans on the one before it ("Over 56% of those students…", "These findings…", "However, …")."""
+    t = _v65.bare(sentence)
+    return bool(_V67_LEAN_START.search(t) or _V67_LEAN_IN.search(t))
+
+
+def _v67_words(t):
+    return {w for w in re.findall(r"[a-z][a-z-]{3,}", str(t or "").lower()) if w not in _V67_STOP}
+
+
+def _v67_candidates(sent, cites, old_ids, papers, by_n):
+    """The paper sentences a sentence may be written again from, [(paper n, sentence k)]: those the check named for it, then
+    the best of the papers its own citation names, then the best of any paper (sharing at least two of its words), from at
+    most three papers."""
+    picked = []
+    for pn, ks, _v in (cites or []):
+        for k in ks:
+            if pn in by_n and 0 <= k < len(by_n[pn]["sents"]) and (pn, k) not in picked:
+                picked.append((pn, k))
+    sw = _v67_words(_v65.bare(sent))
+
+    def best(pool, limit):
+        scored = []
+        for p in pool:
+            for k, t in enumerate(p["sents"]):
+                sc = len(sw & _v67_words(t))
+                if sc >= 2:
+                    scored.append((-sc, p["n"], k))
+        return [(pn, k) for _sc, pn, k in sorted(scored)[:limit]]
+    for pn, k in best([by_n[n] for n in sorted(old_ids or ()) if n in by_n], 4):
+        if (pn, k) not in picked:
+            picked.append((pn, k))
+    for pn, k in best(papers, 12):
+        if len(picked) >= V67_CANDIDATES:
+            break
+        if (pn, k) not in picked and len({x[0] for x in picked} | {pn}) <= 3:
+            picked.append((pn, k))
+    return picked[:V67_CANDIDATES + 2]
+
+
+def _v67_near(text, at, way):
+    """The words just before (way -1) or after (way 1) a sentence, for the flow of the one written in its place."""
+    piece = text[max(0, at - 260):at] if way < 0 else text[at:at + 260]
+    piece = re.sub(r"\s+", " ", piece).strip()
+    if way < 0:
+        piece = re.split(r"(?<=[.!?])\s+", piece)[-1] if re.search(r"[.!?]\s+\S", piece) else piece
+    else:
+        piece = re.split(r"(?<=[.!?])\s+", piece)[0]
+    return piece[:240]
+
+
+def _v67_rewrite(items, by_n, request_text, deadline):
+    """items: [(i, sentence, why, candidates, before, after)]. Asks for each sentence written again from its candidates
+    alone; returns {i: (the new sentence, [(paper n, sentence k)])} for those it wrote with labels that were offered."""
+    system = (
+        "You rewrite sentences of academic writing that their papers don't back as written. Each numbered ITEM gives the "
+        "SENTENCE, WHY it can't stand, the words BEFORE and AFTER it, and the PAPER sentences it may use, each labelled like "
+        "S3-2 (paper 3, sentence 2) after its paper's citation. Write the sentence again so that it states only what those paper "
+        "sentences state: keep what they back; narrow or change what they back only in part (to their figure, their year, "
+        "their place, their group of people, their kind of study); leave out the rest. Use your own words: no run of words "
+        "copied from a paper, no quotation marks. Never add a figure, year, place, group, cause or claim those sentences don't "
+        "state, and never give a sentence marked background (what a paper says of earlier work or of its field) as that "
+        "paper's own finding. Write one sentence that fits between the words before and after it and doesn't repeat them. "
+        "Write no citation in it unless it names its authors as the sentence did (\"Mensah (2021) found…\"): the citation is "
+        "added from the labels you give. Give the labels of the paper sentences it rests on: at most three papers, at most two "
+        "sentences of each, only labels shown in its item. If none of them states anything the sentence could say, answer "
+        "drop. " + _v65.STRENGTH_RULES + " Reply with JSON only, like {\"items\": [{\"n\": 1, \"text\": \"…\", \"s\": "
+        "[\"S3-2\"]}, {\"n\": 2, \"drop\": true}]}.")
+    chunks = [items[k:k + V67_CHUNK] for k in range(0, len(items), V67_CHUNK)]
+
+    def run(chunk):
+        try:
+            blocks = []
+            for n, (_i, sent, why, cand, before, after) in enumerate(chunk, 1):
+                lines = [f"ITEM {n}", "SENTENCE: " + re.sub(r"\s+", " ", sent).strip(),
+                         "WHY: " + (_V67_WHY.get(why) or CC_WHY.get(why) or "its papers don't state all of it"),
+                         "BEFORE: " + (before or "(the start of its paragraph)"), "AFTER: " + (after or "(the end of its paragraph)"), "PAPER:"]
+                for pn, k in cand:
+                    p = by_n[pn]
+                    tag = " (background)" if k in p["bg"] else ""
+                    lines.append(f"  {p.get('key') or 'Paper ' + str(pn)} S{pn}-{k}{tag}: {p['sents'][k][:700]}")
+                blocks.append("\n".join(lines))
+            user = ("REQUEST:\n" + str(request_text or "")[:800] + "\n\n" + "\n\n".join(blocks))
+            raw = str(call_claude(system_prompt=system, user_message=user, max_tokens=min(3000, 110 * len(chunk) + 200),
+                                  timeout=max(5, min(45, deadline - time.time() - 8)), feature="writing-rewrite") or "")
+            obj = _rs_json(raw)
+        except Exception as e:
+            logger.warning(f"Citations (writing, 6.7): the rewrite didn't run ({_why(e)})")
+            return {}
+        out = {}
+        for it in (obj.get("items") or []) if isinstance(obj, dict) else []:
+            try:
+                if not isinstance(it, dict) or it.get("drop"):
+                    continue
+                n = it.get("n")
+                n = int(str(n)) if re.fullmatch(r"\d{1,3}", str(n or "")) else None
+                if not n or not 1 <= n <= len(chunk):
+                    continue
+                i, _sent, _w, cand, _b, _a = chunk[n - 1]       # (not _why: that is the log's helper)
+                t = re.sub(r"\s+", " ", str(it.get("text") or "")).strip()
+                labels = []
+                for x in (it.get("s") if isinstance(it.get("s"), list) else [it.get("s")])[:6]:
+                    m = re.fullmatch(r"\s*S(\d{1,2})\s*-\s*S?(\d{1,3})\s*", str(x or ""), re.I)
+                    lab = (int(m.group(1)), int(m.group(2))) if m else None
+                    if lab is None or lab not in cand:
+                        labels = None                # (a label that wasn't offered voids it: nothing is guessed)
+                        break
+                    if lab not in labels:
+                        labels.append(lab)
+                if not t or not labels or len(t) > 700 or len({pn for pn, _k in labels}) > 3:
+                    continue
+                out[i] = (t, labels)
+            except Exception:
+                continue
+        return out
+
+    got = {}
+    if time.time() > deadline - 10:
+        return got
+    if len(chunks) == 1:
+        got.update(run(chunks[0]))
+    else:
+        with _futures.ThreadPoolExecutor(max_workers=3) as pool:
+            jobs = [pool.submit(run, c) for c in chunks]
+            for job in jobs:
+                try:
+                    got.update(job.result(timeout=max(2, deadline - time.time())))
+                except Exception:
+                    continue
+    return got
+
+
+def _v67_place(new_text, labels, sources, style, mark):
+    """A sentence written again, with its citation from the labels it rests on: (the sentence as it will stand, its cites as
+    the check gives them), or (None, None) when it names a paper it doesn't rest on or no citation can be made."""
+    by_p = {}
+    for pn, k in labels:
+        by_p.setdefault(pn, [])
+        if k not in by_p[pn] and len(by_p[pn]) < 2:
+            by_p[pn].append(k)
+    cites = [(pn, sorted(ks), "full") for pn, ks in sorted(by_p.items())]
+    t, found = keep_known_citations(new_text, sources, style)        # (a citation it made up, or of no paper here, goes)
+    named = {x + 1 for x in found}
+    t = re.sub(r"\s+", " ", str(t or "")).strip()
+    if not t or named - set(by_p):
+        return None, None
+    extra = sorted(set(by_p) - named)
+    if extra:
+        m = mark([f"S{n}" for n in extra])
+        if not m:
+            return None, None
+        t = _c34_put(t.rstrip(), m)
+    if not re.search(r"[.!?][\"”’')\]]*$", t):
+        t = t.rstrip() + "."
+    return t, cites
+
+
+# ---- 6.7: one note for a whole proposal (the owner's screenshots of 27 Nov 2026: under its references stood one note for each
+# part written, "RamzAI checked every sentence twice…" again and again with other numbers, and "No paper found here supports…"
+# among them). Each part sends back what the parts before it found, as the server gave it (its "tally"): the server adds this
+# part's and writes one short note for all of them, which the app shows in place of the last. An app from before 6.7 sends no
+# tally: each part's note says that part, as before.
+_V67_INTS = ("parts", "checked", "out", "rewritten", "rows_out", "unchecked", "papers", "reg", "retracted", "concern", "bad",
+             "preprints", "full")
+
+
+def _v67_tally_in(t):
+    """A tally the app sent back, made safe (whole numbers in range, a few short headings, known designs), or a new one."""
+    out = {k: 0 for k in _V67_INTS}
+    out.update({"twice": True, "unsourced": False, "unreached": False, "older": False, "left": [], "gap_only": [],
+                "corrected": [], "designs": {}})
+    if not isinstance(t, dict):
+        return out
+    for k in _V67_INTS:
+        v = t.get(k)
+        out[k] = v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 100000 else 0
+    for k in ("twice", "unsourced", "unreached", "older"):
+        if isinstance(t.get(k), bool):
+            out[k] = t[k]
+    for k, cap in (("left", 12), ("gap_only", 4)):
+        got = t.get(k) if isinstance(t.get(k), list) else []
+        out[k] = [re.sub(r"\s+", " ", x).strip()[:200] for x in got if isinstance(x, str) and x.strip()][:cap]
+    for r in (t.get("corrected") if isinstance(t.get("corrected"), list) else [])[:12]:
+        if (isinstance(r, list) and len(r) == 2 and isinstance(r[0], str) and r[0].strip() and isinstance(r[1], int)
+                and not isinstance(r[1], bool)):
+            out["corrected"].append([re.sub(r"\s+", " ", r[0]).strip()[:200], max(0, min(r[1], 3000))])
+    d = t.get("designs") if isinstance(t.get("designs"), dict) else {}
+    for k, v in d.items():
+        if (k == "" or k in RS_DESIGN_WORDS) and isinstance(v, int) and not isinstance(v, bool) and 0 < v <= 10000:
+            out["designs"][k] = v
+    return out
+
+
+def _v67_tally_add(t, note, papers, left=(), gap_only=()):
+    """This part's findings added to the tally: its check (note["checked"]), its papers (registry, corrections, designs, read
+    in full), the sections no paper supported, and its warnings (as _c34_write and the search wrote them in note["text"])."""
+    rep = note.get("checked") or {}
+    t["parts"] += 1
+    for k in ("checked", "out", "rewritten", "rows_out", "unchecked"):
+        t[k] += int(rep.get(k) or 0)
+    if rep.get("checked"):
+        t["twice"] = bool(t["twice"] and rep.get("second", 0) > 0 and not rep.get("second_missing"))
+    c = _v65_reg_counts(note.get("registry"), papers)
+    for k in ("papers", "reg", "retracted", "concern", "bad", "preprints"):
+        t[k] += c[k]
+    t["unreached"] = bool(t["unreached"] or c["unreached"])
+    for row in _v65_corrected_rows(papers):
+        if list(row) not in t["corrected"]:
+            t["corrected"].append(list(row))
+    t["corrected"] = t["corrected"][:12]
+    for d in _v65_design_rows(papers):
+        t["designs"][d or ""] = t["designs"].get(d or "", 0) + 1
+    for k, new, cap in (("left", left, 12), ("gap_only", gap_only, 4)):
+        for h in new or ():
+            if h and h not in t[k]:
+                t[k].append(h)
+        t[k] = t[k][:cap]
+    t["full"] += sum(1 for p in papers or [] if isinstance(p, dict) and p.get("paper_text"))
+    txt = str(note.get("text") or "")
+    t["unsourced"] = bool(t["unsourced"] or "have no source" in txt)
+    t["older"] = bool(t["older"] or re.search(r"\bcame up, so (?:others|older ones) were added\b", txt))
+    return t
+
+
+def _v67_quoted(hs):
+    q = [f"“{h}”" for h in hs]
+    return q[0] if len(q) == 1 else ", ".join(q[:-1]) + " and " + q[-1]
+
+
+def _v67_tally_text(t):
+    """One note for every part written so far: what was checked and done to the sentences, the sections left out, the papers."""
+    bits = []
+    if t["checked"] and not t["unchecked"]:
+        rw, out = t["rewritten"], t["out"]
+        again = (f"wrote {rw} again so {'they say' if rw != 1 else 'it says'} only what {'their' if rw != 1 else 'its'} papers say"
+                 if rw else "")
+        gone = f"took out {out} that went further than the papers" if out else ""
+        tail = (f", {again}, and {gone}." if again and gone else f" and {again or gone}." if (again or gone) else ".")
+        bits.append("RamzAI checked every sentence " + ("twice " if t["twice"] else "") + "against its papers’ own words" + tail)
+        n = t["rows_out"]
+        if n:
+            bits.append(f"It also took out {n} table row{'s' if n != 1 else ''} that said more than {'their' if n != 1 else 'its'} papers.")
+    elif t["unchecked"]:
+        bits.append("Not every sentence could be checked against its paper this time — check the citations before you use it.")
+    if t["unsourced"]:
+        bits.append("Some sentences in this piece have no source — check them before you use it.")
+    if t["left"]:
+        bits.append(f"No paper found here supports {_v67_quoted(t['left'])}, so "
+                    + ("that section was left out." if len(t["left"]) == 1 else "those sections were left out."))
+    if t["gap_only"]:
+        bits.append(f"No paper found here supports {_v67_quoted(t['gap_only'])}, so "
+                    + ("it holds only your own statement of the gap." if len(t["gap_only"]) == 1
+                       else "they hold only your own statement of the gap."))
+    if t["full"]:
+        bits.append(("It" if bits and bits[0].startswith("RamzAI") else "RamzAI")
+                    + f" read {t['full']} of these papers in full, not only their abstracts.")
+    words = _v65_reg_text(t)
+    if words:
+        bits.append(words)
+    fixed = _v65_corrected_text([tuple(r) for r in t["corrected"]])
+    if fixed:
+        bits.append(fixed)
+    designs = _v65_designs_text([None if d == "" else d for d, n in t["designs"].items() for _ in range(n)])
+    if designs:
+        bits.append(designs)
+    if t["older"]:
+        bits.append("Where too few papers from the years you asked for came up, others were added to support the writing properly.")
+    return " ".join(bits)
+
+
+V67_PROP_SECONDS = 170         # 6.7: a proposal's part: its check, the sentences written again and the second check (the app waits 240)
+
+
+def _v67_prop_request(title):
+    """6.7: what the check and the rewrite are told a proposal's cited chapters are (the title alone read like a plan)."""
+    return ("The cited chapters of a research proposal titled \u201c" + str(title or "")[:300] + "\u201d (its background, problem "
+            "statement and literature review): every statement in them needs its evidence from the papers.")
 
 
 def _v65_say(note, papers):
@@ -10132,8 +10681,12 @@ def _v65_say(note, papers):
         out = rep.get("out", 0)
         who = "It" if "RamzAI" in str(note.get("text") or "") else "RamzAI"
         twice = rep.get("second", 0) > 0 and not rep.get("second_missing")
-        bits.append(who + " checked every sentence " + ("twice " if twice else "") + "against its papers\u2019 own words"
-                    + (f" and took out {out} that went further than the papers." if out else "."))
+        rw = rep.get("rewritten", 0)                     # 6.7: sentences written again to what their papers say
+        again = (f"wrote {rw} again so {'they say' if rw != 1 else 'it says'} only what {'their' if rw != 1 else 'its'} papers say"
+                 if rw else "")
+        gone = f"took out {out} that went further than the papers" if out else ""
+        tail = (f", {again}, and {gone}." if again and gone else f" and {again or gone}." if (again or gone) else ".")
+        bits.append(who + " checked every sentence " + ("twice " if twice else "") + "against its papers\u2019 own words" + tail)
         rows_out = rep.get("rows_out", 0)                # 6.6, round 49: the rows of its tables are checked too
         if rows_out:
             bits.append(f"It also took out {rows_out} table row{'s' if rows_out != 1 else ''} that said more than "
@@ -10149,10 +10702,10 @@ def _v65_say(note, papers):
         note["text"] = (note["text"] + " " if note.get("text") else "") + said
 
 
-def _c34_write_sections(outline, sources, style, request_text, note, started):
+def _c34_write_sections(outline, sources, style, request_text, note, started, budget=150):
     """The same for an outline's subsections, checked together. Returns the cited indices."""
     joined = "\n\n".join(f"\u27e6sec:{i}\u27e7\n\n" + str(s.get("text") or "") for i, s in enumerate(outline))
-    text, cited = _c34_write(joined, sources, style, request_text, note, started)
+    text, cited = _c34_write(joined, sources, style, request_text, note, started, budget)
     parts = re.split(r"\u27e6sec:(\d+)\u27e7", text)
     for j in range(1, len(parts) - 1, 2):
         i = int(parts[j])
@@ -11924,7 +12477,7 @@ _FIN_KEYS = {"reply", "text", "notes", "title", "subtitle", "heading", "question
              "correct_answer", "answer", "bullets", "points", "quote", "caption", "body", "summary", "desc", "description",
              "label", "items", "lines", "speaker_notes", "note"}
 _FIN_SKIP = {"references", "papers", "sources", "searched", "thinking", "handoff", "url", "urls", "img", "image", "images",
-             "query", "queries", "id", "style", "kind", "type", "layout", "template", "unsourced", "source_note"}
+             "query", "queries", "id", "style", "kind", "type", "layout", "template", "unsourced", "source_note", "tally"}
 _FIN_PATHS = (
     (re.compile(r"^/api/sage$"), "chat"),
     (re.compile(r"^/api/write$"), "essay"),
@@ -12410,6 +12963,7 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
     house = _house_style()                 # asked here: the calls below run side by side, outside the request
     pool_n = PROPOSAL_POOL[depth]
     sections, extras, cited_secs, sources = [], {}, [], list(prev)
+    tally = _v67_tally_in(spec.get("tally"))     # 6.7: what the parts before this one found (the app sends it back)
     outline2 = _prop.clean_outline(spec.get("outline2"), plan) if key != "ch1" else None
     title = plan.get("title") or ""
 
@@ -12466,7 +13020,7 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
             "added separately.\n\nTHE STUDY\n" + _prop.plan_block(plan) + "\n\nSOURCES:\n" + _prop_block(sources))
         jobs = {}
         with _futures.ThreadPoolExecutor(max_workers=3) as pool:
-            jobs["cited"] = pool.submit(ask, cited_system, "Write the Background of the Study and the Problem Statement.", 3300, "proposal-ch1")
+            jobs["cited"] = pool.submit(ask, cited_system, "Write the Background of the Study and the Problem Statement.", 5600, "proposal-ch1")
             jobs["plan"] = pool.submit(ask, _prop.ch1_plan_prompt(plan), "Write the four sections.", 1500, "proposal-ch1-plan", 70)
             jobs["outline"] = pool.submit(lambda: _brief_json(call_claude(system_prompt=_prop.outline_prompt(plan), user_message="Give the themes.",
                                                                            max_tokens=700, timeout=40, feature="proposal-outline")))
@@ -12528,9 +13082,9 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
                "reviewed studies show, each sentence citing the sources it draws on. Do not claim a gap and do not state the "
                "study's aim: that is added separately." if last else "")
             + "\n\nTHE STUDY\n" + _prop.plan_block(plan) + "\n\nSOURCES:\n" + _prop_block(sources))
-        raw = ask(system, "Write the sections.", 3600, "proposal-" + key)
+        raw = ask(system, "Write the sections.", 6000, "proposal-" + key)
         want = {"intro", "summary"} | {f"t{i + 1}" for i in range(len(mine))}
-        got = _prop.split_marked(raw, want)
+        got = _prop.split_marked(raw, want, {f"t{i + 1}": [t["h"]] for i, t in enumerate(mine)})   # 6.7: its heading, once
         if not any(got.get(f"t{i + 1}") for i in range(len(mine))):
             raise ConversionError("RamzAI couldn’t write this part of the literature review just now. Please try again; nothing was taken.")
         if first:
@@ -12675,8 +13229,9 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
         for sec in cited_secs:
             sec["text"], c = keep_known_citations(sec["text"], sources, style)
             cited |= c
-        cited = _c34_write_sections(cited_secs, sources, style, title, note, started)
+        cited = _c34_write_sections(cited_secs, sources, style, _v67_prop_request(title), note, started, budget=V67_PROP_SECONDS)
         tail = _prop_purpose(plan)
+        left_out, gap_only = [], []
         for s in cited_secs:
             closes = s["number"] == "1.1" or s["heading"] == "Summary of the Literature"      # these end with the researcher's own words
             if not s["text"] or s["text"].startswith("(No sentence here"):
@@ -12686,15 +13241,17 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
                 s["text"] = ""
                 if not (closes and tail):
                     sections.remove(s)
-                note["text"] = (note["text"] + " " if note["text"] else "") + (
-                    f"No paper found here supports “{s['heading']}”, so " + ("it holds only your own statement of the gap." if closes and tail else "that section was left out."))
+                (gap_only if closes and tail else left_out).append(s["heading"])     # 6.7: said once, in the proposal's one note
             if closes and tail:
                 s["text"] = (s["text"].rstrip() + "\n\n" + tail).strip()
         if cite_plan and cite_plan["marks"]:
             for s in cited_secs:
                 s["text"] = _strip_invented(s["text"])
-        # 6.5: what was checked (this part's own papers: the earlier parts' were checked when they were written)
-        _v65_say(note, [sources[i] for i in sorted(cited) if i < len(sources) and not sources[i].get("_kept")])
+        # 6.5: what was checked (this part's own papers: the earlier parts' were checked when they were written); 6.7: added to
+        # what the parts before it found, and said once for all of them
+        _v67_tally_add(tally, note, [sources[i] for i in sorted(cited) if i < len(sources) and not sources[i].get("_kept")], left_out, gap_only)
+    if tally["parts"]:
+        note["text"] = _v67_tally_text(tally)
     cited |= set(range(len(prev)))                         # the earlier parts still cite their papers
     nxt = all_parts[idx + 1] if idx + 1 < len(all_parts) else None
     result = {"type": "result", "sections": [{"number": s["number"], "heading": s["heading"], "level": s["level"], "text": s["text"], "kind": s["kind"]}
@@ -12702,7 +13259,8 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
               "references": build_references_list(sources, cited), "references_all": True, "references_title": CS["heading"],
               "source_note": note["text"], "style": style, "title": title, "truncated": bool(nxt), "evidence": note.get("evidence") or [],
               "proposal": {"part": key, "index": idx, "of": len(all_parts), "label": all_parts[idx]["label"], "next": nxt,
-                           "outline2": outline2, "extras": extras or None, "parts": all_parts}}
+                           "outline2": outline2, "extras": extras or None, "parts": all_parts,
+                           "tally": tally if tally["parts"] else None}}
     return restyle_result(result, sources, cited, cite_plan, given, language=None, made_in=style)
 
 
@@ -16076,7 +16634,7 @@ def brief_plan():
         "with one design; together they cover the main objective and nothing beyond it; in a sensible order (what is described "
         "first, then relationships or differences).\n"
         "- questions: one research question for each specific objective, in the same order, each a real question.\n"
-        "- gap: one sentence saying what is not yet known that this study will find out, worded as the researcher's own view "
+        "- gap: one sentence of at most 45 words saying what is not yet known that this study will find out, worded as the researcher's own view "
         "('Little is known about…', 'Few studies have examined…'), about this topic, these people and this place only.\n"
         "- design: the one that fits the objectives, as one of: " + ", ".join(_prop.DESIGNS) + " (relationships, differences, "
         "levels and prevalence call for a quantitative design; experiences and meanings for a qualitative one).\n"

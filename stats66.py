@@ -978,7 +978,7 @@ def _hypothesis_notes(s):
 
 # 6.6, round 104 (the owner, 21 Nov 2026 00:47: "Raise the app's validity."): a ratio's words and a correlation's sign, held to its own figure. "Late phone use increased the odds of poor
 # sleep (OR = 0.62)" says the other way from its own figure (below 1 is lower odds); "a positive correlation (r = −.32)" too.
-_RATIO_ONE = re.compile(r"(?<![A-Za-z])(?P<lab>a?OR|AOR|aOR|RR|aRR|HR|aHR|IRR|PR|odds\s+ratio|risk\s+ratio|hazard\s+ratio|relative\s+risk)"
+_RATIO_ONE = re.compile(r"(?<![A-Za-z])(?P<lab>a?OR|AOR|aOR|COR|cOR|RR|aRR|HR|aHR|IRR|PR|odds\s+ratio|risk\s+ratio|hazard\s+ratio|relative\s+risk)"
                         r"\s*(?:[:=]\s*|of\s+|was\s+|\s)(?P<v>\d*\.?\d+)(?!\s*[-–]\s*\d)")
 _RATIO_UP_W = re.compile(r"\b(?:increased?|increases|increasing|higher|greater|more\s+likely|elevated|raised|risk\s+factors?|twice|doubled?|"
                          r"tripled?|times\s+(?:more|higher|as\s+likely))\b", re.I)
@@ -1003,6 +1003,7 @@ def _direction_notes(s):
         what = "risk" if re.search(r"RR|risk", lab) else "hazard" if re.search(r"HR|hazard", lab) else "rate" if "IRR" in lab else \
             "prevalence" if lab == "PR" else "odds"
         rest = s[:m.start()] + " " + s[m.end():]
+        rest = re.sub(r"(?<![\d.])0?\.\d+\s+times\s+as\s+(?:likely|high)\b", " ", rest)   # (6.6, round 184: "0.59 times as likely" is lower)
         up, down = bool(_RATIO_UP_W.search(rest)), bool(_RATIO_DOWN_W.search(rest))
         if v is not None and 0 < v < 1 and up and not down:
             notes.append({"note": f"{lab} = {m.group('v')} is below 1: lower {what}, not higher.", "kind": "value", "decision": False})
@@ -5101,6 +5102,8 @@ def spss_rel_check(text, counted=None):
         if not v_ok or alpha_bad or ri is None or vi is None or vi <= 0:
             continue
         s_i, h_i = num(it, "std. deviation"), h_of(it["std. deviation"])
+        if s_i is None or s_i <= 0:
+            continue                              # (6.6, round 180: an SD of 0 or "-0" can't be worked through)
         vals = []
         for VV in (V - h_of(V_t), V + h_of(V_t)):
             for vv in (vi - h_of(vi_t), vi + h_of(vi_t)):
@@ -7503,6 +7506,7 @@ _XT_NOT_O = re.compile(r"^(?:the\s+)?(?:respondents?|participants?|students?|stu
 def _xt_outcome(caption):
     """The outcome a table's title names ("Factors associated with self-medication" → "self-medication"), or None."""
     cap = re.sub(r"^table\s+[\d.]+\s*[:.]?\s*", "", (caption or "").strip(), flags=re.I)
+    cap = re.sub(r"\s*\((?:[Nn]\s*=\s*[\d,]+|[^()]*\d[^()]*)\)\s*\.?\s*$", "", cap)      # (6.6, round 174: "… (N = 421)")
     for rx in _XT_CAP:
         m = rx.search(cap)
         if m and not _XT_NOT_O.match(m.group("o").strip()):
@@ -7639,6 +7643,7 @@ _RC_SIGN = re.compile(r"\b(?P<w>positive(?:ly)?|negative(?:ly)?|inverse(?:ly)?)\
 _RC_OWN = re.compile(r"(?<![A-Za-z])(?:B|b|β|beta|Beta|AOR|OR|Exp\s*\(\s*B\s*\))\s*=", re.I)
 _RC_NEG = re.compile(r"\b(?:not|no|never)\s+(?:\w+\s+)?(?:positive|negative|inverse)|\b(?:not|n['’]t)\s+(?:\w+\s+)?(?:predict|associat|relat|influenc|affect)", re.I)
 _RC_DV = re.compile(r"^[a-e]\.\s*dependent\s+variable\s*:\s*(?P<dv>.+?)\s*$", re.I)
+_RC_BETA = re.compile(r"^(?:standardi[sz]ed\s+(?:coefficients?\s+)?)?(?:beta|β)(?:\s*\(std\.?\))?$", re.I)   # 6.6, round 182
 
 
 def _rc_tables(lines, caption=None):
@@ -7661,7 +7666,10 @@ def _rc_tables(lines, caption=None):
                         heads[key] = k
         if "b" in heads and "se" in heads and any(k in heads for k in ("wald", "t", "z", "expb")):
             cur = {"cols": heads, "rows": {}, "kind": "logit" if ("wald" in heads or "expb" in heads) else "linear",
-                   "dv": _xt_outcome(caption) if caption else None}
+                   "dv": _xt_outcome(caption) if caption else None,
+                   # 6.6, round 182: each row's Beta and Sig., and the models the table holds ("1", "2": SPSS's model numbers)
+                   "beta_col": next((k for k, c in enumerate(cells) if _RC_BETA.match((c or "").strip())), None),
+                   "beta": {}, "p": {}, "models": set()}
             out.append(cur)
             continue
         if cur is None:
@@ -7672,12 +7680,19 @@ def _rc_tables(lines, caption=None):
             cur["dv"] = m.group("dv")
             continue
         lk, lab = _row_label(cells)
+        if lk == 1 and first and _STEP_NO.match(first):
+            cur["models"].add(first.lower())
         if lk is None or re.match(r"^\s*\(?\s*constant\b", lab, re.I) or re.search(r"\(\d+\)\s*$", lab) or len(cells) <= cur["cols"]["b"]:
             continue
         b_t = (cells[cur["cols"]["b"]] or "").strip()
         if _num_cell(b_t) is None or b_t.lower().startswith("ref"):
             continue
         cur["rows"].setdefault(lab.lower(), (lab, b_t))
+        kb, kp = cur["beta_col"], cur["cols"].get("p")
+        if kb is not None and kb < len(cells) and _num_cell((cells[kb] or "").strip()) is not None:
+            cur["beta"].setdefault(lab.lower(), (cells[kb] or "").strip().rstrip("*"))
+        if kp is not None and kp < len(cells) and _p_cell((cells[kp] or "").strip().rstrip("*")):
+            cur["p"].setdefault(lab.lower(), (cells[kp] or "").strip().rstrip("*"))
     return [t for t in out if t["rows"]]
 
 
@@ -7900,13 +7915,1372 @@ def apa_corr_check(text):
 
 
 
+# 6.6, round 174 (the owner, 21 Nov 2026 00:47: "Raise the app's validity."): "more likely", held to the odds ratios people type the
+# way public-health theses set them out ("Variable | COR (95% CI) | p-value | AOR (95% CI) | p-value", a variable's heading row, its
+# reference category "Ref" or "1.00"): "females were more likely than males to self-medicate" where Female's AOR is 0.62 against
+# Male's reference; "rural respondents had higher odds of self-medication" where Rural's is below 1. The adjusted ratio unless the
+# sentence says "crude", "unadjusted" or "bivariate"; a variable of two categories may be compared with its reference without
+# "than". The outcome as rounds 168 and 169 read it (the title's, or a category the clause names). Ratios within their rounding
+# stand.
+_OS_UPX = re.compile(r"\b(?:more|less)\s+likely\b|\b(?:higher|greater|increased|lower|reduced|decreased)\s+(?:odds|risk|likelihood|chances?)\b", re.I)
+_OS_CRUDE = re.compile(r"\b(?:crude|unadjusted|bivariate|bivariable)\b", re.I)
+
+
+def _os_sets(lines, caption=None):
+    """Typed odds-ratio tables: [{"cv", "name" (COR/AOR…), "groups": [(category, ratio, is the reference)], "var"}], one per
+    variable and ratio column."""
+    cells = [_cells_keep(l) for l in lines]
+    out, cols, var, cur, heads = [], None, None, {}, {}
+    cv = _xt_outcome(caption) if caption else None
+
+    def flush():
+        for (v, k), gs in cur.items():
+            if len(gs) >= 2 and any(r_ for _g, _e, r_ in gs):
+                h_ = heads.get(k, "")
+                out.append({"cv": cv, "name": cols[k][0] if cols and k in cols else "ratio", "groups": gs, "var": v,
+                            "crude": bool(re.search(r"^\s*c(?:or|rr|pr|hr)\b|\b(?:crude|unadjusted|bivariate|bivariable)\b", h_, re.I))})
+        cur.clear()
+    for cs in cells:
+        low = [(c or "").strip() for c in cs]
+        oc = _or_cols(cs)
+        if oc:
+            flush()
+            cols, var = oc, None
+            heads = {k: (cs[k] or "").strip() for k in oc}
+            continue
+        if not cols:
+            continue
+        filled = [c for c in low if c]
+        if not filled:
+            continue
+        if len(filled) == 1 and not re.search(r"\d", filled[0]) and low[0]:
+            flush()
+            var = _ss_lab(filled[0])
+            continue
+        labs = []
+        for c in low:
+            if _ss_isnum(c) or _OR_CELL.match(c) or _OR_REF.match(c):
+                break
+            labs.append(c)
+        ne = [x for x in labs if x]
+        if not ne:
+            continue
+        if len(ne) >= 2 and labs[0]:
+            flush()
+            var = _ss_lab(ne[0])
+        cat = ne[-1]
+        if not var:
+            continue
+        for k in cols:
+            c = low[k] if k < len(low) else ""
+            m = _OR_CELL.match(c)
+            if _OR_REF.match(c) or c in ("1", "1.0", "1.00", "1.000") or re.match(r"^1(?:\.0+)?\s*\((?:ref\.?|reference)\)$", c, re.I):
+                cur.setdefault((var, k), []).append((cat, "1.00", True))
+            elif m:
+                cur.setdefault((var, k), []).append((cat, m.group("e"), False))
+            elif re.fullmatch(r"\d+\.\d+", c) and k + 1 < len(low) and _CI_CELL.match(low[k + 1] or ""):
+                cur.setdefault((var, k), []).append((cat, c, False))
+    flush()
+    return out
+
+
+def odds_text_check(text):
+    out, said = [], set()
+    lines = str(text or "").split("\n")
+    kinds = [_ts_kind_line(raw) for raw in lines]
+    blocks, cur = [], None
+    for i, k in enumerate(kinds):
+        typ = "table" if k in ("T", "C") else "prose" if k == "P" else None
+        if typ is None:
+            continue
+        if cur and cur["type"] == typ:
+            cur["idx"].append(i)
+        else:
+            cur = {"type": typ, "idx": [i]}
+            blocks.append(cur)
+    tables = [b for b in blocks if b["type"] == "table"]
+    for b in tables:
+        cap = next((lines[i] for i in b["idx"] if kinds[i] == "C" and _TT_CAPTION.search(lines[i])), None)
+        b["os"] = _os_sets(lines[b["idx"][0]:b["idx"][-1] + 1], cap)
+        b["no"] = next((m.group(1) for i in b["idx"] for m in [_TT_CAPTION.search(lines[i])] if m and kinds[i] == "C"), None)
+    if not any(b["os"] for b in tables):
+        return out
+    for bi, b in enumerate(blocks):
+        if b["type"] != "prose":
+            continue
+        near = [x for x in (blocks[bi - 1] if bi > 0 else None, blocks[bi + 1] if bi + 1 < len(blocks) else None) if x is not None and x.get("os")]
+        para = " ".join(lines[i].strip() for i in b["idx"])
+        for sent in sentences(para):
+            if _TS_CITE.search(sent) or _TS_OTHER.search(sent) or _NC_SENT.search(sent):
+                continue
+            st = _clean(sent)
+            named = {m.group(1) for m in _TT_CAPTION.finditer(st)}
+            pool = [t for t in tables if t["no"] in named and t.get("os")] if named else near
+            if len(pool) != 1:
+                continue
+            where = f"Table {pool[0]['no']}" if named and pool[0]["no"] else "The table beside it"
+            crude = bool(_OS_CRUDE.search(st))
+            bounds = [0] + [m.end() for m in _CLAUSE.finditer(st)] + [len(st)]
+            for a, z in zip(bounds, bounds[1:]):
+                c = st[a:z]
+                if (_NC_CLAUSE.search(c) or _P.search(c) or re.search(r"\d\s*%", c) or _RC_OWN.search(c)
+                        or re.search(r"\b(?:not|no|never|neither|nor)\b", c, re.I)):
+                    continue
+                up = bool(_XA_UP.search(c) or re.search(r"\b(?:higher|greater|increased)\s+(?:odds|risk|likelihood|chances?)\b", c, re.I))
+                down = bool(_XA_DOWN.search(c) or re.search(r"\b(?:lower|reduced|decreased)\s+(?:odds|risk|likelihood|chances?)\b", c, re.I))
+                if up == down or not _OS_UPX.search(c):
+                    continue
+                low = c.lower()
+                sets = []
+                for v_ in dict.fromkeys(y["var"] for y in pool[0]["os"]):
+                    of_v = [y for y in pool[0]["os"] if y["var"] == v_]
+                    pick = [y for y in of_v if y["crude"] == crude] or (of_v if len(of_v) == 1 else [])
+                    sets += pick[:1] if len(pick) == 1 else []
+                for x in sets:
+                    labs = [g for g, _e, _r in x["groups"] if g.strip().lower() not in _GC_STOP and len(g.strip()) > 2]
+                    hits = {g: sp for g in labs for sp in [_gc_find(low, g)] if sp}
+                    hits = {g: sp for g, sp in hits.items() if not any(o != g and o2[0] <= sp[0] and sp[1] <= o2[1] and o2 != sp for o, o2 in hits.items())}
+                    if not hits:
+                        continue
+                    th = _GC_THAN.search(c)
+                    if th and len(hits) == 2:
+                        after = [g for g, sp in hits.items() if sp[0] >= th.end() and _GC_AFTER.match(c[th.end():sp[0]]) and
+                                 _GC_AFTER.match(c[th.end():sp[0]]).end() == sp[0] - th.end()]
+                        before = [g for g, sp in hits.items() if sp[1] <= th.start()]
+                        if len(after) != 1 or len(before) != 1:
+                            continue
+                        g1, g2 = before[0], after[0]
+                    elif not th and len(hits) == 1 and len(x["groups"]) == 2:
+                        g1 = next(iter(hits))
+                        g2 = next(g for g, _e, _r in x["groups"] if g != g1)
+                    else:
+                        continue
+                    if not x["cv"] or not _xa_where(c, x["cv"]):
+                        continue
+                    ow = _xa_where(c, x["cv"])
+                    pre = c[:ow[0]]
+                    anchor = max([m.end() for m in re.finditer(r"\b(?:to|of|for|with)\b", pre, re.I)] + [-1])
+                    if anchor < 0 or not _xa_fill_ok(c[anchor:ow[0]]):
+                        if not _xa_fill_ok(c[:ow[0]], _XA_SUBJ):
+                            continue
+                    ev = {g: (float(e), e, r_) for g, e, r_ in x["groups"]}
+                    e1, e2 = ev[g1], ev[g2]
+                    h = 0.5 * 10 ** -_dec(e1[1]) + 0.5 * 10 ** -_dec(e2[1])
+                    ref_t = lambda g, e: f"{g} (the reference)" if e[2] else f"{g} {e[1]}"
+                    shown = f"{x['name']} {ref_t(g1, e1)} and {ref_t(g2, e2)}"
+                    note = None
+                    if up and e1[0] < e2[0] - h - 1e-9:
+                        note = f"{where} gives the {shown}: lower odds for {g1}, not higher."
+                    elif down and e1[0] > e2[0] + h + 1e-9:
+                        note = f"{where} gives the {shown}: higher odds for {g1}, not lower."
+                    if note and (sent, note) not in said:
+                        said.add((sent, note))
+                        out.append({"s": sent[:500], "note": note, "kind": "value", "decision": False})
+                    break
+    return out
+
+
+
+# 6.6, round 175 (the owner, 21 Nov 2026 00:47: "Raise the app's validity."): "a significant difference", held to the test beside it
+# where round 163 can't find the variable in a row: a one-way ANOVA (its variable on the line under "ANOVA", its Between Groups
+# Sig.), a Mann–Whitney or Kruskal–Wallis test's Test Statistics (a column for each variable, its Asymp. Sig.) and a paired t-test
+# (its pair "Before - After" and Sig. (2-tailed)): "there was a significant difference in knowledge scores across the levels of study"
+# where the ANOVA's Sig. is .214; "no significant difference in scores before and after" where the paired test's is .000. Only a
+# clause that names the variable (or both members of the pair) and a difference; "between groups", a test's own figures or p, a
+# question, a hypothesis or an aim is left alone (rounds 163, 154; round 166).
+_DF_WORD = re.compile(r"\bdiffer\w*|\bvar(?:y|ied|ies)\b|\bdistinction\b", re.I)
+
+
+def _df_tests(lines):
+    """[(variable, its words to find, test name, Sig. text)] of the one-way ANOVAs, rank tests and paired t-tests in a cluster."""
+    out = []
+    cells = [_cells_keep(l) for l in lines]
+    for i, cs in enumerate(cells):
+        filled = [(c or "").strip() for c in cs if (c or "").strip()]
+        if len(filled) == 1 and re.match(r"^anova[a-e]?$", filled[0], re.I):
+            var, j = None, i + 1
+            while j < len(lines) and len([c for c in cells[j] if (c or "").strip()]) == 1:
+                var = var or next((c or "").strip() for c in cells[j] if (c or "").strip())
+                j += 1
+            if j >= len(lines) or not var:
+                continue
+            low = [(c or "").strip().lower() for c in cells[j]]
+            kp = next((k for k, c in enumerate(low) if re.match(r"^sig\.?$", c)), None)
+            if kp is None:
+                continue
+            for k2 in range(j + 1, min(len(lines), j + 5)):
+                first = (cells[k2][0] or "").strip().lower() if cells[k2] else ""
+                if first == "between groups" and kp < len(cells[k2]) and _p_cell(cells[k2][kp]):
+                    out.append((var, [var], "the ANOVA", cells[k2][kp].strip()))
+                    break
+    _blocks, ts_list = _np_read(lines)
+    for ts in ts_list:
+        cols = ts.get("cols") or []
+        rows = ts.get("rows") or {}
+        pr = rows.get("p2") or rows.get("p")
+        if not pr or not cols:
+            continue
+        name = "the Mann–Whitney test" if "u" in rows else "the Kruskal–Wallis test" if "h" in rows else None
+        if not name:
+            continue
+        for k, var in enumerate(cols):
+            if var and k < len(pr[0]) and _p_cell(pr[0][k]):
+                out.append((var, [var], name, pr[0][k]))
+    for i, cs in enumerate(cells):                    # (Paired Samples Test: "Pair 1 | Before - After | … | Sig. (2-tailed)")
+        low = [(c or "").strip().lower() for c in cs]
+        if "sig. (2-tailed)" not in low or "t" not in low:
+            continue
+        kp = low.index("sig. (2-tailed)")
+        for k2 in range(i + 1, min(len(lines), i + 12)):
+            c2 = cells[k2]
+            if len(c2) > 1 and re.match(r"^pair\s*\d+$", (c2[0] or "").strip(), re.I) and " - " in (c2[1] or ""):
+                a_, b_ = [x.strip() for x in c2[1].split(" - ", 1)]
+                v = (c2[-1] or "").strip() if len(c2) <= kp else (c2[kp] or "").strip()
+                v = v if _p_cell(v) else next(((x or "").strip() for x in reversed(c2) if _p_cell((x or "").strip())), "")
+                if a_ and b_ and _p_cell(v):
+                    out.append((f"{a_} - {b_}", [a_, b_], "the paired t-test", v))
+    return out
+
+
+def difference_check(text):
+    out, said = [], set()
+    lines = str(text or "").split("\n")
+    kinds = [_ts_kind_line(raw) for raw in lines]
+    blocks, cur = [], None
+    for i, k in enumerate(kinds):
+        typ = "table" if k in ("T", "C") else "prose" if k == "P" else None
+        if typ is None:
+            continue
+        if cur and cur["type"] == typ:
+            cur["idx"].append(i)
+        else:
+            cur = {"type": typ, "idx": [i]}
+            blocks.append(cur)
+    tables = [b for b in blocks if b["type"] == "table"]
+    for b in tables:
+        b["df"] = _df_tests(lines[b["idx"][0]:b["idx"][-1] + 1])
+        b["no"] = next((m.group(1) for i in b["idx"] for m in [_TT_CAPTION.search(lines[i])] if m and kinds[i] == "C"), None)
+    if not any(b["df"] for b in tables):
+        return out
+    for bi, b in enumerate(blocks):
+        if b["type"] != "prose":
+            continue
+        near = [x for x in (blocks[bi - 1] if bi > 0 else None, blocks[bi + 1] if bi + 1 < len(blocks) else None) if x is not None and x.get("df")]
+        para = " ".join(lines[i].strip() for i in b["idx"])
+        for sent in sentences(para):
+            if _TS_CITE.search(sent) or _TS_OTHER.search(sent) or _NC_SENT.search(sent):
+                continue
+            st = _clean(sent)
+            named = {m.group(1) for m in _TT_CAPTION.finditer(st)}
+            pool = [t for t in tables if t["no"] in named and t.get("df")] if named else near
+            if len(pool) != 1:
+                continue
+            where = f"Table {pool[0]['no']}" if named and pool[0]["no"] else "The table beside it"
+            am = _ALPHA_SET.search(st)
+            alpha = float(am.group("a")) if am and am.group("a") else (float(am.group("pc")) / 100 if am and am.group("pc") else 0.05)
+            a_str = f"{alpha:.{max(2, len(repr(alpha).split('.')[1]))}f}".lstrip("0")
+            bounds = [0] + [m.end() for m in _CLAUSE.finditer(st)] + [len(st)]
+            for a, z in zip(bounds, bounds[1:]):
+                c = st[a:z]
+                if (not _DF_WORD.search(c) or _NC_CLAUSE.search(c) or _P.search(c) or _AS_SIG.search(c) or _AS_PV.search(c)
+                        or re.search(r"\b(?:between|within)\s+(?:the\s+)?groups\b", c, re.I) or _TS_STAT_BEFORE.search(c)):
+                    continue
+                nonsig = bool(_SIG_NOT.search(c) or re.search(r"\bno\s+(?:statistically\s+)?(?:significant\s+)?differences?\b|\bdid\s+not\s+(?:significantly\s+)?differ\b", c, re.I))
+                sig = not nonsig and bool(_SIG_YES.search(c))
+                if not (sig or nonsig):
+                    continue
+                low = c.lower()
+                hits = [t for t in pool[0]["df"] if all(_cm_find(low, w.lower()) for w in t[1])]
+                if len(hits) != 1:
+                    continue
+                var, _w, test, p_t = hits[0]
+                rel, pv, d = _p_cell(p_t)
+                lo = (rel in ("<", "≤") and pv <= alpha) or (rel == "=" and pv < alpha - 0.5 * 10 ** -d)
+                hi = (rel in (">", "≥") and pv >= alpha) or (rel == "=" and pv > alpha + 0.5 * 10 ** -d)
+                note = None
+                if sig and hi:
+                    note = f"{where} gives {test} for {var} Sig. {p_t} (above {a_str}): not significant, though the sentence says it is."
+                elif nonsig and lo:
+                    note = f"{where} gives {test} for {var} Sig. {p_t} (below {a_str}): significant, though the sentence says it isn’t."
+                if note and (sent, note) not in said:
+                    said.add((sent, note))
+                    out.append({"s": sent[:500], "note": note, "kind": "value", "decision": True})
+    return out
+
+
+
+# 6.6, round 176 (the owner, 21 Nov 2026 00:47: "Raise the app's validity."): what respondents are said to have agreed with, held to
+# the item's mean in the table of item means beside it (round 118's tables: "Statement | SA | A | D | SD | Mean | SD | Decision")
+# and the criterion mean the writing states, or, with none, the table's own decision: "respondents agreed that antibiotics can cure
+# the common cold" where that item's mean is 2.13 under a criterion of 2.50. The item: a row whose words the clause repeats (four
+# in five of its words of four letters or more, "without" and "not" counted; an item with a "not" the clause lacks, or the other way
+# round, is left alone). A mean in the clause is round 164's; a reversed scale (round 141's) is not judged.
+_AG_POS = re.compile(r"\b(?:agreed|agree|affirmed|accepted)\b", re.I)
+_AG_NEG = re.compile(r"\b(?:disagreed|disagree|rejected)\b|\bdid\s+not\s+agree\b", re.I)
+_AG_STOP = {"that", "with", "from", "this", "they", "their", "them", "have", "when", "what", "which", "will", "your", "about", "there", "these",
+            "those", "into", "than", "then", "also", "very", "just", "only", "does", "been", "were", "being", "statement", "statements", "item"}
+_AG_NOT = re.compile(r"\b(?:not|no|never|cannot|can't|don't|doesn't|do\s+not|does\s+not|isn't|aren't)\b", re.I)
+
+
+def _ag_words(t):
+    return [w for w in re.findall(r"[a-z][a-z'-]*", (t or "").lower()) if (len(w) >= 4 or w in ("not", "no")) and w not in _AG_STOP]
+
+
+def agree_text_check(text):
+    out, said = [], set()
+    txt = str(text or "")
+    if _LIK_REVERSED.search(txt):
+        return out
+    rows = [r for r in _mean_rows(txt) if len(_ag_words(r[0])) >= 2]
+    if not rows:
+        return out
+    cm = _CRITERION.search(txt)
+    crit = float(cm.group("c")) if cm else None
+    lines = txt.split("\n")
+    kinds = [_ts_kind_line(raw) for raw in lines]
+    item_lines = {r[4] for r in rows}
+    for i, raw in enumerate(lines):
+        if kinds[i] != "P" or raw.strip() in item_lines:
+            continue
+        for sent in sentences(raw.strip()):
+            if _TS_CITE.search(sent) or _TS_OTHER.search(sent) or _NC_SENT.search(sent) or re.search(r"\d\.\d", sent):
+                continue
+            st = _clean(sent)
+            pos, neg = bool(_AG_POS.search(st)), bool(_AG_NEG.search(st))
+            if pos == neg:
+                continue                              # (neither, or both: "agreed that … but disagreed that …")
+            agree = not neg
+            sw = set(_ag_words(st))
+            best = []
+            for r in rows:
+                iw = _ag_words(r[0])
+                share = sum(1 for w in iw if w in sw) / len(iw)
+                if share >= 0.8:
+                    best.append((share, r))
+            if not best:
+                continue
+            top = max(b_[0] for b_ in best)
+            best = [r for sh, r in best if sh == top]
+            if len(best) != 1:
+                continue
+            label, mean, _sd, dec, _line, shown, _c = best[0]
+            item_not = bool(_AG_NOT.search(label))
+            sent_not = bool(_AG_NOT.search(re.sub(r"\bdid\s+not\s+agree\b", "", st, flags=re.I)))
+            if item_not != sent_not:
+                continue
+            note = None
+            if crit is not None:
+                if agree and mean < crit - 1e-9:
+                    note = f"The table gives “{label[:80]}” a mean of {shown}, below the criterion mean of {cm.group('c')}: not agreed."
+                elif not agree and mean >= crit + 1e-9:
+                    note = f"The table gives “{label[:80]}” a mean of {shown}, at or above the criterion mean of {cm.group('c')}: agreed, not disagreed."
+            elif dec:
+                d_pos = bool(_DEC_POS.match(dec))
+                if agree and not d_pos:
+                    note = f"The table marks “{label[:80]}” “{dec}” (a mean of {shown}): not agreed."
+                elif not agree and d_pos:
+                    note = f"The table marks “{label[:80]}” “{dec}” (a mean of {shown}): agreed, not disagreed."
+            if note and (sent, note) not in said:
+                said.add((sent, note))
+                out.append({"s": sent[:500], "note": note, "kind": "value", "decision": True})
+    return out
+
+
+
+# 6.6, round 177 (the owner, 21 Nov 2026 00:47: "Raise the app's validity."): a null hypothesis rejected or kept, held to its own p:
+# "since p = 0.214 > 0.05, the null hypothesis was rejected" (a p above the level keeps it); "the null hypothesis was accepted (p <
+# .001)" (a p below rejects it); the alternative hypothesis the other way round. The p: the clause's own, else the sentence's only
+# p, else, for a sentence that begins "Therefore", "Hence", "Thus", "So" or "Consequently", the only p of the sentence before it.
+_H0 = r"(?:null\s+hypothes[ie]s(?:\s+\d{1,2})?|(?<![A-Za-z])(?-i:H)\s?(?-i:[0oO₀])\s?\d?(?![A-Za-z]))"
+_H1 = r"(?:alternat(?:e|ive)\s+hypothes[ie]s(?:\s+\d{1,2})?|(?<![A-Za-z])(?-i:H)\s?(?-i:[aAₐ])\s?\d?(?![A-Za-z]))"   # ("H1" numbers hypotheses too: round 97)
+_H0_REJ = re.compile(_H0 + r"[^.;]{0,140}?\b(?:was|is|were|are|has\s+been|have\s+been|will\s+be|should\s+be)\s+(?:therefore\s+|thus\s+|hence\s+|then\s+)?rejected\b|"
+                     r"(?<!to\s)(?<!not\s)\breject(?:ed|s|ing)?\s+(?:the\s+|our\s+)?" + _H0, re.I)
+_H0_KEEP = re.compile(_H0 + r"[^.;]{0,140}?\b(?:was|is|were|are|has\s+been|have\s+been|will\s+be|should\s+be)\s+(?:therefore\s+|thus\s+|hence\s+|then\s+)?"
+                      r"(?:accepted|retained|upheld|supported|sustained|not\s+rejected)\b|"
+                      r"\b(?:fail(?:ed|s)?\s+to\s+reject|(?<!not\s)accept(?:ed|s)?|(?<!not\s)retain(?:ed|s)?|uph[eo]ld|(?:did|does|do|could)\s+not\s+reject)\s+(?:the\s+|our\s+)?" + _H0, re.I)
+_H1_ACC = re.compile(_H1 + r"[^.;]{0,140}?\b(?:was|is|were|are|has\s+been)\s+(?:therefore\s+|thus\s+|hence\s+)?(?:accepted|supported|upheld|retained)\b|"
+                     r"(?<!not\s)\baccept(?:ed|s)?\s+(?:the\s+)?" + _H1, re.I)
+_H1_REJ = re.compile(_H1 + r"[^.;]{0,140}?\b(?:was|is|were|are|has\s+been)\s+(?:therefore\s+|thus\s+|hence\s+)?(?:rejected|not\s+supported)\b|"
+                     r"(?<!to\s)(?<!not\s)\breject(?:ed|s)?\s+(?:the\s+)?" + _H1, re.I)
+_H_SO = re.compile(r"^\s*(?:therefore|hence|thus|so|consequently|as\s+a\s+result|based\s+on\s+(?:this|these|the\s+results?))\b", re.I)
+
+
+def _h_ps(t):
+    """The p's a piece of writing gives: [(relation, value, as written)]."""
+    out = []
+    for m in _P.finditer(t):
+        try:
+            v = float(m.group("p"))
+        except ValueError:
+            continue
+        if 0 <= v <= 1:
+            out.append(({"<=": "≤", ">=": "≥"}.get(m.group("rel"), m.group("rel")), v, m.group("p")))
+    return out
+
+
+def _h_side(rel, v, w, alpha):
+    """"below" / "above" alpha, or None where the p as written doesn't plainly say."""
+    h = 0.5 * 10 ** -_dec(w)
+    if rel in ("<", "≤") and v <= alpha + 1e-12:
+        return "below"
+    if rel in (">", "≥") and v >= alpha - 1e-12:
+        return "above"
+    if rel == "=":
+        if v < alpha - h - 1e-12:
+            return "below"
+        if v > alpha + h + 1e-12:
+            return "above"
+    return None
+
+
+def hypothesis_text_check(text):
+    out, said = [], set()
+    for para in re.split(r"\n\s*\n|\n(?=\S)", str(text or "")):
+        ss = sentences(para.strip())
+        for i, sent in enumerate(ss):
+            st = _clean(sent)
+            if _TS_CITE.search(st) or re.search(r"\?\s*$", st):
+                continue
+            am = _ALPHA_SET.search(st)
+            alpha = float(am.group("a")) if am and am.group("a") else (float(am.group("pc")) / 100 if am and am.group("pc") else 0.05)
+            a_str = f"{alpha:.{max(2, len(repr(alpha).split('.')[1]))}f}".lstrip("0")
+            bounds = [0] + [m.end() for m in _CLAUSE.finditer(st)] + [len(st)]
+            for a, z in zip(bounds, bounds[1:]):
+                c = st[a:z]
+                rej = bool(_H0_REJ.search(c) or _H1_ACC.search(c))
+                keep = bool(_H0_KEEP.search(c) or _H1_REJ.search(c))
+                if rej == keep:
+                    continue
+                ps = _h_ps(c)
+                if not ps:
+                    ps = _h_ps(st)
+                    if not ps and i > 0 and _H_SO.search(st):
+                        ps = _h_ps(_clean(ss[i - 1]))
+                if len({(r_, v_) for r_, v_, _w in ps}) != 1:
+                    continue
+                rel, v, w = ps[0]
+                side = _h_side(rel, v, w, alpha)
+                shown = f"p {rel} {w}"
+                if rej and side == "above":
+                    note = f"{shown} is above {a_str}: the null hypothesis is not rejected (it is retained), though the sentence rejects it."
+                elif keep and side == "below":
+                    note = f"{shown} is below {a_str}: the null hypothesis is rejected, though the sentence keeps it."
+                else:
+                    continue
+                if (sent, note) not in said:
+                    said.add((sent, note))
+                    out.append({"s": sent[:500], "note": note, "kind": "value", "decision": True})
+    return out
+
+
+
+# 6.6, round 178 (the owner, 21 Nov 2026 00:47: "Raise the app's validity."): round 77's reading of reliability in words, held to the
+# Cronbach's alpha beside it when the sentence gives none: "the questionnaire was reliable" or "the scale showed good internal
+# consistency" beside Reliability Statistics (or a typed table of alphas) where every alpha is below 0.70. Only a clause about the
+# instrument (its scale, questionnaire, tool, items, reliability or internal consistency); a lower standard named, a pilot,
+# "questionable" or "poor" is left alone (round 77's _ALPHA_LOWER), as is an alpha the sentence gives itself (round 77's).
+_AL_SUBJ = re.compile(r"\b(?:instruments?|scales?|sub-?scales?|questionnaires?|tools?|items?|alpha|α|reliability|internal\s+consistency|measures?)\b", re.I)
+
+
+def alpha_text_check(text):
+    out, said = [], set()
+    lines = str(text or "").split("\n")
+    kinds = [_ts_kind_line(raw) for raw in lines]
+    blocks, cur = [], None
+    for i, k in enumerate(kinds):
+        typ = "table" if k in ("T", "C") else "prose" if k == "P" else None
+        if typ is None:
+            continue
+        if cur and cur["type"] == typ:
+            cur["idx"].append(i)
+        else:
+            cur = {"type": typ, "idx": [i]}
+            blocks.append(cur)
+    tables = [b for b in blocks if b["type"] == "table"]
+    for b in tables:
+        vals = []
+        for v in _ts_values([lines[i] for i in b["idx"]]).get("alpha", []):
+            try:
+                x = float(v)
+            except ValueError:
+                continue
+            if 0 < x < 1:
+                vals.append((x, v))
+        b["al"] = vals
+        b["no"] = next((m.group(1) for i in b["idx"] for m in [_TT_CAPTION.search(lines[i])] if m and kinds[i] == "C"), None)
+    if not any(b["al"] for b in tables):
+        return out
+    for bi, b in enumerate(blocks):
+        if b["type"] != "prose":
+            continue
+        near = [x for x in (blocks[bi - 1] if bi > 0 else None, blocks[bi + 1] if bi + 1 < len(blocks) else None) if x is not None and x.get("al")]
+        para = " ".join(lines[i].strip() for i in b["idx"])
+        for sent in sentences(para):
+            if (_TS_CITE.search(sent) or _TS_OTHER.search(sent) or _NC_SENT.search(sent) or _ALPHA_VAL.search(sent) or _ALPHA_LOWER.search(sent)
+                    or re.search(r"\b(?:not|no|never|un)\s*reliab|\bunreliab", sent, re.I)):
+                continue
+            st = _clean(sent)
+            named = {m.group(1) for m in _TT_CAPTION.finditer(st)}
+            pool = [t for t in tables if t["no"] in named and t.get("al")] if named else near
+            if len(pool) != 1 or not _ALPHA_CLAIM.search(st) or not _AL_SUBJ.search(st):
+                continue
+            vals = pool[0]["al"]
+            if not all(x < 0.70 - 1e-9 for x, _v in vals):
+                continue
+            where = f"Table {pool[0]['no']}" if named and pool[0]["no"] else "The table beside it"
+            shown = " and ".join(dict.fromkeys(v for _x, v in vals[:3]))
+            note = (f"{where} gives Cronbach’s alpha {shown}: below 0.70, the value usually taken as acceptable, so the scale can’t be called "
+                    f"reliable unless a lower standard is named and explained (0.60 is sometimes accepted for a new scale).")
+            if (sent, note) not in said:
+                said.add((sent, note))
+                out.append({"s": sent[:500], "note": note, "kind": "value", "decision": False})
+    return out
+
+
+
+# 6.6, round 179 (the owner, 21 Nov 2026 00:47: "Raise the app's validity."): what a regression model is said to do, held to its
+# output beside it. "The model explained 64% of the variance in practice" where the Model Summary's R Square is .452 and its
+# Adjusted R Square .441 (often R itself, .672, taken for R²); "between 26.5% and 35.4%" against Cox & Snell's and Nagelkerke's;
+# "the model was not statistically significant" where the regression ANOVA's Sig. (or logistic regression's Omnibus Tests' Model
+# row) is .000. A clause that names its own R², r, F, χ² or p (rounds 79, 152), or a fit test (Hosmer and Lemeshow: rounds 155, 156),
+# is left alone.
+_MS_HEAD = {"R Square": re.compile(r"^r\s*square$", re.I), "Adjusted R Square": re.compile(r"^adjusted\s+r\s*square$", re.I),
+            "Cox & Snell R Square": re.compile(r"^cox\s*(?:&|and)\s*snell\s+r\s*square$", re.I),
+            "Nagelkerke R Square": re.compile(r"^nagelkerke\s+r\s*square$", re.I)}
+_MS_CLAIM = re.compile(r"\b(?:explain\w*|account\w*\s+for|predict\w*)\b(?:[^.;]|\.(?=\d)){0,80}?(?:variance|variation|variability)\b", re.I)   # ("67.2%": a point in a figure)
+_MS_PCT = re.compile(r"(?<![\d.])(?P<p>\d{1,3}(?:\.\d+)?)\s?%")
+_MS_MODEL = re.compile(r"\b(?:the\s+(?:overall\s+|whole\s+|final\s+|full\s+|regression\s+|logistic\s+|fitted\s+)?model|regression\s+model)\b", re.I)
+
+
+def _ms_read(lines):
+    """([(label, value text)] of the R-squares in Model Summary tables, [(test, Sig. text)] of the model tests: the regression
+    ANOVA's Regression row, logistic regression's Omnibus Tests' Model row)."""
+    r2s, tests = [], []
+    cells = [_cells_keep(l) for l in lines]
+    for i, cs in enumerate(cells):
+        low = [(c or "").strip() for c in cs]
+        heads = {lab: k for k, c in enumerate(low) for lab, rx in _MS_HEAD.items() if rx.match(c)}
+        if heads:
+            for j in range(i + 1, min(len(lines), i + 6)):
+                c2 = cells[j]
+                if not any((c or "").strip() for c in c2):
+                    break
+                if not re.match(r"^\d{1,2}$", (c2[0] or "").strip()):
+                    continue                              # (a model's or a step's number first)
+                for lab, k in heads.items():
+                    v = re.sub(r"(?<=\d)[a-e]$", "", (c2[k] or "").strip()) if k < len(c2) else ""
+                    if _num_cell(v) is not None and 0 <= float(v) <= 1:
+                        r2s.append((lab, v))
+        ll = [c.lower() for c in low]
+        if "sig." in ll and "sum of squares" in ll:      # (a regression's ANOVA)
+            kp = ll.index("sig.")
+            for j in range(i + 1, min(len(lines), i + 5)):
+                c2 = cells[j]
+                lab = next(((c or "").strip() for c in c2[:3] if (c or "").strip() and not re.match(r"^\d{1,2}$", (c or "").strip())), "")
+                if lab.lower() == "regression" and kp < len(c2):
+                    v = re.sub(r"(?<=\d)[a-e]$", "", (c2[kp] or "").strip())
+                    if _p_cell(v):
+                        tests.append(("the regression ANOVA", v))
+        if any(re.match(r"^omnibus\s+tests\s+of\s+model\s+coefficients", c, re.I) for c in low if c):
+            kp = None
+            for j in range(i + 1, min(len(lines), i + 8)):
+                c2 = [(c or "").strip() for c in cells[j]]
+                if kp is None and "sig." in [c.lower() for c in c2]:
+                    kp = [c.lower() for c in c2].index("sig.")
+                    continue
+                if kp is not None and any(c.lower() == "model" for c in c2[:3]) and kp < len(c2) and _p_cell(c2[kp]):
+                    tests.append(("the Omnibus Tests of Model Coefficients", c2[kp]))
+    return r2s, tests
+
+
+def model_text_check(text):
+    out, said = [], set()
+    lines = str(text or "").split("\n")
+    kinds = [_ts_kind_line(raw) for raw in lines]
+    blocks, cur = [], None
+    for i, k in enumerate(kinds):
+        typ = "table" if k in ("T", "C") else "prose" if k == "P" else None
+        if typ is None:
+            continue
+        if cur and cur["type"] == typ:
+            cur["idx"].append(i)
+        else:
+            cur = {"type": typ, "idx": [i]}
+            blocks.append(cur)
+    tables = [b for b in blocks if b["type"] == "table"]
+    for b in tables:
+        b["ms"] = _ms_read([lines[i] for i in range(b["idx"][0], b["idx"][-1] + 1)])
+        b["no"] = next((m.group(1) for i in b["idx"] for m in [_TT_CAPTION.search(lines[i])] if m and kinds[i] == "C"), None)
+    if not any(b["ms"][0] or b["ms"][1] for b in tables):
+        return out
+    for bi, b in enumerate(blocks):
+        if b["type"] != "prose":
+            continue
+        near = [x for x in (blocks[bi - 1] if bi > 0 else None, blocks[bi + 1] if bi + 1 < len(blocks) else None) if x is not None and (x.get("ms") or ([], []))[0] + (x.get("ms") or ([], []))[1]]
+        para = " ".join(lines[i].strip() for i in b["idx"])
+        for sent in sentences(para):
+            if _TS_CITE.search(sent) or _TS_OTHER.search(sent) or _NC_SENT.search(sent):
+                continue
+            st = _clean(sent)
+            named = {m.group(1) for m in _TT_CAPTION.finditer(st)}
+            pool = [t for t in tables if t["no"] in named and (t["ms"][0] or t["ms"][1])] if named else near
+            if len(pool) != 1:
+                continue
+            r2s, tests = pool[0]["ms"]
+            where = f"Table {pool[0]['no']}" if named and pool[0]["no"] else "The output beside it"
+            am = _ALPHA_SET.search(st)
+            alpha = float(am.group("a")) if am and am.group("a") else (float(am.group("pc")) / 100 if am and am.group("pc") else 0.05)
+            a_str = f"{alpha:.{max(2, len(repr(alpha).split('.')[1]))}f}".lstrip("0")
+            bounds = [0] + [m.end() for m in _CLAUSE.finditer(st)] + [len(st)]
+            for a, z in zip(bounds, bounds[1:]):
+                c = st[a:z]
+                if _NC_CLAUSE.search(c) or _R_COEF.search(c) or _TS_STAT_BEFORE.search(c) or re.search(r"\bnagelkerke|\bcox\b|\bhosmer|\bgoodness|\bfit(?:ted|s)?\b", c, re.I):
+                    continue
+                note, dec = None, False
+                if r2s and _MS_CLAIM.search(c) and not _P.search(c):
+                    pcts = [m.group("p") for m in _MS_PCT.finditer(c)]
+                    if pcts:
+                        ok = lambda p_: any(abs(float(p_) - 100 * float(v)) <= 0.5 * 10 ** -_dec(p_) + 0.5 * 10 ** (2 - _dec(v)) + 1e-9 for _l, v in r2s)
+                        bad = [p_ for p_ in pcts if not ok(p_)]
+                        if bad:
+                            shown = " and ".join(dict.fromkeys(f"{lab} {v} ({100 * float(v):.1f}%)" for lab, v in r2s[:4]))
+                            note = f"{where} gives {shown}, not {bad[0]}%."
+                if note is None and tests and _MS_MODEL.search(c) and not _P.search(c):
+                    nonsig = bool(_SIG_NOT.search(c))
+                    sig = not nonsig and bool(_SIG_YES.search(c))
+                    if sig or nonsig:
+                        sides = set()
+                        for _n, v in tests:
+                            rel, pv, d = _p_cell(v)
+                            lo = (rel in ("<", "≤") and pv <= alpha) or (rel == "=" and pv < alpha - 0.5 * 10 ** -d)
+                            hi = (rel in (">", "≥") and pv >= alpha) or (rel == "=" and pv > alpha + 0.5 * 10 ** -d)
+                            sides.add("lo" if lo else "hi" if hi else "?")
+                        if len(sides) == 1:
+                            side = next(iter(sides))
+                            name, v = tests[0]
+                            if sig and side == "hi":
+                                note, dec = f"{where} gives {name} Sig. {v} (above {a_str}): the model is not significant, though the sentence says it is.", True
+                            elif nonsig and side == "lo":
+                                note, dec = f"{where} gives {name} Sig. {v} (below {a_str}): the model is significant, though the sentence says it isn’t.", True
+                if note and (sent, note) not in said:
+                    said.add((sent, note))
+                    out.append({"s": sent[:500], "note": note, "kind": "value", "decision": dec})
+    return out
+
+
+
+# 6.6, round 180 (the owner, 21 Nov 2026 00:47: "Raise the app's validity."): a list of variables, each with its own p, said all to be
+# significant (or all not): "age (p = .021), sex (p = .330) and residence (p < .001) were significantly associated with self-medication"
+# lists sex with the significant ones; "there was no significant association between self-medication and age (p = .021), sex (p =
+# .330) or residence (p = .410)" lists age with the ones that aren't. Round 113 holds a clause with one p; this one, a clause with two or
+# more, each in its own brackets after its variable. A bracket with two p's (crude and adjusted), a marginal word or a p at the line is
+# left alone.
+_PL_ITEM = re.compile(r"(?P<lab>[A-Za-z][A-Za-z'’\- ]{0,60}?)\s*\((?P<in>[^()]*?(?<![A-Za-z])[pP]s?\s*(?:-?\s*values?\s*)?(?:<=|>=|≤|≥|=|<|>)\s*\d*\.?\d+[^()]*)\)")
+_PL_LEAD = re.compile(r"^(?:(?:and|or|between|with|of|the|in|for|by|to|nor|both|either|neither|as\s+well\s+as)\s+)+", re.I)
+
+
+def _plist_notes(s):
+    notes = []
+    am = _ALPHA_SET.search(s)
+    alpha = float(am.group("a")) if am and am.group("a") else (float(am.group("pc")) / 100 if am and am.group("pc") else 0.05)
+    a_str = f"{alpha:.{max(2, len(repr(alpha).split('.')[1]))}f}".lstrip("0")
+    bounds = [0] + [m.end() for m in _CLAUSE.finditer(s)] + [len(s)]
+    for a, z in zip(bounds, bounds[1:]):
+        c = s[a:z]
+        items = list(_PL_ITEM.finditer(c))
+        if len(items) < 2 or re.search(r"\brespectively\b", c, re.I) or _MARGINAL.search(c):
+            continue
+        nonsig = bool(_SIG_NOT.search(c) or re.search(r"\bno\s+(?:statistically\s+)?significant\b", c, re.I))
+        sig = not nonsig and bool(_SIG_YES.search(c))
+        if not (sig or nonsig):
+            continue
+        if (sig and re.search(r"\b(?:not|nor|neither|except)\b", c, re.I)) or re.search(r"\bexcept\b", c, re.I):
+            continue                                  # ("significant for the control group (p = .02) and not for the intervention group (p = .31)")
+        for m in items:
+            ps = list(_P.finditer(m.group("in")))
+            if len(ps) != 1:
+                continue
+            rel = {"<=": "≤", ">=": "≥"}.get(ps[0].group("rel"), ps[0].group("rel"))
+            try:
+                v = float(ps[0].group("p"))
+            except ValueError:
+                continue
+            if not 0 <= v <= 1:
+                continue
+            side = _h_side(rel, v, ps[0].group("p"), alpha)
+            words = _PL_LEAD.sub("", re.split(r"\b(?:and|or|between|with|nor)\b|,", m.group("lab"))[-1].strip()).split()
+            lab = " ".join(words[-4:]) if words else "it"
+            shown = f"p {rel} {ps[0].group('p')}"
+            if sig and side == "above":
+                notes.append({"note": f"{shown} (beside “{lab}”) is above {a_str}: not significant, though the sentence counts it with the significant ones.",
+                              "kind": "value", "decision": True})
+            elif nonsig and side == "below":
+                notes.append({"note": f"{shown} (beside “{lab}”) is below {a_str}: significant, though the sentence counts it with the ones that aren’t.",
+                              "kind": "value", "decision": True})
+    return notes
+
+
+
+# 6.6, round 181 (the owner, 21 Nov 2026 00:47: "Raise the app's validity."): how many times, held to the sentence's own ratio.
+# "Females were twice as likely to self-medicate (AOR = 1.20)", "three times more likely (OR = 1.52)", "half as likely (AOR = 0.85)":
+# a ratio of 1.20 is not twice. And the odds in per cent: "(AOR = 1.52) … a 152% increase in the odds" (it is 52%: the ratio less 1);
+# "(AOR = 0.62) … 62% lower odds" (it is 38%). Words allow about a fifth either way ("twice" from 1.6 to 2.4); a figure ("2.5 times")
+# its own rounding; "N times more likely" may mean N or N + 1 times. One ratio in the sentence; round 104 holds its direction.
+_MX_WORDS = {"twice": 2.0, "two": 2.0, "double": 2.0, "doubled": 2.0, "three": 3.0, "thrice": 3.0, "triple": 3.0, "tripled": 3.0,
+             "four": 4.0, "five": 5.0, "six": 6.0, "half": 0.5, "a third": 1 / 3.0, "one third": 1 / 3.0, "a quarter": 0.25}
+_MX_TIMES = re.compile(r"\b(?P<w>twice|thrice|half|a\s+third|one\s+third|a\s+quarter|two|three|four|five|six|\d+(?:\.\d+)?)\s*(?P<t>times|-?\s?fold|x)?\s+"
+                       r"(?P<k>as\s+(?:likely|high|great)|more\s+likely|less\s+likely|higher|greater|lower|the\s+(?:odds|risk|likelihood|chances?))\b|"
+                       r"\b(?P<w2>doubled?|tripled?)\s+(?:the\s+)?(?P<k2>odds|risk|likelihood|chances?)\b", re.I)
+_MX_PCT = re.compile(r"(?P<p>\d+(?:\.\d+)?)\s?%\s+(?P<d>higher|greater|more|increased|increase|rise|lower|less|reduced|reduction|decrease|decreased|fewer)\b"
+                     r"(?:\s+in)?\s+(?:the\s+)?(?:odds|risk|likelihood|chances?)\b|"
+                     r"(?P<p2>\d+(?:\.\d+)?)\s?%\s+(?P<d2>more|less)\s+likely\b", re.I)
+
+
+def _times_notes(s):
+    notes = []
+    ratios = list(_RATIO_ONE.finditer(s))
+    if len(ratios) != 1:
+        return notes
+    m = ratios[0]
+    try:
+        r = float(m.group("v"))
+    except ValueError:
+        return notes
+    if r <= 0:
+        return notes
+    lab = re.sub(r"\s+", " ", m.group("lab"))
+    rh = 0.5 * 10 ** -_dec(m.group("v"))
+    for x in _MX_TIMES.finditer(s):
+        if x.start() <= m.start() < x.end():
+            continue
+        w = (x.group("w") or x.group("w2") or "").lower()
+        w = re.sub(r"\s+", " ", w)
+        kind = (x.group("k") or x.group("k2") or "").lower()
+        if x.group("w") and re.fullmatch(r"\d+(?:\.\d+)?", w) and not x.group("t"):
+            continue                                  # (a number with no "times": "2 higher", not a multiple)
+        if w in _MX_WORDS:
+            want = [_MX_WORDS[w]]
+            tol = lambda a, b: abs(a / b - 1) <= 0.2 + rh / b
+        else:
+            try:
+                n = float(w)
+            except ValueError:
+                continue
+            want = [n] + ([n + 1] if "more" in kind else [])
+            tol = lambda a, b, d=_dec(w): abs(a - b) <= 0.5 * 10 ** -d + rh + 1e-9
+        if "less" in kind or "lower" in kind:
+            want = [1 / v for v in want if v > 0] if all(v >= 1 for v in want) else want
+        if any(tol(r, v) for v in want):
+            continue
+        said = x.group(0).strip()
+        notes.append({"note": f"{lab} = {m.group('v')} is not “{said}”: that would be a ratio of about {want[0]:.2g}.", "kind": "value", "decision": False})
+        break
+    for x in _MX_PCT.finditer(s):
+        p_ = float(x.group("p") or x.group("p2"))
+        d = (x.group("d") or x.group("d2") or "").lower()
+        down = d in ("lower", "less", "reduced", "reduction", "decrease", "decreased", "fewer")
+        real = (1 - r) * 100 if down else (r - 1) * 100
+        if real <= 0:
+            continue                                  # (which way: round 104's)
+        h = 0.5 * 10 ** -_dec(x.group("p") or x.group("p2")) + 100 * rh + 0.5
+        if abs(p_ - real) > h:
+            how = f"1 − {m.group('v')}" if down else f"{m.group('v')} − 1"
+            notes.append({"note": f"{lab} = {m.group('v')} means {real:.0f}% {'lower' if down else 'higher'} odds ({how}), not {x.group('p') or x.group('p2')}%.",
+                          "kind": "value", "decision": False})
+            break
+    return notes
+
+
+
+# 6.6, round 182 (the owner, 21 Nov 2026 00:47: "Raise the app's validity."): a linear regression's coefficients in words, held to
+# the coefficient table beside it (round 170's tables: SPSS's Coefficients, or a typed table under a title naming the outcome).
+# (1) What a change in a predictor goes with: "for every one-unit increase in knowledge, practice increased by 0.45" where
+# Knowledge's B is .245, or "increased" where B is negative; "a 10-point increase" with ten times B; "a one standard deviation
+# increase in stress … a 0.31 standard deviation rise in practice" with Beta. (2) Which predictor is the strongest: "knowledge was
+# the strongest predictor of practice" where another predictor (a significant one, where the table gives Sig.) has the larger
+# Beta; "stress was a stronger predictor of practice than knowledge" the other way round. Beta compares predictors; B doesn't
+# (each B is in its own variable's units), so a table without Beta is not judged on (2); nor is a table of several models, or a
+# logistic regression (its odds: round 181). A clause with "not", "rather than", another predictor (outside "controlling for …"),
+# the odds, a percentage, or its own coefficient (rounds 104 and 153, for (1)) is left alone; so are a question, a hypothesis, an
+# aim and a cited finding.
+_UC_NUMW = {"one": 1.0, "two": 2.0, "three": 3.0, "four": 4.0, "five": 5.0, "ten": 10.0}
+_UC_UNIT = r"(?P<u>units?|points?|years?|standard[-\s]deviations?|SDs?)"
+_UC_DIRW = r"(?P<d>increase|rise|increment|gain|decrease|reduction|drop|decline|fall|change)"
+_UC_P1 = re.compile(r"\b(?:an?|one|each|every|per|with\s+(?:each|every))\s+(?:additional\s+|extra\s+|further\s+)?"
+                    r"(?:(?P<m>\d*\.\d+|\d+|one|two|three|four|five|ten)\s*(?:-\s*|\s+))?" + _UC_UNIT + r"\s*(?:-\s*)?(?:" + _UC_DIRW + r"\s+)?(?:in|of|on)\s+", re.I)
+_UC_P2 = re.compile(r"\ban?\s+(?:about\s+|approximately\s+|estimated\s+|average\s+)?(?P<m>\d*\.\d+|\d+)\s+" + _UC_DIRW + r"\s+(?:in|of)\s+", re.I)
+_UC_P3 = re.compile(r"\b(?P<d>increase[sd]?|increasing|rise[sn]?|rising|rose|decrease[sd]?|decreasing|reduce[sd]?|reducing|drop(?:ped|s)?|dropping|"
+                    r"decline[sd]?|declining|fall(?:s|en|ing)?|fell|chang(?:e[sd]?|ing)|go(?:es)?\s+up|went\s+up|go(?:es)?\s+down|went\s+down)\s+"
+                    r"(?:[A-Za-z'’-]+\s+){0,4}?by\s+(?:about\s+|approximately\s+|(?:an?\s+)?(?:average|estimated)\s+(?:of\s+)?)?(?P<m>\d*\.\d+|\d+)"
+                    r"(?![\d.]*\s*(?:%|per\s*cent|times\b))(?:\s*(?:-\s*)?" + _UC_UNIT + r")?", re.I)
+_UC_P3V = re.compile(r"\b(?:increas|ris|rose|decreas|reduc|drop|declin|fall|fell|chang|go(?:es)?\s+(?:up|down)|went\s+(?:up|down))", re.I)
+_UC_P4 = re.compile(r"\b(?:an?\s+)?" + _UC_DIRW + r"\s+(?:in|of)\s+(?P<xs>[^,;]{1,60}?)\s+by\s+(?:(?P<m>\d*\.\d+|\d+|one|two|three|four|five|ten)\s+)?" + _UC_UNIT + r"\b", re.I)
+_UC_UP = re.compile(r"^(?:increas|ris|rose|increment|gain|go(?:es)?\s+up|went\s+up)", re.I)
+_UC_DOWN = re.compile(r"^(?:decreas|reduc|drop|declin|fall|fell|go(?:es)?\s+down|went\s+down)", re.I)
+_CW_NEG = re.compile(r"\b(?:not|no|never|neither|nor|without|rather\s+than|instead\s+of)\b|n['’]t\b", re.I)
+_CW_ODDS = re.compile(r"\bodds\b|\blikel(?:y|ihood)\b|\bprobabilit|\brisks?\b|\btimes\b|\bexp\s*\(|\bratios?\b|%|per\s*cent|(?<![A-Za-z])(?:[ac]?OR|AOR|COR)\b", re.I)
+_CW_CTRL = re.compile(r"\b(?:controlling|adjusting|adjusted|holding|accounting|keeping)\b", re.I)
+_SP_SUP = re.compile(r"\b(?:the\s+)?(?:single\s+)?(?:strongest|most\s+(?:important|influential|powerful)|best|biggest|largest|greatest)\s+"
+                     r"(?:single\s+|individual\s+|unique\s+|independent\s+)?(?P<n>predictor|determinant|contributor|influence)(?P<pl>s)?\b|"
+                     r"\bcontribut\w*\s+(?:the\s+)?most\b|"
+                     r"\b(?:made|makes|making)\s+the\s+(?:largest|greatest|strongest|biggest)\s+(?:unique\s+)?contribution\b|"
+                     r"\b(?:had|has|having|exerted|showed)\s+the\s+(?:largest|greatest|strongest|biggest)\s+(?:unique\s+)?(?:effect|influence|impact)\b", re.I)
+_SP_CMP = re.compile(r"\b(?:an?\s+)?(?:stronger|more\s+(?:important|influential|powerful)|better|bigger|larger|greater)\s+"
+                     r"(?:predictor|determinant|contributor|influence|effect|impact)\b[^;]{0,60}?\bthan\s+", re.I)
+_SP_OF = re.compile(r"\b(?:predictor|determinant|contributor|influence|effect|impact|contribution)s?\s+(?:of|on|for|to)\b", re.I)
+
+
+def _uc_num(t):
+    t = (t or "").strip().lower()
+    return _UC_NUMW.get(t) if t in _UC_NUMW else (float(t) if re.match(r"^\d*\.?\d+$", t) else None)
+
+
+def _uc_sign(w):
+    w = (w or "").strip()
+    return 1 if _UC_UP.match(w) else -1 if _UC_DOWN.match(w) else 0
+
+
+def _uc_sd(u):
+    return bool(u) and bool(re.match(r"^(?:standard|sd)", u, re.I))
+
+
+def _cw_thing(c, e, t):
+    """What a change phrase is about: ("x", the predictor's key, span) or ("y", None, span) for the outcome, named within a few
+    words after where the phrase ends; None for anything else."""
+    tail = c[e:e + 90]
+    low = tail.lower()
+    best = None
+    for k in t["rows"]:
+        sp = _cm_find(low, k)
+        if sp and sp[0] <= 25 and (best is None or sp[0] + e < best[2][0]):
+            best = ("x", k, (sp[0] + e, sp[1] + e))
+    dvw = _xa_where(tail, t["dv"])
+    if dvw and dvw[0] <= 25 and (best is None or dvw[0] + e < best[2][0]):
+        best = ("y", None, (dvw[0] + e, dvw[1] + e))
+    return best
+
+
+def _cw_unit(c, t, where):
+    """(1): a change in one predictor and the change it goes with in the outcome, held to B (or Beta, both in standard deviations)."""
+    if _RC_OWN.search(c) or _CW_ODDS.search(c):
+        return None
+    xs, ys = [], []                                   # ((start, end), key, multiplier text, unit, direction) / ((start, end), value, unit, direction)
+    for m_ in _UC_P1.finditer(c):
+        th = _cw_thing(c, m_.end(), t)
+        if th is None:
+            continue
+        if th[0] == "x":
+            xs.append((m_.span(), th[1], m_.group("m"), m_.group("u"), m_.group("d"), th[2]))
+        elif m_.group("m") and re.match(r"^\d*\.?\d+$", m_.group("m")):
+            ys.append(((m_.start(), th[2][1]), m_.group("m"), m_.group("u"), m_.group("d")))
+    for m_ in _UC_P2.finditer(c):
+        th = _cw_thing(c, m_.end(), t)
+        if th is not None and th[0] == "y":
+            ys.append(((m_.start(), th[2][1]), m_.group("m"), None, m_.group("d")))
+    for m_ in _UC_P4.finditer(c):
+        inner = m_.group("xs").lower()
+        keys = [k for k in t["rows"] if _cm_find(inner, k)]
+        if len(keys) == 1:
+            sp = _cm_find(inner, keys[0])
+            xs.append((m_.span(), keys[0], m_.group("m"), m_.group("u"), m_.group("d"), (m_.start("xs") + sp[0], m_.start("xs") + sp[1])))
+    p3 = {}
+    for mv in _UC_P3V.finditer(c):                    # (every verb: "an increase in knowledge decreased practice by 0.45" has two)
+        m_ = _UC_P3.match(c, mv.start())
+        if m_ and not any(x[0][0] <= m_.start() < x[0][1] for x in xs):
+            p3[m_.span("m")] = (m_.span(), m_.group("m"), m_.group("u"), m_.group("d"))      # (the verb nearest its "by")
+    ys += list(p3.values())
+    ys = [y for y in ys if not any(y[0][0] < x[0][1] and x[0][0] < y[0][1] for x in xs)]
+    if len({x[1] for x in xs}) != 1 or len(xs) != 1 or len(ys) != 1:
+        return None
+    (xsp, key, xm, xu, xd, xname), (ysp, yv, yu, yd) = xs[0], ys[0]
+    dvw = _xa_where(c, t["dv"])
+    if not dvw or (dvw[0] < xname[1] and xname[0] < dvw[1]):
+        return None
+    low = c.lower()
+    ctrl = _CW_CTRL.search(c)
+    for k in t["rows"]:
+        if k == key:
+            continue
+        sp = _cm_find(low, k)
+        if sp and not (dvw[0] <= sp[0] < dvw[1]) and not (ctrl and sp[0] > ctrl.start()):
+            return None                               # (another predictor in the clause: which change goes with which can't be told)
+    mult = _uc_num(xm) if xm else 1.0
+    v = _uc_num(yv)
+    if not mult or v is None or mult <= 0 or v >= 1e6:
+        return None
+    sd_x, sd_y = _uc_sd(xu), _uc_sd(yu)
+    if sd_x != sd_y and (sd_x or sd_y):
+        return None                                   # (a change in standard deviations of one and in units of the other: not judged)
+    lab = t["rows"][key][0]
+    coef_t = t["beta"].get(key) if sd_x else t["rows"][key][1]
+    cv = _num_cell(coef_t) if coef_t else None
+    if cv is None:
+        return None
+    sx = _uc_sign(xd) if xd else 1
+    sy = _uc_sign(yd)
+    exp_v = abs(cv) * mult
+    tol = 0.5 * 10 ** -_dec(yv) + mult * 0.5 * 10 ** -_dec(coef_t.lstrip("-−–")) + 1e-9
+    size_ok = abs(v - exp_v) <= tol
+    dir_ok = sx == 0 or sy == 0 or cv == 0 or ((sx * sy > 0) == (cv > 0))
+    if size_ok and dir_ok:
+        return None
+    d_exp = max(_dec(coef_t.lstrip("-−–")) - (len(str(int(mult))) - 1 if mult >= 1 and mult == int(mult) else 0), 0)
+    exp_t = f"{exp_v:.{d_exp}f}"
+    if not coef_t.lstrip("-−–").startswith("0") and exp_t.startswith("0."):
+        exp_t = exp_t[1:]
+    what = "Beta" if sd_x else "B"
+    unit = "standard deviation" if sd_x else re.sub(r"s$", "", (xu or "unit").lower())
+    size = "one" if mult == 1 else (xm or "").strip()
+    xdir = "decrease" if sx < 0 else "change" if sx == 0 else "increase"
+    x_ph = f"a {size} {unit} {xdir}" if sd_x else f"a {size}-{unit} {xdir}"
+    if sy == 0 or sx == 0:
+        return f"{where} gives {lab} {what} = {coef_t} for {t['dv']}: {x_ph} in {lab} goes with a change of {exp_t} in {t['dv']}, not {yv}."
+    true_w = "rise" if (cv > 0) == (sx > 0) else "fall"
+    said_w = "rise" if sy > 0 else "fall"
+    return f"{where} gives {lab} {what} = {coef_t} for {t['dv']}: {x_ph} in {lab} goes with a {true_w} of {exp_t} in {t['dv']}, not a {said_w} of {yv}."
+
+
+def _cw_sig(t, k):
+    pc = _p_cell(t["p"].get(k, "")) if t["p"].get(k) else None
+    if pc is None:
+        return None
+    rel, v, _d = pc
+    return (rel in ("<", "≤") and v <= 0.05 + 1e-12) or (rel == "=" and v < 0.05)
+
+
+def _cw_strong(c, t, where):
+    """(2): the strongest predictor, or the stronger of two, held to the standardized coefficients (Beta)."""
+    if _CW_ODDS.search(c) or len(t["beta"]) < 2:
+        return None
+    sup, cmp_ = list(_SP_SUP.finditer(c)), list(_SP_CMP.finditer(c))
+    if len(sup) + len(cmp_) != 1 or (sup and sup[0].group("pl")):
+        return None
+    low = c.lower()
+    dvw = _xa_where(c, t["dv"])
+    if _SP_OF.search(c) and not dvw:
+        return None                                   # ("the strongest predictor of burnout": another outcome)
+    ments = sorted((sp[0], sp[1], k) for k in t["rows"] for sp in [_cm_find(low, k)] if sp and not (dvw and sp[0] < dvw[1] and dvw[0] < sp[1]))
+    beta = t["beta"]
+    bv = lambda k: abs(_num_cell(beta[k]))
+    tol = lambda a, b: 0.5 * 10 ** -_dec(beta[a].lstrip("-−–")) + 0.5 * 10 ** -_dec(beta[b].lstrip("-−–")) + 1e-9
+    lab = lambda k: t["rows"][k][0]
+    if sup:
+        m_ = sup[0]
+        before = [x for x in ments if x[1] <= m_.start()]
+        after = [x for x in ments if x[0] >= m_.end()]
+        x = before[-1][2] if before else (after[0][2] if after else None)
+        if x is None or x not in beta:
+            return None
+        rivals = [k for k in beta if k != x and _cw_sig(t, k) is not False]
+        if not rivals:
+            return None
+        top = max(rivals, key=bv)
+        if bv(top) > bv(x) + tol(top, x):
+            return f"{where} gives {lab(top)} the largest Beta ({beta[top]}), not {lab(x)} ({beta[x]})."
+        return None
+    m_ = cmp_[0]
+    before = [x for x in ments if x[1] <= m_.start()]
+    after = [x for x in ments if x[0] >= m_.end()]
+    if not before or not after or after[0][0] - m_.end() > 5:
+        return None
+    x, z = before[-1][2], after[0][2]
+    if x == z or x not in beta or z not in beta:
+        return None
+    if bv(z) > bv(x) + tol(z, x):
+        return f"{where} gives {lab(z)} a larger Beta ({beta[z]}) than {lab(x)} ({beta[x]})."
+    return None
+
+
+def coef_words_check(text):
+    out, said = [], set()
+    lines = str(text or "").split("\n")
+    kinds = [_ts_kind_line(raw) for raw in lines]
+    blocks, cur = [], None
+    for i, k in enumerate(kinds):
+        typ = "table" if k in ("T", "C") else "prose" if k == "P" else None
+        if typ is None:
+            continue
+        if cur and cur["type"] == typ:
+            cur["idx"].append(i)
+        else:
+            cur = {"type": typ, "idx": [i]}
+            blocks.append(cur)
+    tables = [b for b in blocks if b["type"] == "table"]
+    for b in tables:
+        cap = next((lines[i] for i in b["idx"] if kinds[i] == "C" and _TT_CAPTION.search(lines[i])), None)
+        b["cw"] = [t for t in _rc_tables(lines[b["idx"][0]:b["idx"][-1] + 1], cap)
+                   if t["dv"] and t["kind"] == "linear" and len(t.get("models") or ()) <= 1]
+        b["no"] = next((m.group(1) for i in b["idx"] for m in [_TT_CAPTION.search(lines[i])] if m and kinds[i] == "C"), None)
+    if not any(b["cw"] for b in tables):
+        return out
+    for bi, b in enumerate(blocks):
+        if b["type"] != "prose":
+            continue
+        near = [x for x in (blocks[bi - 1] if bi > 0 else None, blocks[bi + 1] if bi + 1 < len(blocks) else None) if x is not None and x.get("cw")]
+        para = " ".join(lines[i].strip() for i in b["idx"])
+        for sent in sentences(para):
+            if _TS_CITE.search(sent) or _TS_OTHER.search(sent) or _NC_SENT.search(sent):
+                continue
+            st = _clean(sent)
+            named = {m.group(1) for m in _TT_CAPTION.finditer(st)}
+            pool = [t for t in tables if t["no"] in named and t.get("cw")] if named else near
+            if len(pool) != 1:
+                continue
+            where = f"Table {pool[0]['no']}" if named and pool[0]["no"] else "The table beside it"
+            bounds = [0] + [m.end() for m in _CLAUSE.finditer(st)] + [len(st)]
+            for a, z in zip(bounds, bounds[1:]):
+                c = st[a:z]
+                if _NC_CLAUSE.search(c) or _CW_NEG.search(c):
+                    continue
+                for t in pool[0]["cw"]:
+                    note = _cw_unit(c, t, where) or _cw_strong(c, t, where)
+                    if note:
+                        if (sent, note) not in said:
+                            said.add((sent, note))
+                            out.append({"s": sent[:500], "note": note, "kind": "value", "decision": False})
+                        break
+    return out
+
+
+
+# 6.6, round 183 (the owner, 21 Nov 2026 00:47: "Raise the app's validity."): a crude odds ratio held to its own counts. Results
+# chapters set out each category with its counts for the outcome ("Yes n (%) | No n (%)") and its crude odds ratio against the
+# variable's reference ("Ref", "1.00"); the counts give that ratio exactly, (a/b) ÷ (c/d), as a univariable logistic regression
+# does: "Female | 50 (58.8) | 35 (41.2) | 2.43 (1.31–4.52)" where Female's 50 and 35 against Male's 40 and 40 give 1.43. Only a
+# crude ratio is worked out (COR, "crude"/"unadjusted", or "OR" beside an AOR or in a table titled bivariate, bivariable, crude,
+# unadjusted, univariate, univariable or chi-square): an adjusted ratio can't be had from counts. The outcome's two columns may stand
+# either way round (the ratio or its inverse), as long as the table keeps one way. A zero count, a variable with no reference row (or
+# two), a third outcome column, and counts under a "Total" or "N" heading are passed by.
+_CC_BIV = re.compile(r"\b(?:bi-?variate|bi-?variable|crude|unadjusted|simple\s+(?:binary\s+)?logistic|chi-?\s*square|univariate|univariable)\b", re.I)
+_CC_ADJ = re.compile(r"(?<![A-Za-z])(?:AOR|aOR)(?![A-Za-z])|\badjusted\b", re.I)
+_CC_CRUDE = re.compile(r"(?<![A-Za-z])(?:COR|cOR)(?![A-Za-z])|\b(?:crude|unadjusted)\b", re.I)
+_CC_ONE = re.compile(r"^(?:1(?:\.0{1,3})?|ref\.?|reference|referent)\s*(?:\(\s*(?:ref\.?|reference|referent|1(?:\.0{1,3})?)\s*\))?\*{0,3}$", re.I)
+_CC_TOTAL = re.compile(r"^\s*(?:(?i:total|overall)(?:\s*(?:\(\s*)?(?i:n|number|count|frequency)(?:\s*\))?)?|N)\s*(?:\(\s*%\s*\))?\s*$")
+_CC_BARE = re.compile(r"^\d+(?:\.\d+)?\*{0,3}$")
+
+
+def _cc_label(x):
+    """Whether a cell is a category's name ("Female", "18-20", "≥ 25"), not a count, a ratio, a p or a reference mark."""
+    x = (x or "").strip()
+    return bool(x) and not (_NP_CELL.match(x) or _OR_CELL.match(x) or _CC_BARE.match(x) or _CC_ONE.match(x) or _OR_REF.match(x) or _p_cell(x))
+
+
+def _cc_crude_col(cells, title):
+    """The column of a crude odds ratio in a heading row: (its column, whether the row names any ratio at all)."""
+    found = _or_cols(cells)
+    if not found:
+        return None, False
+    heads = [(c or "").strip() for c in cells]
+    adj_there = any(_CC_ADJ.search(heads[k]) for k in found)
+    crude = [k for k in found if _CC_CRUDE.search(heads[k]) and not _CC_ADJ.search(heads[k]) and (_OR_ODDS.search(heads[k]) or _OR_ODDS_I.search(heads[k]))]
+    if len(crude) == 1:
+        return crude[0], True
+    plain = [k for k in found if (_OR_ODDS.search(heads[k]) or _OR_ODDS_I.search(heads[k])) and not _CC_ADJ.search(heads[k]) and not _CC_CRUDE.search(heads[k])]
+    if not crude and len(plain) == 1 and (adj_there or (title and _CC_BIV.search(title))):
+        return plain[0], True
+    return None, True
+
+
+def _cc_judge(tab):
+    """The notes for one table's groups, and how many ratios were worked out again."""
+    items = []
+    for g in tab:
+        rl, c, d = g["ref"]
+        for raw, lab, a, b, e_t in g["rows"]:
+            if min(a, b, c, d) <= 0:
+                continue
+            items.append((raw, lab, rl, a, b, c, d, e_t, (a * d) / (b * c)))
+    if not items:
+        return [], 0
+
+    def fits(e_t, x):
+        return abs(float(e_t) - x) <= 0.5 * 10 ** -_dec(e_t) + 1e-6 * x + 1e-9
+    sa = sum(1 for it in items if fits(it[7], it[8]) and not fits(it[7], 1 / it[8]))
+    sb = sum(1 for it in items if fits(it[7], 1 / it[8]) and not fits(it[7], it[8]))
+    orient = "a" if sa > sb else "b" if sb > sa else None
+    out = []
+    for raw, lab, rl, a, b, c, d, e_t, orc in items:
+        fa, fb = fits(e_t, orc), fits(e_t, 1 / orc)
+        dd = _dec(e_t)
+        fmt = lambda v: f"{v:.{dd}f}"
+        cnt = f"{a} and {b}; {rl}, the reference: {c} and {d}"
+        if orient == "a" and not fa:
+            note = f"{lab}: its counts ({cnt}) give a crude odds ratio of {fmt(orc)}, not {e_t}."
+        elif orient == "b" and not fb:
+            note = f"{lab}: its counts ({cnt}) give a crude odds ratio of {fmt(1 / orc)}, not {e_t}."
+        elif orient is None and not fa and not fb:
+            note = (f"{lab}: its counts ({cnt}) give a crude odds ratio of {fmt(orc)} ({fmt(1 / orc)} with the outcome’s two columns "
+                    f"the other way round), not {e_t}.")
+        else:
+            continue
+        out.append({"s": raw.strip()[:500], "note": note, "kind": "value", "decision": False})
+    return out, len(items)
+
+
+def cor_count_check(text, counted=None):
+    out, judged = [], 0
+    st = {"title": None, "col": None, "tab": None, "grp": None, "heads": []}
+
+    def end_group():
+        g = st["grp"]
+        if g is not None and st["tab"] is not None and g["nref"] == 1 and g["ref"] is not None and g["rows"]:
+            st["tab"].append(g)
+        st["grp"] = None
+
+    def end_table():
+        nonlocal judged
+        end_group()
+        if st["tab"]:
+            got, n = _cc_judge(st["tab"])
+            out.extend(got)
+            judged += n
+        st["tab"], st["col"] = None, None
+
+    for raw in str(text or "").split("\n") + [""]:
+        cells = _cells_keep(raw)
+        filled = [(c or "").strip() for c in cells if (c or "").strip()]
+        if not filled:
+            end_table()
+            st["heads"] = []
+            continue
+        if _OR_TITLE.match(raw) and len(filled) == 1:
+            end_table()
+            st["title"], st["heads"] = raw.strip(), []
+            continue
+        data = any(_NP_CELL.match(c) or _OR_CELL.match(c) for c in filled)
+        if not data:
+            col, ratio = _cc_crude_col(cells, st["title"])
+            if ratio:
+                end_table()
+                st["col"], st["tab"], st["heads"] = col, ([] if col is not None else None), [cells]
+                continue
+            if st["col"] is not None and not any(re.search(r"\d", c) for c in filled) and len(filled) >= 2 and not st["tab"] and st["grp"] is None:
+                st["heads"].append(cells)             # (a second heading line: "| Yes n (%) | No n (%)")
+                continue
+        col = st["col"]
+        if col is None or st["tab"] is None:
+            continue
+        c0 = (cells[0] or "").strip()
+        c1 = (cells[1] or "").strip() if len(cells) > 1 else ""
+        if (c0 and re.search(r"[A-Za-z]", c0) and _cc_label(c1) and len(cells) > 2 and _NP_CELL.match((cells[2] or "").strip())):
+            end_group()                               # ("Sex | Male | 40 (50.0) | …": a new variable with its first category)
+            st["grp"] = {"var": c0, "ref": None, "nref": 0, "rows": []}
+            lab, j = c1, 2
+        else:
+            lk, lab = _row_label(cells)
+            if lk is None:                            # ("18-20", "≥ 25": a category with no letters)
+                if _cc_label(c0):
+                    lk, lab = 0, c0
+                elif not c0 and _cc_label(c1):
+                    lk, lab = 1, c1
+            j = (lk if lk is not None else 0) + 1
+        while j < col and j < len(cells) and not (cells[j] or "").strip():
+            j += 1
+        run, at = [], []
+        while j < col and j < len(cells) and _NP_CELL.match((cells[j] or "").strip()):
+            run.append(int(_NP_CELL.match(cells[j].strip()).group("n")))
+            at.append(j)
+            j += 1
+        if len(run) == 3 and run[0] == run[1] + run[2]:
+            run, at = run[1:], at[1:]                 # (a total before the outcome's columns)
+        elif len(run) == 3 and run[2] == run[0] + run[1]:
+            run, at = run[:2], at[:2]                 # (a total after them)
+        rc = (cells[col] or "").strip() if col < len(cells) else ""
+        if not run and not rc:
+            if lab and len(filled) == 1:
+                end_group()                           # ("Sex": a variable's heading; its categories follow)
+                st["grp"] = {"var": lab, "ref": None, "nref": 0, "rows": []}
+            continue
+        if len(run) != 2 or not lab:
+            continue
+        if any(k < len(h) and _CC_TOTAL.match((h[k] or "").strip()) for h in st["heads"] for k in at):
+            continue                                  # (a "Total" or "N" column: not the outcome's two columns)
+        if st["grp"] is None:
+            st["grp"] = {"var": None, "ref": None, "nref": 0, "rows": []}
+        g = st["grp"]
+        if _CC_ONE.match(rc) or _OR_REF.match(rc):
+            g["nref"] += 1
+            g["ref"] = (lab, run[0], run[1])
+            continue
+        m = _OR_CELL.match(rc)
+        e_t = m.group("e") if m else (rc.rstrip("*") if _CC_BARE.match(rc) else None)
+        if e_t is not None and float(e_t) > 0:
+            g["rows"].append((raw, lab, run[0], run[1], e_t))
+    end_table()
+    if counted is not None:
+        counted[0] += judged
+    return out
+
+
+
+# 6.6, round 184 (the owner, 21 Nov 2026 00:47: "Raise the app's validity."): how many times, held to the odds-ratio table beside the
+# sentence (round 181 holds a sentence to a ratio of its own; round 174 holds "more likely" to the table's direction): "females were
+# twice as likely as males to self-medicate" where Female's AOR is 1.20 against Male's reference; "rural respondents had 62% lower
+# odds of self-medication" where Rural's is 0.62 (38% lower); "Level 400 students were 1.5 times as likely as Level 200 students to
+# …" where their ratios are 3.10 and 1.55 (twice: two categories' ratio is the ratio of their ratios against the same reference).
+# The adjusted ratio unless the sentence says "crude" (round 174's choice of table column); words allow about a fifth either way,
+# a figure its rounding, "N times more likely" N or N + 1 times (round 181's). A clause with a ratio of its own, a negation, a
+# question, a hypothesis or an aim is left alone; so is one that doesn't name the outcome the table is about.
+_OM_THAN = re.compile(_GC_THAN.pattern + r"|\bas\s+(?:likely|high|great)\s+as\b", re.I)
+
+
+def _om_pair(c, x):
+    """The two categories a clause compares: the one named before "than" (or "as likely as", "compared with") and the one right
+    after it; or, in a variable of two categories, the one named and the other. None otherwise."""
+    low = c.lower()
+    labs = [g for g, _e, _r in x["groups"] if g.strip().lower() not in _GC_STOP and len(g.strip()) > 2]
+    hits = {g: sp for g in labs for sp in [_gc_find(low, g)] if sp}
+    hits = {g: sp for g, sp in hits.items() if not any(o != g and o2[0] <= sp[0] and sp[1] <= o2[1] and o2 != sp for o, o2 in hits.items())}
+    if not hits:
+        return None
+    th = None
+    for m_ in _OM_THAN.finditer(c):
+        th = m_
+    if th and len(hits) == 2:
+        after = [g for g, sp in hits.items() if sp[0] >= th.end() and _GC_AFTER.match(c[th.end():sp[0]]) and
+                 _GC_AFTER.match(c[th.end():sp[0]]).end() == sp[0] - th.end()]
+        before = [g for g, sp in hits.items() if sp[1] <= th.start()]
+        if len(after) != 1 or len(before) != 1:
+            return None
+        return before[0], after[0]
+    if not th and len(hits) == 1 and len(x["groups"]) == 2:
+        g1 = next(iter(hits))
+        return g1, next(g for g, _e, _r in x["groups"] if g != g1)
+    return None
+
+
+def _om_note(c, where, shown, g1, g2, e1, e2):
+    """A note where the clause's multiple or percentage isn't what the two ratios give, or None."""
+    h1 = 0.0 if e1[2] else 0.5 * 10 ** -_dec(e1[1])
+    h2 = 0.0 if e2[2] else 0.5 * 10 ** -_dec(e2[1])
+    if e2[0] - h2 <= 0 or e1[0] <= 0:
+        return None
+    lo, hi, mid = max(e1[0] - h1, 1e-9) / (e2[0] + h2), (e1[0] + h1) / (e2[0] - h2), e1[0] / e2[0]
+    tm, pm = list(_MX_TIMES.finditer(c)), list(_MX_PCT.finditer(c))
+    if len(tm) + len(pm) != 1:
+        return None
+    if tm:
+        x_ = tm[0]
+        w = re.sub(r"\s+", " ", (x_.group("w") or x_.group("w2") or "").lower())
+        kind = (x_.group("k") or x_.group("k2") or "").lower()
+        if x_.group("w") and re.fullmatch(r"\d+(?:\.\d+)?", w) and not x_.group("t"):
+            return None                               # (a number with no "times": not a multiple)
+        if w in _MX_WORDS:
+            want, band = [_MX_WORDS[w]], (0.8, 1.2)
+        else:
+            try:
+                n_ = float(w)
+            except ValueError:
+                return None
+            hd = 0.5 * 10 ** -_dec(w)
+            want = [n_] + ([n_ + 1] if "more" in kind else [])
+            band = None
+        if "less" in kind or "lower" in kind:
+            want = [1 / v for v in want if v > 0] if all(v >= 1 for v in want) else want
+        for v in want:
+            a_, b_ = (v * band[0], v * band[1]) if band else (v - hd, v + hd)
+            if hi >= a_ - 1e-9 and lo <= b_ + 1e-9:
+                return None
+        return (f"{where} gives the {shown}: {g1}’s odds are {mid:.2f} times {g2}’s, not “{x_.group(0).strip()}” "
+                f"(that would be about {want[0]:.2g} times).")
+    x_ = pm[0]
+    p_t = x_.group("p") or x_.group("p2")
+    d = (x_.group("d") or x_.group("d2") or "").lower()
+    down = d in ("lower", "less", "reduced", "reduction", "decrease", "decreased", "fewer")
+    if down and lo >= 1.0:
+        return f"{where} gives the {shown}: {100 * (mid - 1):.0f}% higher odds for {g1}, not {p_t}% lower."
+    if not down and hi <= 1.0:
+        return f"{where} gives the {shown}: {100 * (1 - mid):.0f}% lower odds for {g1}, not {p_t}% higher."
+    a_, b_ = ((1 - hi) * 100, (1 - lo) * 100) if down else ((lo - 1) * 100, (hi - 1) * 100)
+    hp = 0.5 * 10 ** -_dec(p_t) + 0.5
+    if a_ - hp <= float(p_t) <= b_ + hp:
+        return None
+    real = (1 - mid) * 100 if down else (mid - 1) * 100
+    return f"{where} gives the {shown}: {real:.0f}% {'lower' if down else 'higher'} odds for {g1}, not {p_t}%."
+
+
+def times_table_check(text):
+    out, said = [], set()
+    lines = str(text or "").split("\n")
+    kinds = [_ts_kind_line(raw) for raw in lines]
+    blocks, cur = [], None
+    for i, k in enumerate(kinds):
+        typ = "table" if k in ("T", "C") else "prose" if k == "P" else None
+        if typ is None:
+            continue
+        if cur and cur["type"] == typ:
+            cur["idx"].append(i)
+        else:
+            cur = {"type": typ, "idx": [i]}
+            blocks.append(cur)
+    tables = [b for b in blocks if b["type"] == "table"]
+    for b in tables:
+        cap = next((lines[i] for i in b["idx"] if kinds[i] == "C" and _TT_CAPTION.search(lines[i])), None)
+        b["os"] = _os_sets(lines[b["idx"][0]:b["idx"][-1] + 1], cap)
+        b["no"] = next((m.group(1) for i in b["idx"] for m in [_TT_CAPTION.search(lines[i])] if m and kinds[i] == "C"), None)
+    if not any(b["os"] for b in tables):
+        return out
+    for bi, b in enumerate(blocks):
+        if b["type"] != "prose":
+            continue
+        near = [x for x in (blocks[bi - 1] if bi > 0 else None, blocks[bi + 1] if bi + 1 < len(blocks) else None) if x is not None and x.get("os")]
+        para = " ".join(lines[i].strip() for i in b["idx"])
+        for sent in sentences(para):
+            if _TS_CITE.search(sent) or _TS_OTHER.search(sent) or _NC_SENT.search(sent):
+                continue
+            st = _clean(sent)
+            named = {m.group(1) for m in _TT_CAPTION.finditer(st)}
+            pool = [t for t in tables if t["no"] in named and t.get("os")] if named else near
+            if len(pool) != 1:
+                continue
+            where = f"Table {pool[0]['no']}" if named and pool[0]["no"] else "The table beside it"
+            crude = bool(_OS_CRUDE.search(st))
+            bounds = [0] + [m.end() for m in _CLAUSE.finditer(st)] + [len(st)]
+            for a, z in zip(bounds, bounds[1:]):
+                c = st[a:z]
+                if (_NC_CLAUSE.search(c) or _RC_OWN.search(c) or _RATIO_ONE.search(c)
+                        or re.search(r"\b(?:not|no|never|neither|nor)\b", c, re.I)):
+                    continue
+                if not (_MX_TIMES.search(c) or _MX_PCT.search(c)):
+                    continue
+                sets = []
+                for v_ in dict.fromkeys(y["var"] for y in pool[0]["os"]):
+                    of_v = [y for y in pool[0]["os"] if y["var"] == v_]
+                    pick = [y for y in of_v if y["crude"] == crude] or (of_v if len(of_v) == 1 else [])
+                    sets += pick[:1] if len(pick) == 1 else []
+                for x in sets:
+                    pair = _om_pair(c, x)
+                    if not pair:
+                        continue
+                    g1, g2 = pair
+                    if not x["cv"] or not _xa_where(c, x["cv"]):
+                        continue
+                    ow = _xa_where(c, x["cv"])
+                    pre = c[:ow[0]]
+                    anchor = max([m.end() for m in re.finditer(r"\b(?:to|of|for|with)\b", pre, re.I)] + [-1])
+                    if anchor < 0 or not _xa_fill_ok(c[anchor:ow[0]]):
+                        if not _xa_fill_ok(c[:ow[0]], _XA_SUBJ):
+                            continue
+                    ev = {g: (float(e), e, r_) for g, e, r_ in x["groups"]}
+                    e1, e2 = ev[g1], ev[g2]
+                    ref_t = lambda g, e: f"{g} (the reference)" if e[2] else f"{g} {e[1]}"
+                    shown = f"{x['name']} {ref_t(g1, e1)} and {ref_t(g2, e2)}"
+                    note = _om_note(c, where, shown, g1, g2, e1, e2)
+                    if note and (sent, note) not in said:
+                        said.add((sent, note))
+                        out.append({"s": sent[:500], "note": note, "kind": "value", "decision": False})
+                    break
+    return out
+
+
+
 def problems(sentence):
     """What one sentence's own figures get wrong: [{"note", "kind", "decision"}] (empty when nothing)."""
     s = _clean(sentence)
     counted = [0]
     return (_test_notes(s, counted) + _coef_notes(s, counted) + _range_notes(s) + _ci_notes(s) + _pct_notes(s) + _split_notes(s) + _order_notes(s)
             + _scale_notes(s) + _variance_notes(s) + _strength_notes(s) + _effect_notes(s) + _direction_notes(s)
-            + _majority_notes(s) + _p_word_notes(s) + _minmax_notes(s) + _assume_notes(s) + _points_notes(s) + _iqr_notes(s) + _scale_word_notes(s) + _null_notes(s))
+            + _majority_notes(s) + _p_word_notes(s) + _minmax_notes(s) + _assume_notes(s) + _points_notes(s) + _iqr_notes(s) + _scale_word_notes(s) + _null_notes(s) + _plist_notes(s) + _times_notes(s))
 
 
 def check(text):
@@ -7921,7 +9295,7 @@ def check(text):
             found = (_test_notes(s, counted) + _coef_notes(s, counted) + _range_notes(s) + _ci_notes(s) + _pct_notes(s) + _split_notes(s)
                      + _order_notes(s) + _scale_notes(s) + _alpha_word_notes(s) + _variance_notes(s) + _strength_notes(s)
                      + _effect_notes(s) + _whole_notes(s) + _hypothesis_notes(s) + _direction_notes(s) + _majority_notes(s)
-                     + _p_word_notes(s) + _minmax_notes(s) + _assume_notes(s) + _points_notes(s) + _iqr_notes(s) + _scale_word_notes(s) + _dir_notes(s) + _null_notes(s))
+                     + _p_word_notes(s) + _minmax_notes(s) + _assume_notes(s) + _points_notes(s) + _iqr_notes(s) + _scale_word_notes(s) + _dir_notes(s) + _null_notes(s) + _plist_notes(s) + _times_notes(s))
         for n in found:
             key = (s, n["note"])
             if key in seen:
@@ -8098,6 +9472,42 @@ def check(text):
         out += apa_corr_check(text)
     except Exception as e:
         _fault("APA correlations in words", e)
+    try:                                         # 6.6, round 174: "more likely", held to a typed table of odds ratios
+        out += odds_text_check(text)
+    except Exception as e:
+        _fault("odds in words", e)
+    try:                                         # 6.6, round 175: "a significant difference", held to an ANOVA, a rank test, a paired t-test
+        out += difference_check(text)
+    except Exception as e:
+        _fault("differences in words", e)
+    try:                                         # 6.6, round 176: what respondents agreed with, held to the item's mean
+        out += agree_text_check(text)
+    except Exception as e:
+        _fault("agreement in words", e)
+    try:                                         # 6.6, round 177: a null hypothesis rejected or kept, held to its own p
+        out += hypothesis_text_check(text)
+    except Exception as e:
+        _fault("hypothesis decisions", e)
+    try:                                         # 6.6, round 178: reliability in words, held to the alpha beside it
+        out += alpha_text_check(text)
+    except Exception as e:
+        _fault("reliability in words", e)
+    try:                                         # 6.6, round 179: a model's variance explained and its significance, held to its output
+        out += model_text_check(text)
+    except Exception as e:
+        _fault("a model in words", e)
+    try:                                         # 6.6, round 182: a coefficient's change and the strongest predictor, held to B and Beta
+        out += coef_words_check(text)
+    except Exception as e:
+        _fault("coefficients in words", e)
+    try:                                         # 6.6, round 183: a crude odds ratio held to its own counts
+        out += cor_count_check(text, counted)
+    except Exception as e:
+        _fault("crude odds ratios", e)
+    try:                                         # 6.6, round 184: how many times, held to the odds-ratio table beside it
+        out += times_table_check(text)
+    except Exception as e:
+        _fault("odds multiples", e)
     return out, counted[0]
 
 
