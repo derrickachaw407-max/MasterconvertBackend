@@ -1,0 +1,368 @@
+"""Academic-Home 7.0: the Word file of a research project's results and discussion (chapters four and five).
+
+The owner, 28 Nov 2026: "Make it like the attached omega 3 fatty acids document unless users have and want it their own
+way." His document: Times New Roman 12, double spacing, justified; a contents page and a list of tables; in chapter four,
+for each section, the paragraph that reads the table, the table's title over it ("Table 4.1: … (n=120)"), the table
+(Characteristic | Frequency (n) | Percentage (%), each question's name in bold capitals, a Total row), the line that
+introduces the figure, the figure, its title under it and "SOURCE: Field Data (year)"; chapter five with its discussion
+part by part, the conclusion and the recommendations by whom they are for, numbered; then the references.
+
+results_to_docx(payload, out_dir): payload = {spec (results70.clean_spec's), texts {table no: its paragraph}, sections
+(chapter five, as the app was given them), references, references_title, marks, look, style, date, cover, logo}.
+The tables and the figures are made again here from the person's counts: nothing of them is taken on trust from outside.
+"""
+import io
+import os
+import re
+
+from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Inches as DocxInches, Pt as DocxPt
+
+import analysis70 as A
+import charts70 as C
+import converters as cv
+import results70 as R
+
+_WORDS = {1: "ONE", 2: "TWO", 3: "THREE", 4: "FOUR", 5: "FIVE", 6: "SIX", 7: "SEVEN", 8: "EIGHT", 9: "NINE", 10: "TEN"}
+
+
+def results_to_docx(payload, out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, "Results_and_Discussion.docx")
+    raw = payload.get("look") if isinstance(payload.get("look"), dict) else {}
+    if str(raw.get("preset") or "style") == "style":
+        look = dict(cv.PROPOSAL_LOOK)
+        look["margin_left"] = 1.5 if raw.get("binding") is True else 1.0
+    else:
+        look = cv.doc_look(raw, payload.get("style"))
+    cv._LOOK.v = look
+    try:
+        doc, heads, caps = _build(payload, {})
+        pages = {}
+        try:
+            probe = os.path.join(out_dir, "layout")
+            os.makedirs(probe, exist_ok=True)
+            first = os.path.join(probe, "probe.docx")
+            doc.save(first)
+            pages = cv._laid_out_pages(first, probe, heads, caps)
+        except Exception as e:
+            import logging as _logging
+            _logging.getLogger("academic-home").warning(f"Results: the contents' page numbers were not worked out: {cv._why_c(e)}")
+        doc, heads, caps = _build(payload, pages)
+        if any(bm not in pages for bm, _ in heads):
+            cv._ask_word_to_update(doc)
+        doc.save(out_path)
+        return out_path
+    finally:
+        cv._LOOK.v = None
+
+
+def _build(payload, pages):
+    spec = payload["spec"]
+    plan = spec["plan"]
+    ch = R.chapter(spec)
+    texts = payload.get("texts") if isinstance(payload.get("texts"), dict) else {}
+    five = [s for s in (payload.get("sections") or []) if isinstance(s, dict)]
+    doc = Document()
+    lk = cv._look()
+    sec = doc.sections[0]
+    sec.left_margin = sec.right_margin = sec.top_margin = sec.bottom_margin = DocxInches(1)
+    sec.left_margin = DocxInches(lk.get("margin_left", 1.0))
+    text_w = 8.5 - lk.get("margin_left", 1.0) - 1.0
+    sec.different_first_page_header_footer = True
+    cv._add_page_number_footer(doc, lk["numbers"], lk["font"], lk["size"])
+    cv._apa_styles(doc)
+    doc.styles["Heading 3"].font.italic = False
+    marks = payload.get("marks") if payload.get("marks") in ("ieee", "brackets", "parens", "raised") else None
+    numbered = bool(marks)
+    references = [r for r in (payload.get("references") or []) if isinstance(r, dict) and (r.get("text") or r.get("url"))]
+    links = cv._CiteLinks(references, numbered, marks) if references else None
+    if links is not None:
+        links.plain = True
+    title = re.sub(r"\s+", " ", str(plan.get("title") or "Results and Discussion")).strip()[:300]
+    just = WD_ALIGN_PARAGRAPH.JUSTIFY if lk["align"] == "justify" else WD_ALIGN_PARAGRAPH.LEFT
+    after = DocxPt(0 if lk["indent"] else round(lk["size"] * 0.67))
+    bid, heads, toc, caps, lot, lof = [1], [], [], [], [], []
+
+    def next_id():
+        bid[0] += 1
+        return bid[0]
+
+    def para(align=None, spacing=None, before=0, after_pt=0, keep=False):
+        p = doc.add_paragraph()
+        pf = p.paragraph_format
+        pf.line_spacing = spacing or lk["spacing"]
+        pf.space_before, pf.space_after = DocxPt(before), DocxPt(after_pt)
+        if align is not None:
+            p.alignment = align
+        if keep:
+            pf.keep_with_next = True
+        return p
+
+    def body(text, cited=False, keep=False):
+        p = para(just, keep=keep)
+        if lk["indent"]:
+            p.paragraph_format.first_line_indent = DocxInches(0.5)
+        p.paragraph_format.space_after = after
+        cv._write_rich(p, text, links if cited else None)
+        return p
+
+    def heading(text, level, toc_text=None, new_page=False, after_pt=0):
+        p = doc.add_paragraph(style=f"Heading {level}")
+        pf = p.paragraph_format
+        pf.line_spacing = lk["spacing"] if level > 1 else 1.5
+        pf.space_before, pf.space_after = DocxPt(0 if new_page else (12 if level == 2 else 6)), DocxPt(after_pt)
+        pf.page_break_before = bool(new_page)
+        cv._write_rich(p, text, None, bold=True)
+        bm = f"_Toc{300000 + len(heads)}"
+        cv._xbookmark(p._p, bm, next_id())
+        heads.append((bm, text))
+        toc.append((bm, toc_text or text, level))
+        return p
+
+    def caption(label, text, tail="", into=None, centre=False, keep=True, before=6, after_pt=4):
+        """A table's or a figure's title: "Table 4.1: …", bold; listed in the list of tables or of figures."""
+        p = para(WD_ALIGN_PARAGRAPH.CENTER if centre else WD_ALIGN_PARAGRAPH.LEFT, spacing=1.15, before=before, after_pt=after_pt, keep=keep)
+        p._p.append(cv._xrun(cv._sanitize_xml_text(label + ": " + text + tail), bold=True))
+        bm = f"_Cap{len(caps)}"
+        cv._xbookmark(p._p, bm, next_id())
+        caps.append((bm, label, text))
+        if into is not None:
+            into.append((bm, label + ": " + text, 1))
+        return p
+
+    # ---------------------------------------------------------------- the cover
+    cover = payload.get("cover") if isinstance(payload.get("cover"), dict) else {}
+    used = [0.0]
+    PAGE_PT = 9 * 72.0
+
+    def cover_line(text, size=None, before=0, after_pt=0, bold=True, spacing=1.5):
+        p = para(WD_ALIGN_PARAGRAPH.CENTER, spacing=spacing, before=before, after_pt=after_pt)
+        p._p.append(cv._xrun(cv._sanitize_xml_text(text), bold, size=size))
+        sz = size or lk["size"]
+        lines = max(1, -(-int(len(text) * sz * 0.66) // int(text_w * 72)))
+        used[0] += before + after_pt + lines * sz * 1.15 * spacing
+        return p
+
+    inst = [re.sub(r"\s+", " ", str(x)).strip()[:160] for x in (cover.get("institution") or []) if str(x).strip()][:4] if isinstance(cover.get("institution"), list) else []
+    authors = [a for a in (cover.get("authors") or []) if isinstance(a, dict) and str(a.get("name") or "").strip()][:12] if isinstance(cover.get("authors"), list) else []
+    for i, line in enumerate(inst):
+        cover_line(line.upper(), size=13 if i == 0 else 12, spacing=1.3)
+    logo = payload.get("logo") if isinstance(payload.get("logo"), (bytes, bytearray)) else None
+    has_logo = False
+    if logo:
+        try:
+            from PIL import Image as _Im
+            lw, lh = _Im.open(io.BytesIO(logo)).size
+            k = min(1.25 / lh, 2.6 / lw)
+            lp = para(WD_ALIGN_PARAGRAPH.CENTER, spacing=1.0, before=22 if inst else 0, after_pt=0)
+            shape = lp.add_run().add_picture(io.BytesIO(bytes(logo)), width=DocxInches(lw * k), height=DocxInches(lh * k))
+            try:
+                shape._inline.docPr.set("descr", "The logo of the institution")
+            except Exception:
+                pass
+            used[0] += (22 if inst else 0) + lh * k * 72.0 + 4
+            has_logo = True
+        except Exception:
+            has_logo = False
+    cover_line(title.upper(), size=14, before=(54 if has_logo else 110) if (inst or has_logo) else 170, after_pt=20)
+    n4 = ch["chapter"]
+    cover_line("CHAPTER %s: RESULTS" % _WORDS.get(n4, str(n4)), size=12, spacing=1.3)
+    if five:
+        cover_line("CHAPTER %s: DISCUSSION, CONCLUSION AND RECOMMENDATIONS" % _WORDS.get(n4 + 1, str(n4 + 1)), size=12, spacing=1.3)
+    if authors:
+        cover_line("BY", before=48, after_pt=10)
+        for a in authors:
+            line = re.sub(r"\s+", " ", str(a["name"])).strip().upper()[:80] + (("   " + re.sub(r"\s+", " ", str(a.get("id"))).strip().upper()[:40]) if a.get("id") else "")
+            cover_line(line, spacing=1.15, after_pt=4)
+    date = re.sub(r"\s+", " ", str(payload.get("date") or "")).strip()[:40]
+    if date:
+        last = lk["size"] * 1.15 * 1.5
+        cover_line(date.upper(), before=max(28, int(PAGE_PT - used[0] - last - 30)))
+
+    # ---------------------------------------------------------------- the contents and the lists (filled in below)
+    def front(text):
+        p = para(WD_ALIGN_PARAGRAPH.CENTER, spacing=1.5, after_pt=6)
+        p.paragraph_format.page_break_before = True
+        p._p.append(cv._xrun(text, bold=True))
+        return p
+    toc_anchor = front("TABLE OF CONTENTS")
+    lot_anchor = front("LIST OF TABLES")
+    lof_anchor = front("LIST OF FIGURES") if plan.get("charts") else None
+
+    # ---------------------------------------------------------------- chapter four
+    heading("CHAPTER %s" % _WORDS.get(n4, str(n4)), 1, toc_text="CHAPTER %s: RESULTS" % _WORDS.get(n4, str(n4)), new_page=True)
+    sub = para(WD_ALIGN_PARAGRAPH.CENTER, spacing=1.5, after_pt=10, keep=True)
+    sub._p.append(cv._xrun("RESULTS", bold=True))
+    heading("%d.0 Introduction" % n4, 2)
+    body(A.intro_line(ch["n"], plan.get("who"), plan.get("place"), ch["valid_note"]))
+    year = plan.get("year")
+    for s in ch["sections"]:
+        heading("%s %s" % (s["no"], s["title"]), 2)
+        for t in s["tables"]:
+            words = re.sub(r"\s+", " ", str(texts.get(t["no"]) or "")).strip() or A.read_out(t, counts=bool(plan.get("counts")))
+            body(words)
+            tcap, fcap, src = R.caption(t, year)
+            caption("Table " + t["no"], tcap.split(": ", 1)[1], into=lot)
+            _table(doc, t, text_w)
+            drew = False
+            if plan.get("charts"):
+                try:
+                    png = C.figure_png(t)
+                except Exception:
+                    png = None
+                if png:
+                    body(A.figure_line(t), keep=True).paragraph_format.space_before = DocxPt(10)
+                    pp = para(WD_ALIGN_PARAGRAPH.CENTER, spacing=1.0, before=4, after_pt=4, keep=True)
+                    from PIL import Image as _Im
+                    w, h = _Im.open(io.BytesIO(png)).size
+                    wide = min(text_w, 6.25)
+                    tall = wide * h / float(w)
+                    if tall > 7.6:                               # a tall figure is brought down to a page's room
+                        wide, tall = wide * 7.6 / tall, 7.6
+                    shape = pp.add_run().add_picture(io.BytesIO(png), width=DocxInches(wide), height=DocxInches(tall))
+                    try:
+                        shape._inline.docPr.set("descr", (fcap + ". The same figures are in Table " + t["no"] + ".")[:250])
+                    except Exception:
+                        pass
+                    caption("Figure " + t["no"], fcap.split(": ", 1)[1], into=lof, centre=True, before=2, after_pt=0)
+                    drew = True
+            sp = para(WD_ALIGN_PARAGRAPH.CENTER if drew else WD_ALIGN_PARAGRAPH.LEFT, spacing=1.15, before=2, after_pt=12)
+            sp._p.append(cv._xrun(src, bold=True, italic=True))
+
+    # ---------------------------------------------------------------- chapter five (as it was written and checked)
+    for s in five:
+        kind, head, num, text = s.get("kind"), re.sub(r"\s+", " ", str(s.get("heading") or "")).strip()[:200], str(s.get("number") or "").strip()[:12], str(s.get("text") or "")
+        try:
+            lvl = max(1, min(int(s.get("level") or 2), 3))
+        except (TypeError, ValueError):
+            lvl = 2
+        if lvl == 1:
+            a, _, b = head.partition(":")
+            heading(a.strip().upper(), 1, toc_text=head.upper(), new_page=True)
+            if b.strip():
+                sb = para(WD_ALIGN_PARAGRAPH.CENTER, spacing=1.5, after_pt=10, keep=True)
+                sb._p.append(cv._xrun(b.strip().upper(), bold=True))
+            continue
+        heading((num + " " + head).strip(), lvl)
+        if kind == "list" and isinstance(s.get("list"), list):
+            for i, item in enumerate([re.sub(r"\s+", " ", str(x)).strip() for x in s["list"] if str(x).strip()][:8]):
+                p = para(just)
+                p.paragraph_format.left_indent = DocxInches(0.5)
+                p.paragraph_format.first_line_indent = DocxInches(-0.25)
+                p.paragraph_format.tab_stops.add_tab_stop(DocxInches(0.5))
+                p._p.append(cv._xrun("%d." % (i + 1)))
+                tab = OxmlElement("w:r")
+                tab.append(OxmlElement("w:tab"))
+                p._p.append(tab)
+                cv._write_rich(p, item, None)
+        else:
+            for block in [b for b in re.split(r"\n\s*\n", text.strip()) if b.strip()]:
+                body(re.sub(r"\s+", " ", block).strip(), cited=(kind == "discussion"))
+
+    # ---------------------------------------------------------------- the references
+    if references:
+        heading(str(payload.get("references_title") or "References").upper()[:40], 1, new_page=True, after_pt=10)
+        for i, ref in enumerate(references):
+            p = para(WD_ALIGN_PARAGRAPH.LEFT)
+            p.paragraph_format.left_indent = DocxInches(0.5)
+            p.paragraph_format.first_line_indent = DocxInches(-0.5)
+            text = str(ref.get("text") or "").strip()
+            if numbered:
+                p._p.append(cv._xrun(f"[{i + 1}] " if marks in (None, "ieee") else f"{i + 1}. "))
+            if text:
+                cv._write_rich(p, text + " ")
+            url = str(ref.get("url") or "").strip()
+            if url.startswith("http"):
+                cv._write_url(p, url, plain=True)
+            tail = str(ref.get("after") or "").strip()[:80]
+            if tail:
+                p._p.append(cv._xrun(" " + tail))
+            cv._xbookmark(p._p, f"ref_{i + 1}", next_id())
+
+    # ---------------------------------------------------------------- the contents and the lists, now that all is known
+    if toc:
+        t_ = cv._toc_table(doc, [(bm, cv._sanitize_xml_text(text), level) for bm, text, level in toc], text_w, 1.5, True, pages)
+        toc_anchor._p.addnext(t_._tbl)
+    if lot:
+        t_ = cv._toc_table(doc, [(bm, cv._sanitize_xml_text(text), 1) for bm, text, _ in lot], text_w, 1.5, False, pages)
+        lot_anchor._p.addnext(t_._tbl)
+    else:
+        lot_anchor._p.getparent().remove(lot_anchor._p)
+    if lof_anchor is not None:
+        if lof:
+            t_ = cv._toc_table(doc, [(bm, cv._sanitize_xml_text(text), 1) for bm, text, _ in lof], text_w, 1.5, False, pages)
+            lof_anchor._p.addnext(t_._tbl)
+        else:
+            lof_anchor._p.getparent().remove(lof_anchor._p)
+    for h in doc.element.body.iter(qn("w:hyperlink")):
+        if str(h.get(qn("w:anchor")) or "").startswith("ref_"):
+            for u in list(h.iter(qn("w:u"))):
+                u.getparent().remove(u)
+    zoom = doc.settings.element.find(qn("w:zoom"))
+    if zoom is not None and zoom.get(qn("w:percent")) is None:
+        zoom.set(qn("w:percent"), "100")
+    try:
+        pkg = doc.part.package
+        for rid, rel in list(pkg.rels.items()):
+            if str(rel.reltype).endswith("/metadata/thumbnail"):
+                del pkg.rels[rid]
+    except Exception:
+        pass
+    cp = doc.core_properties
+    cp.title, cp.subject, cp.keywords, cp.comments, cp.category = title[:250], "Results and discussion", "", "", ""
+    cp.author = ", ".join(re.sub(r"\s+", " ", str(a["name"])).strip() for a in authors)[:250]
+    cp.last_modified_by = ""
+    import datetime as _dt
+    cp.created = cp.modified = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0, tzinfo=None)
+    return doc, heads, caps
+
+
+def _table(doc, t, text_w):
+    """A table of the chapter, set out as the reference sets its own: a heading row, each question's name in bold
+    capitals across the table, its answers under it, a Total row; fine grey lines; the numbers centred."""
+    g = R.table_grid(t)
+    ncol = len(g["head"])
+    C_ = WD_ALIGN_PARAGRAPH.CENTER
+    if g["wide"]:
+        size = 10 if ncol <= 6 else 9
+        first = max(1.7, text_w - 0.74 * (ncol - 1)) if t["kind"] == "scale" else 1.6
+        rest = (text_w - first) / (ncol - 1)
+        widths = [first] + [rest] * (ncol - 1)
+    else:
+        size = 11
+        widths = [text_w - 2 * 1.45, 1.45, 1.45]
+    tb = cv._prop_table(doc, widths, len(g["rows"]) + 1, centre=True)
+    for j, h in enumerate(g["head"]):
+        cv._prop_cell(tb.cell(0, j), h, bold=True, fill=cv._PROP_HEAD_FILL, width=widths[j], size=size, valign="center", align=None if j == 0 else C_)
+    for i, r in enumerate(g["rows"]):
+        if r["kind"] == "group":
+            cell = cv._prop_merge(tb.cell(i + 1, 0), tb.cell(i + 1, ncol - 1))
+            cv._prop_cell(cell, r["cells"][0], bold=True, width=sum(widths), size=size, valign="center")
+            continue
+        for j, c in enumerate(r["cells"]):
+            cv._prop_cell(tb.cell(i + 1, j), c, bold=(r["kind"] == "total"), width=widths[j], size=size, valign="center", align=None if j == 0 else C_)
+    try:
+        if len(g["rows"]) + 1 <= 18:
+            cv._prop_keep(tb, whole_up_to=18)                     # a short table stays whole on its page
+        else:                                                    # a long one may go over a page, but only between two questions
+            kinds = ["head"] + [r["kind"] for r in g["rows"]]
+            for ri, row in enumerate(tb.rows):
+                nxt = kinds[ri + 1] if ri + 1 < len(kinds) else None
+                if nxt in ("row", "total") or ri == 0:
+                    for c in row.cells:
+                        for pp in c.paragraphs:
+                            pp.paragraph_format.keep_with_next = True
+    except Exception:
+        pass
+    try:                                                         # the heading row comes again where a long table goes over a page
+        trpr = tb.rows[0]._tr.get_or_add_trPr()
+        th = OxmlElement("w:tblHeader")
+        th.set(qn("w:val"), "true")
+        trpr.append(th)
+    except Exception:
+        pass
+    return tb

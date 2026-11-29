@@ -31,7 +31,12 @@ import os
 import re
 import shutil
 import statistics
-import subprocess
+import subprocess as _subprocess_plain
+try:
+    import safe70 as _safe70
+    subprocess = _safe70.procs   # 7.0: helper programs get nothing secret of the server's surroundings
+except Exception:
+    subprocess = _subprocess_plain
 import tempfile
 import time
 from collections import Counter, defaultdict

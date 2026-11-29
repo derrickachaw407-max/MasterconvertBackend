@@ -11,9 +11,9 @@ person also gets what to say on each slide, the questions a panel is likely to a
 and a list of what the work does not say yet (a panel will ask for it).
 
 What keeps it honest (rule 9: everything presented as sourced must be valid; nothing invented):
-- WHAT was chosen is taken only from the work. RamzAI copies the work's own words beside each choice; a choice whose
+- WHAT was chosen is taken only from the work. Ramz copies the work's own words beside each choice; a choice whose
   words cannot be found in the work is left out and listed under "your work does not say".
-- A REASON the work itself gives carries the work's own words too. A reason the work does not give is RamzAI's
+- A REASON the work itself gives carries the work's own words too. A reason the work does not give is Ramz's
   suggestion (the usual methodological reason for that choice). It is MARKED as a suggestion in the app and in the
   presenter's notes, for the person to check before presenting.
 - A number that is not in the work never reaches a slide, a note or an answer.
@@ -486,8 +486,8 @@ def notes_text(notes, marks_n=0):
         out.append("IF THEY ASK")
         for a in asks[:3]:
             out += ["Q: " + re.sub(r"\s+", " ", str(a["q"])).strip(), "A: " + re.sub(r"\s+", " ", str(a["a"])).strip()
-                    + ("" if a.get("own") else "  (RamzAI's suggestion: make it yours.)"), ""]
+                    + ("" if a.get("own") else "  (Ramz's suggestion: make it yours.)"), ""]
     if marks_n:
         out.append(("One reason" if marks_n == 1 else f"{marks_n} reasons") + " on this slide " + ("is" if marks_n == 1 else "are")
-                   + " RamzAI's suggestion, not from your work: check that " + ("it is" if marks_n == 1 else "each is") + " true of your study.")
+                   + " Ramz's suggestion, not from your work: check that " + ("it is" if marks_n == 1 else "each is") + " true of your study.")
     return "\n".join(out).strip()

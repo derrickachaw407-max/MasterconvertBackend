@@ -19,7 +19,7 @@ Fisher's), from the figures the writing gives them.
 
 Pure Python (the server has no scipy): the regularized incomplete beta and gamma functions as Numerical Recipes (3rd ed.,
 sections 6.2 and 6.4) computes them. Used by Check my citations (the person's writing) and by valid65.claim_problems (a
-sentence RamzAI writes is not kept when its own figures disagree). Tests: tests/test_stats66.py (against scipy where the
+sentence Ramz writes is not kept when its own figures disagree). Tests: tests/test_stats66.py (against scipy where the
 workspace has it)."""
 import logging
 import math

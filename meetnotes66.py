@@ -1,4 +1,4 @@
-"""6.6, round 55 (the owner, 21 Nov 2026 00:47: "Raise the app's validity. Do as much as a research tool can be."): RamzAI's
+"""6.6, round 55 (the owner, 21 Nov 2026 00:47: "Raise the app's validity. Do as much as a research tool can be."): Ramz's
 notes of a meeting say where each point came from ("[Ama 10:42]", "[Slide 3]"), and nothing held a point to that. Now:
   - a bracket must name a moment of the meeting: a line that person said or wrote then (the time within TIME_SLACK
     minutes: the AI rounds, a caption runs on) or a slide that was shown; a bracket that names no one and no time

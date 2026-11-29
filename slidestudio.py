@@ -4498,7 +4498,9 @@ def _mostly_transparent(blob):
 import colorsys as _colorsys
 import glob as _glob
 import shutil as _shutil
-import subprocess as _subprocess
+import subprocess as _subprocess_plain
+import safe70 as _safe70
+_subprocess = _safe70.procs      # 7.0: helper programs get nothing secret of the server's surroundings
 
 _RNS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 ORIG_MAX_SLIDES = 60
@@ -4913,8 +4915,8 @@ def _o_render(path, work_dir, clear, blank_name, to_pdf=None):
         if to_pdf is not None:
             to_pdf(src, d)          # the server's own LibreOffice runner (its profile, its time limit)
         else:
-            _subprocess.run(["soffice", "--headless", "--norestore", "--convert-to", "pdf", "--outdir", d, src],
-                            capture_output=True, timeout=170, env=dict(os.environ, HOME=d))
+            _subprocess.run(_safe70.below(_safe70.lo_args(os.path.join(d, "lo_profile")) + ["--convert-to", "pdf", "--outdir", d, src]),
+                            capture_output=True, timeout=170, env=_safe70.child_env({"HOME": d}))
         pdf = os.path.join(d, "bg.pdf")
         if not os.path.exists(pdf):
             return None

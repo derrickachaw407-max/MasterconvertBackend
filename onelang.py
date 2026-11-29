@@ -1,11 +1,11 @@
-"""6.0: one language in everything RamzAI writes.
+"""6.0: one language in everything Ramz writes.
 
 The owner, 15 Nov 2026, with a picture of a research proposal's Word file ("Institutional 管理 and administration"):
 "Translate each and every word in the work well and appropriately. And correct all associated issues like that."
 
 The AI sometimes lets a word of another language slip into a piece: a word in another script ("管理" in an English
 sentence), or a letter of another alphabet that only looks Latin inside a Latin word ("dаta" with a Cyrillic "а").
-What RamzAI hands over is read for both before anyone sees it:
+What Ramz hands over is read for both before anyone sees it:
 - a letter that only LOOKS Latin, inside a Latin word, becomes that Latin letter; full-width punctuation ("，" "。")
   becomes ordinary punctuation in a piece that is not in Chinese, Japanese or Korean. Nothing is asked of the AI.
 - a word in a script the piece doesn't use is put into the piece's language by one short request to the AI with only

@@ -34,6 +34,15 @@ RUN pip install --no-cache-dir -r requirements.txt
 # 3.15: and the JSON files (songs.json: the songs for Study music, edit it to change them)
 COPY *.py *.json ./
 
+# 7.0: the server and every helper program it starts (LibreOffice, ffmpeg, the readers) run as an ordinary user, not
+# as root, and the server's own files are not theirs to change: a file that managed to take over a helper could then
+# alter nothing of the server. Everything written while it runs goes to /tmp and to this user's own folder.
+# (The Python files are compiled now, because that user cannot write beside them later.)
+RUN python -m compileall -q /app \
+    && useradd --uid 10001 --create-home --home-dir /home/app --shell /usr/sbin/nologin app
+ENV HOME=/home/app
+USER app
+
 EXPOSE 8000
 # gthread + threads instead of just adding more sync workers: this box is
 # 0.5 CPU / 512MB, and each LibreOffice conversion alone can use 150-300MB,

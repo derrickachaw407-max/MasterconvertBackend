@@ -49,6 +49,7 @@ from converters import word_open, word_save   # 3.1: the Word editor
 import converters as _conv   # 6.4: the notes a conversion leaves for the person (take_notes)
 from converters import CONVERTERS as _OLD_PAIRS   # 3.15: the pairs Convert always had (kept as they were)
 import convert315 as _any                          # 3.15: every other kind of file
+import safe70 as _safe70                           # 7.0: guards for what people send (helper programs, archives, web pages)
 from slidestudio import build_template_deck, parse_pptx_to_deck, template_catalog, StudioError, parse_pptx_original, build_original_deck
 import proposal as _prop                           # 5.4: a research proposal (the approach, and what needs no AI)
 import defence as _defence                         # 5.7: slides from research work are a research defence
@@ -57,6 +58,9 @@ import quiz60 as _quiz60                           # 6.0: much harder practice q
 import valid65 as _v65                             # 6.5: what a research tool checks before a sentence or a paper may stand
 import ground66 as _g66                            # 6.6: what is made from the person's own file says only what it says
 import meetnotes66 as _mn66                        # 6.6, round 55: a meeting's notes say only what was said, where it was said
+import analysis70 as _an70                        # 7.0: a research project's data, counted by code (tables, tests)
+import results70 as _res70                        # 7.0: results, discussion, conclusion, recommendations: figures only by token
+import charts70 as _charts70                      # 7.0: the figures of a results chapter, drawn here
 
 # Load LibreOffice into memory in the background as each worker starts, so
 # the first conversion after a deploy or restart isn't the slow one.
@@ -103,7 +107,9 @@ def _client_ip():
     return get_remote_address()
 
 
-limiter = Limiter(_client_ip, app=app, storage_uri="memory://")
+# 7.0: no address without a ceiling. The open look-ups (prices, formats, songs, health) get this one, per network
+# address: far above a whole school behind one address, far below a flood.
+limiter = Limiter(_client_ip, app=app, storage_uri="memory://", default_limits=["20000 per hour"])
 
 
 def _account_or_ip_key():
@@ -124,6 +130,12 @@ def _account_or_ip_key():
 # Based Writing makes up to three AI calls per message) or tying up the
 # half-CPU server's LibreOffice conversions for everyone else.
 AI_LIMIT = "30 per hour;100 per day"
+# 7.0 (the owner, 28 Nov 2026: "absolutely free from any external attack"): every address has a ceiling now. The ones
+# that had none: the chat (points limit what a person can use; this stops a script hammering the address itself), the
+# files made from an answer, and the small look-ups. All far above what a person does.
+CHAT_LIMIT = "150 per hour;600 per day"
+LIGHT_LIMIT = "600 per hour"
+ME_LIMIT = "1200 per hour"
 HEAVY_LIMIT = "60 per hour"
 BATCH_LIMIT = "10 per hour"   # each batch can be up to 20 files
 
@@ -324,6 +336,11 @@ SEMANTIC_SCHOLAR_API_KEY = os.environ.get("SEMANTIC_SCHOLAR_API_KEY", "")
 # ---------- accounts / auth ----------
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 SECRET_KEY = os.environ.get("SECRET_KEY", "")
+# 7.0: every sign-in is signed with this value, so a short or guessable one could be tried out away from the server
+# until it fits. Only its length and how many different characters it has are looked at; it is never written out.
+if SECRET_KEY and (len(SECRET_KEY) < 32 or len(set(SECRET_KEY)) < 10):
+    logger.error("SECRET_KEY is short or simple (%d characters): set a long random one in the host's settings. "
+                 "Changing it signs everyone out once; nothing else is lost.", len(SECRET_KEY))
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
 
 # Password-reset emails, sent via Gmail SMTP with an app password —
@@ -408,7 +425,18 @@ RESEARCH_PLANS = PRO_PLANS        # 5.0 (the owner, 10 Nov 2026): every Scholar 
 # manual research writing). They are part of the pass's points, not a second purse: whatever isn't spent on research
 # works on every other AI feature. A pass that isn't listed has no research limit (Year; and a pass bought before 5.0
 # keeps what it was bought with).
-PASS_RESEARCH_POINTS = {"month": 5}
+PASS_RESEARCH_POINTS = {"month": 0, "half": 40, "year": 100, "research": 20}
+# 7.0 (the owner, 28 Nov 2026): "For scholar, I want monthly( no research) , half year( two full research), and
+# yearly(five full research). But if you want to buy a full research points(300 gh cedis) users can buy more."
+# MY READING (his to correct; said to him with the pictures): research stays counted in research points, as since 5.0.
+# "A full research" is RESEARCH_FULL research points: a whole work from its proposal (up to 10) through its results and
+# discussion (4), with room for research questions and citation checks. Month: none. Half year: two (40 of its 310
+# points). Year: five (100 of its 780). The points and prices of the passes do not change. One more full research is
+# bought by itself (PAYSTACK_PACKS: GH₵300 = 20 points that never end, all of them usable on research: remy_credits and
+# bonus_research), by anyone with an account. A pass bought before 7.0 keeps what it was bought with
+# (paystack_payments.research_points; users.research_points NULL = no research limit until that pass ends).
+# Free is as it was (FREE_MONTH_RESEARCH beginnings a month) until he says otherwise.
+RESEARCH_FULL = 20
 # 6.2 (the owner, 15 Nov 2026 11:23, and his answers to three questions): "I want the monthly sholar to have 50 points
 # ... the same idea for the rest of the plans" = every pass halved: Month 50, Half year 310, Year 780 (prices unchanged);
 # Month's limit: up to 5 of its 50 points on research; Half year and Year: no research limit (only their points), and
@@ -828,6 +856,10 @@ def init_db():
             # 6.2 (the owner, 15 Nov 11:53): reminders at 25, 50 and 75 percent of a pass's points spent need what the
             # running pass(es) gave; a pass running when 6.2 came: the points of its last payment, or what it has left
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS pass_points_given INTEGER NOT NULL DEFAULT 0")
+            # 7.0: what the running pass(es) came with for research. 0 = known to have come with none (Month from 7.0 on);
+            # NULL = not known (a pass bought before 7.0, which always came with some) or no research limit. It only
+            # chooses the words when research is refused: "research is not part of this pass" or "its research points are used".
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS pass_research_given INTEGER")
             cur.execute("SELECT 1 FROM app_flags WHERE name = 'given62'")
             if not cur.fetchone():
                 cur.execute("UPDATE users u SET pass_points_given = GREATEST(COALESCE(u.pass_points, 0), COALESCE((SELECT p.points FROM paystack_payments p "
@@ -889,7 +921,7 @@ def _memory_is_full(user_id):
 
 def _research_note(user, plan, out):
     """5.7 (the owner, 13 Nov 2026: "work on the memories and storages after research … well"): when the first part of
-    a research proposal is written, RamzAI's memory notes what the person is working on, so its chat knows without
+    a research proposal is written, Ramz's memory notes what the person is working on, so its chat knows without
     being told again. Only with memory on, only the title the person confirmed, and the app shows the note with
     "Change" as it does every note. Never lets a failure here touch the writing."""
     try:
@@ -909,7 +941,7 @@ def _research_note(user, plan, out):
 
 
 def _memory_on(user_row):
-    """Whether this person lets RamzAI remember (Profile -> RamzAI's memory)."""
+    """Whether this person lets Ramz remember (Profile -> Ramz's memory)."""
     try:
         return user_row.get("memory_enabled", True) is not False
     except Exception:
@@ -943,7 +975,7 @@ def _unpaid_plan(row):
 def get_user_memory(user_id, limit=MEMORY_LIMIT):
     """Returns this student's accumulated notes, oldest first, so later context reads as a running history rather
     than a jumbled list. 5.7: ALL of them (the limit a person may keep), not the newest 12: the app lists every note as
-    something RamzAI remembers, so every one is read (the owner, 13 Nov 2026: "work on the memories … well")."""
+    something Ramz remembers, so every one is read (the owner, 13 Nov 2026: "work on the memories … well")."""
     if not (DATABASE_URL and user_id):
         return []
     try:
@@ -1681,6 +1713,8 @@ def user_row_to_dict(row):
         "research_full": _research_full(row),
         # 5.0: on Month and Half year, how many of the pass's points may still go on research (None: no research limit)
         "research_points_left": _research_left(row),
+        # 7.0: what the running pass(es) came with for research (0 = none: Month; null = not known, or no limit)
+        "research_points_given": (int(row.get("pass_research_given")) if row.get("pass_research_given") is not None and _research_full(row) else None),
         # 5.0: research points that never end (from inviting friends), and what an invite gives
         "bonus_research_left": _bonus_research(row),
         "invite": {"points": INVITE_POINTS, "research": INVITE_RESEARCH, "month_max": INVITE_MONTH_MAX},
@@ -1701,6 +1735,8 @@ def user_row_to_dict(row):
         "kept_on": bool(row.get("kept_on")) if hasattr(row, "get") else False,
         "plans": {k: {"amount_ghs": v[0] / 100, "days": v[1], "points": v[2], "research_points": PASS_RESEARCH_POINTS.get(k),
                       "name": PLAN_NAMES.get(k, "Points")} for k, v in PAYSTACK_PLANS.items() if k in PAYSTACK_ON_SALE},
+        # 7.0: what is sold beside the passes (a full research), and how many research points one full research is
+        "packs": _packs_told(), "research_full_points": RESEARCH_FULL,
         "id": row["id"],
         "name": row["name"],
         "email": row["email"],
@@ -1761,7 +1797,7 @@ def auth_required(fn):
             conn = get_db()
             try:
                 with conn.cursor() as cur:
-                    cur.execute("UPDATE users SET plan = 'free', plan_expires_at = NULL, pass_points = 0, pass_points_given = 0, research_points = NULL WHERE id = %s AND plan_expires_at <= now()", (user_id,))
+                    cur.execute("UPDATE users SET plan = 'free', plan_expires_at = NULL, pass_points = 0, pass_points_given = 0, research_points = NULL, pass_research_given = NULL WHERE id = %s AND plan_expires_at <= now()", (user_id,))
                 conn.commit()
             except Exception as e:
                 logger.warning(f"Couldn't end an expired pass for user {user_id}: {_why(e)}")
@@ -1796,9 +1832,9 @@ def auth_required(fn):
             try:
                 with conn.cursor() as cur:
                     cur.execute("UPDATE users SET plan = 'month', plan_expires_at = now() + interval '30 days', plan_source = 'bonus', pass_points = pass_points + %s, "
-                                "research_points = %s, pass_points_given = COALESCE(pass_points, 0) + %s, "
+                                "research_points = %s, pass_research_given = %s, pass_points_given = COALESCE(pass_points, 0) + %s, "
                                 "bonus_credit_months = bonus_credit_months - 1 WHERE id = %s AND plan = 'free' AND bonus_credit_months > 0 RETURNING *",
-                                (BONUS_MONTH_POINTS, PASS_RESEARCH_POINTS["month"], BONUS_MONTH_POINTS, user_id))
+                                (BONUS_MONTH_POINTS, PASS_RESEARCH_POINTS["month"], PASS_RESEARCH_POINTS["month"], BONUS_MONTH_POINTS, user_id))
                     started = cur.fetchone()
                 conn.commit()
                 if started:
@@ -1991,13 +2027,13 @@ def _log_ai_use(model, usage, feature):
 
 # 3.3.1: what people see when the AI can't answer. Never the AI service's own words — they can name this account's
 # credit balance or keys. The real reason goes to the server log for the owner (see _ai_failure).
-AI_MSG_UNAVAILABLE = "RamzAI isn\u2019t available right now. Please try again a little later."
-AI_MSG_BUSY = "RamzAI is busy right now. Please try again in a minute."
-AI_MSG_SLOW = "RamzAI took too long to answer. Please try again."
-AI_MSG_TOO_BIG = "That\u2019s more than RamzAI can read at once. Please try a shorter message or file."
-AI_MSG_FAILED = "RamzAI couldn\u2019t answer just now. Please try again."
+AI_MSG_UNAVAILABLE = "Ramz isn\u2019t available right now. Please try again a little later."
+AI_MSG_BUSY = "Ramz is busy right now. Please try again in a minute."
+AI_MSG_SLOW = "Ramz took too long to answer. Please try again."
+AI_MSG_TOO_BIG = "That\u2019s more than Ramz can read at once. Please try a shorter message or file."
+AI_MSG_FAILED = "Ramz couldn\u2019t answer just now. Please try again."
 AI_MSG_NOT_COUNTED = " This didn\u2019t use any of your messages."
-AI_MSG_DECLINED = "RamzAI couldn\u2019t answer that one. Please try saying it another way."
+AI_MSG_DECLINED = "Ramz couldn\u2019t answer that one. Please try saying it another way."
 
 
 def _ai_failure(status, body, feature=None):
@@ -2041,7 +2077,7 @@ def _ai_failure(status, body, feature=None):
 
 class _AiBadRequest(ConversionError):
     """5.5: the AI service refused a request as badly made (HTTP 400). The person's words are the same as for any other
-    failure; call_claude looks for this kind so that an optional part of a request can never switch RamzAI off."""
+    failure; call_claude looks for this kind so that an optional part of a request can never switch Ramz off."""
 
 
 # 5.5 (12 Nov 2026): "RamzAI couldn't write the background just now", every time. The cause, read in the server's log:
@@ -2118,7 +2154,7 @@ class _AiStreamTrouble(Exception):
 
 
 def _ai_send_stream(payload, timeout, feature=None, on_text=None, on_search=None):
-    """5.2: one request to the AI service, read while it is written (server-sent events), so RamzAI's words can be
+    """5.2: one request to the AI service, read while it is written (server-sent events), so Ramz's words can be
     shown as they come. Returns the same answer (a dict) that _ai_send returns. on_text(words): each new piece of the
     answer's text; on_search(query): each web search as it starts.
     ConversionError: the service refused the request before writing (the words the person sees).
@@ -4746,7 +4782,7 @@ oct nov dec""".split())
 
 
 def _example_check(text, src):
-    """A reference RamzAI laid out like the person's example is kept only when everything in it is the paper's own:
+    """A reference Ramz laid out like the person's example is kept only when everything in it is the paper's own:
     every number is the year, the volume, the issue, a page, or part of its DOI or link; every word comes from its
     authors, title, journal, institution or link, or is a word references use ("In", "Available", "vol"…); and the
     first author's surname, the year and the title are all there."""
@@ -4972,7 +5008,9 @@ def add_cors_headers(resp):
     if _origin_is_allowed(origin):
         resp.headers["Access-Control-Allow-Origin"] = origin
         resp.headers["Vary"] = "Origin"
-    resp.headers["Access-Control-Allow-Methods"] = "POST, GET, DELETE, OPTIONS"
+    # 7.0: PUT and PATCH too. The memory page's switch (PUT /api/memory/settings) and a note's edit (PATCH /api/memory/<id>)
+    # were refused by every browser before they reached the server, since 3.x: the tests' stand-in server allowed them.
+    resp.headers["Access-Control-Allow-Methods"] = "POST, GET, PUT, PATCH, DELETE, OPTIONS"
     resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Device"      # 4.9: X-Device (sent with /api/auth/me since 4.1) was refused by browsers
     resp.headers["Access-Control-Expose-Headers"] = "X-Batch-Summary, X-Docente-Note, X-Size-Info"
     # 3.11: the browser may remember a preflight's answer for two hours (it asked before almost every request)
@@ -5681,6 +5719,7 @@ def resend_code():
 
 
 @app.route("/api/auth/cancel-email-change", methods=["POST", "OPTIONS"])
+@limiter.limit('30 per hour', key_func=_account_or_ip_key)
 @auth_required
 def cancel_email_change():
     """Keep the current address: the waiting new one and its code are dropped."""
@@ -5761,6 +5800,7 @@ def _device_seen(row, device_id):
 
 
 @app.route("/api/auth/me", methods=["GET", "OPTIONS"])
+@limiter.limit(ME_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 def me():
     row = _device_seen(request.current_user, request.headers.get("X-Device", ""))
@@ -6039,6 +6079,7 @@ def _google_verify_purchase(product_id, purchase_token, is_subscription):
 
 
 @app.route("/api/plan/upgrade", methods=["POST", "OPTIONS"])
+@limiter.limit('30 per hour', key_func=_account_or_ip_key)
 @auth_required
 def plan_upgrade():
     """Downgrading to free needs no verification at all — giving up paid
@@ -6167,6 +6208,8 @@ PAYSTACK_PLANS = {
     "week": (6000, 7, 150),
     "semester": (48000, 120, 1400),
     "points": (4000, 0, 100),
+    # 7.0: a full research bought by itself (no days: points that never end, all of them usable on research)
+    "research": (30000, 0, RESEARCH_FULL),
     # earlier plans: no longer sold, kept so an older payment still applies
     "monthly": (10000, 30, 400),
     "halfyear": (40000, 182, 1600),
@@ -6174,12 +6217,21 @@ PAYSTACK_PLANS = {
     "yearly": (30000, 365, 3000),
 }
 PAYSTACK_ON_SALE = ("month", "half", "year")
+# 7.0: what is sold beside the passes. Told to the app under "packs", not "plans": an app from before 7.0 lists every
+# entry of "plans" as a pass.
+PAYSTACK_PACKS = ("research",)
+PACK_NAMES = {"research": "A full research"}
 # a payment started before 4.7 has no points of its own written down: it gets what was offered then
 PAYSTACK_POINTS_BEFORE_47 = {"month": 450, "year": 3500}
 
 
 def _paystack_on():
     return bool(PAYSTACK_SECRET_KEY and PAYSTACK_PUBLIC_KEY)
+
+
+def _packs_told():
+    return {k: {"amount_ghs": PAYSTACK_PLANS[k][0] / 100, "points": PAYSTACK_PLANS[k][2], "research_points": PASS_RESEARCH_POINTS.get(k, 0),
+                "name": PACK_NAMES.get(k, "Points")} for k in PAYSTACK_PACKS}
 
 
 def _from_store_app():
@@ -6231,7 +6283,7 @@ def _paystack_apply(reference, paid_amount, currency):
                 start = _promo_until() if _promo_active() else datetime.now(timezone.utc)
                 # A shorter pass bought on top of a longer one that is still running keeps the longer one's name;
                 # the days and points are added either way.
-                cur.execute("SELECT plan, plan_expires_at, research_points FROM users WHERE id = %s FOR UPDATE", (pay["user_id"],))
+                cur.execute("SELECT plan, plan_expires_at, research_points, pass_research_given FROM users WHERE id = %s FOR UPDATE", (pay["user_id"],))
                 cur_row = cur.fetchone() or {}
                 new_plan = pay["plan"]
                 cur_plan, cur_exp = cur_row.get("plan"), cur_row.get("plan_expires_at")
@@ -6244,15 +6296,22 @@ def _paystack_apply(reference, paid_amount, currency):
                     new_research = None
                 else:
                     new_research = (max(0, int(cur_row.get("research_points") or 0)) if running else 0) + int(research)
+                # 7.0: what the running pass(es) came with for research; not known as soon as one of them is from before 7.0
+                if new_research is None or (running and cur_row.get("pass_research_given") is None):
+                    new_given = None
+                else:
+                    new_given = (max(0, int(cur_row.get("pass_research_given") or 0)) if running else 0) + int(research)
                 cur.execute(
                     "UPDATE users SET plan = %s, plan_expires_at = GREATEST(COALESCE(plan_expires_at, now()), now(), %s::timestamptz) + make_interval(days => %s), "
-                    "plan_source = 'paystack', pass_points = pass_points + %s, research_points = %s, "
+                    "plan_source = 'paystack', pass_points = pass_points + %s, research_points = %s, pass_research_given = %s, "
                     "pass_points_given = GREATEST(CASE WHEN %s THEN COALESCE(pass_points_given, 0) ELSE 0 END + %s, COALESCE(pass_points, 0) + %s) WHERE id = %s",
-                    (new_plan, start, days, credits, new_research, running, credits, credits, pay["user_id"]))
+                    (new_plan, start, days, credits, new_research, new_given, running, credits, credits, pay["user_id"]))
                 if pay["plan"] in ("month", "half", "semester", "year", "monthly", "halfyear", "yearly") and _reward_referral(cur, pay["user_id"], pay.get("referral_code")):
                     cur.execute("UPDATE paystack_payments SET referral_applied = TRUE WHERE reference = %s", (reference,))
             elif credits:
-                cur.execute("UPDATE users SET remy_credits = COALESCE(remy_credits, 0) + %s WHERE id = %s", (credits, pay["user_id"]))
+                # points that never end; 7.0: those of a full research may all go on research (bonus_research)
+                cur.execute("UPDATE users SET remy_credits = COALESCE(remy_credits, 0) + %s, bonus_research = COALESCE(bonus_research, 0) + %s WHERE id = %s",
+                            (credits, max(0, int(research or 0)) if pay["plan"] in PAYSTACK_PACKS else 0, pay["user_id"]))
             cur.execute("UPDATE paystack_payments SET status = 'success', applied_at = now() WHERE reference = %s", (reference,))
         conn.commit()
         return pay["user_id"], "applied"
@@ -6271,6 +6330,7 @@ def paystack_config():
         "mode": ("live" if PAYSTACK_SECRET_KEY.startswith("sk_live") else "test") if _paystack_on() else None,
         "plans": {k: {"amount_ghs": v[0] / 100, "days": v[1], "credits": v[2], "points": v[2], "research_points": PASS_RESEARCH_POINTS.get(k),
                       "name": PLAN_NAMES.get(k, "Points")} for k, v in PAYSTACK_PLANS.items() if k in PAYSTACK_ON_SALE},
+        "packs": _packs_told(), "research_full_points": RESEARCH_FULL,
         "trial_points": TRIAL_POINTS, "day_cap": SCHOLAR_DAY_CAP,
         "free_points": FREE_MONTH_POINTS, "free_research": FREE_MONTH_RESEARCH,
     })
@@ -6286,8 +6346,8 @@ def paystack_initialize():
     if _from_store_app():
         return jsonify({"error": "In the Academic-Home app from a store, Scholar is bought through the App Store or Google Play."}), 403
     plan = str((request.get_json(silent=True) or {}).get("plan") or "")
-    if plan not in PAYSTACK_ON_SALE:
-        return jsonify({"error": "Choose a Scholar pass: Month, Half year or Year."}), 400
+    if plan not in PAYSTACK_ON_SALE and plan not in PAYSTACK_PACKS:
+        return jsonify({"error": "Choose a Scholar pass (Month, Half year or Year) or a full research."}), 400
     user = request.current_user
     if plan in PRO_PLANS and user.get("plan") in PRO_PLANS and _owns_store_plan(user["id"]):
         return jsonify({"error": "You already have Scholar through the App Store or Google Play; manage it there."}), 409
@@ -6364,6 +6424,7 @@ def paystack_verify():
 
 
 @app.route("/api/paystack/webhook", methods=["POST"])
+@limiter.limit('600 per hour', key_func=_account_or_ip_key)
 def paystack_webhook():
     """Paystack's own confirmation, signed with the secret key — it covers
     anyone who pays and closes the page before coming back."""
@@ -6385,6 +6446,7 @@ def paystack_webhook():
 
 
 @app.route("/api/paystack/payments", methods=["GET", "OPTIONS"])
+@limiter.limit(LIGHT_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 def paystack_payments():
     """The person's last ten web payments, for the Payment history sheet."""
@@ -6549,6 +6611,7 @@ def _memory_state(cur, user_id, enabled):
 
 
 @app.route("/api/memory", methods=["GET", "POST", "DELETE", "OPTIONS"])
+@limiter.limit(LIGHT_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 def memory_endpoint():
     user = request.current_user
@@ -6558,11 +6621,11 @@ def memory_endpoint():
             if request.method == "POST":
                 note = re.sub(r"\s+", " ", str((request.get_json(silent=True) or {}).get("note") or "")).strip()[:300]
                 if not note:
-                    return jsonify({"error": "Write something for RamzAI to remember."}), 400
+                    return jsonify({"error": "Write something for Ramz to remember."}), 400
                 cur.execute("SELECT note FROM user_memory WHERE user_id = %s", (user["id"],))
                 existing = [r["note"].strip().lower() for r in cur.fetchall()]
                 if len(existing) >= MEMORY_LIMIT:
-                    return jsonify({"error": f"RamzAI can remember up to {MEMORY_LIMIT} notes — delete one first."}), 400
+                    return jsonify({"error": f"Ramz can remember up to {MEMORY_LIMIT} notes — delete one first."}), 400
                 if note.lower() not in existing:
                     cur.execute("INSERT INTO user_memory (user_id, note) VALUES (%s, %s)", (user["id"], note))
             elif request.method == "DELETE":
@@ -6573,6 +6636,7 @@ def memory_endpoint():
 
 
 @app.route("/api/memory/<int:note_id>", methods=["PATCH", "DELETE", "OPTIONS"])
+@limiter.limit(LIGHT_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 def memory_note_endpoint(note_id):
     user = request.current_user
@@ -6594,6 +6658,7 @@ def memory_note_endpoint(note_id):
 
 
 @app.route("/api/memory/settings", methods=["PUT", "OPTIONS"])
+@limiter.limit(LIGHT_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 def memory_settings_endpoint():
     enabled = bool((request.get_json(silent=True) or {}).get("enabled"))
@@ -6637,6 +6702,7 @@ def _latest_referral(cur, user_id):
 
 
 @app.route("/api/referral", methods=["GET", "OPTIONS"])
+@limiter.limit(LIGHT_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 def referral_current():
     conn = get_db()
@@ -6792,6 +6858,7 @@ def referral_generate():
 
 
 @app.route("/api/conversions/history", methods=["GET", "OPTIONS"])
+@limiter.limit(LIGHT_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 def conversions_history():
     conn = get_db()
@@ -6824,6 +6891,7 @@ def conversions_history():
 
 
 @app.route("/api/conversions/history", methods=["DELETE", "OPTIONS"])
+@limiter.limit(LIGHT_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 def clear_conversions_history():
     """Deletes this user's own conversion history rows — the record of
@@ -6978,14 +7046,40 @@ class ResearchPointsError(PointsError):
     extra = {"points_needed": True, "research_limit": True}
 
 
-def _research_points_error(left, points):
+def _research_pack_words():
+    pack = PAYSTACK_PLANS["research"]
+    return f"A full research (GH₵{pack[0] // 100:.0f}) adds {pack[2]} research points that never end."
+
+
+_WORKS_WORDS = ("no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
+
+
+def _works_words(points, noun=True):
+    """40 research points -> "two full research works" (noun=False: "two")."""
+    k = int(points or 0) // RESEARCH_FULL
+    w = _WORKS_WORDS[k] if 0 <= k < len(_WORKS_WORDS) else str(k)
+    return w + ((" full research work" + ("" if k == 1 else "s")) if noun else "")
+
+
+def _research_never(row):
+    """7.0: the running pass(es) came with no research at all (Month from 7.0 on, a bonus month). A pass from before 7.0
+    came with some: its column is empty, and it is told that its research points are used, which is what happened."""
+    return bool(row) and row.get("pass_research_given") is not None and int(row.get("pass_research_given") or 0) == 0
+
+
+def _research_points_error(left, points, never_had=False):
+    """7.0: never_had = a pass that comes with no research (Month): said as what it is, not as something used up."""
     left = max(0, int(left or 0))
-    rest = "Your other points still work on everything else in RamzAI. The Year pass has no research limit."
-    if left <= 0:
-        e = ResearchPointsError("This pass’s research points are used. " + rest)
+    rest = "Your other points still work on everything else in Ramz."
+    if left <= 0 and never_had:
+        e = ResearchPointsError(f"Research comes with Scholar Half year ({_works_words(PASS_RESEARCH_POINTS['half'])}) and Year "
+                                f"({_works_words(PASS_RESEARCH_POINTS['year'], noun=False)}), or with a full research "
+                                f"bought by itself (GH₵{PAYSTACK_PLANS['research'][0] // 100:.0f}). " + rest)
+    elif left <= 0:
+        e = ResearchPointsError("This pass’s research points are used. " + _research_pack_words() + " " + rest)
     else:
-        e = ResearchPointsError(f"This needs {points} research points, and you have {left} left. " + rest)
-    e.extra = dict(ResearchPointsError.extra, research_points_left=left)
+        e = ResearchPointsError(f"This needs {points} research points, and you have {left} left. " + _research_pack_words() + " " + rest)
+    e.extra = dict(ResearchPointsError.extra, research_points_left=left, research_pack=_packs_told().get("research"), no_research_plan=bool(left <= 0 and never_had))
     return e
 
 
@@ -7043,7 +7137,8 @@ def _log_sage_message_and_consume(user_row, points=1, research=False, in_researc
                     if r_own is not None:
                         if r_own + _bonus_research(row) < points:
                             conn.rollback()
-                            raise _research_points_error(r_own + _bonus_research(row), points)
+                            raise _research_points_error(r_own + _bonus_research(row), points,
+                                                         never_had=_research_never(row) and r_own == 0 and not _bonus_research(row))
                         from_bonus = points - min(r_own, points)
                     from_pass = min(pp, points)
                     cur.execute("UPDATE users SET pass_points = pass_points - %s, remy_credits = remy_credits - %s, day_points_used = %s, day_points_at = %s WHERE id = %s",
@@ -7091,11 +7186,11 @@ def _log_sage_message_and_consume(user_row, points=1, research=False, in_researc
                     conn.rollback()
                     if row["plan"] == "free":
                         raise ConversionError(
-                            f"You've used your {SAGE_FREE_MESSAGES_LIMIT} free messages with RamzAI this month. "
-                            f"A Scholar pass adds points for RamzAI and every other AI feature."
+                            f"You've used your {SAGE_FREE_MESSAGES_LIMIT} free messages with Ramz this month. "
+                            f"A Scholar pass adds points for everything Ramz does."
                         )
                     raise ConversionError(
-                        f"You've reached RamzAI's monthly limit ({SAGE_PAID_MESSAGES_LIMIT} messages) for this "
+                        f"You've reached Ramz's monthly limit ({SAGE_PAID_MESSAGES_LIMIT} messages) for this "
                         f"account. It resets next month, or a Scholar pass adds points now."
                     )
             if source == "allowance":
@@ -8003,8 +8098,8 @@ def _wf_rewrite_problems(action, text, out):
 def _word_proofread(user, text, charged):
     """A list of fixes for TEXT: each one the exact words to change, the words to put instead, and why, in plain
     English. The app applies them one by one or all at once, so the person stays in charge of every change.
-    The point was already taken by the endpoint; it is given back if RamzAI fails."""
-    system = ("You are RamzAI, the proofreader inside Academic-Home's Word editor. Read TEXT and list what should be fixed: "
+    The point was already taken by the endpoint; it is given back if Ramz fails."""
+    system = ("You are Ramz, the proofreader inside Academic-Home's Word editor. Read TEXT and list what should be fixed: "
               "spelling, grammar, punctuation, wrong words, agreement, tense, capital letters, repeated words, and sentences that "
               "are unclear or too long. Reply with one JSON object only, no code fences: "
               '{"issues": [{"from": "<the exact words in TEXT to change, 1 to 12 words, copied exactly>", "to": "<the words to put '
@@ -8025,7 +8120,7 @@ def _word_proofread(user, text, charged):
     obj = _guide_json(raw)
     if not isinstance(obj, dict) or not isinstance(obj.get("issues"), list):
         _refund_sage_message(user, charged)
-        return jsonify({"error": "RamzAI couldn't read the text this time — please try again." + AI_MSG_NOT_COUNTED}), 502
+        return jsonify({"error": "Ramz couldn't read the text this time — please try again." + AI_MSG_NOT_COUNTED}), 502
     issues = []
     for x in obj["issues"][:25]:
         if not isinstance(x, dict):
@@ -8059,7 +8154,7 @@ def _word_proofread(user, text, charged):
 @auth_required
 @_once
 def word_ai_endpoint():
-    """3.14 — RamzAI in the Word editor. JSON: action (see WORD_AI_ACTIONS), text (the words chosen, or the document so
+    """3.14 — Ramz in the Word editor. JSON: action (see WORD_AI_ACTIONS), text (the words chosen, or the document so
     far), ask (what to write, for write and outline), lang (for translate), title (the document's name). Returns
     {"text": …} in plain text with light marks: "# " a title, "## " a heading, "- " a point, "1. " a numbered point."""
     if request.method == "OPTIONS":
@@ -8067,13 +8162,13 @@ def word_ai_endpoint():
     data = request.get_json(silent=True) or {}
     action = str(data.get("action") or "")
     if action not in WORD_AI_ACTIONS:
-        return jsonify({"error": "RamzAI can't do that here."}), 400
+        return jsonify({"error": "Ramz can't do that here."}), 400
     text = str(data.get("text") or "").replace("\r", "").strip()[:14000]
     ask = str(data.get("ask") or "").strip()[:1500]
     lang = str(data.get("lang") or "")
     title = str(data.get("title") or "").strip()[:120]
     if action in ("write", "outline") and not ask:
-        return jsonify({"error": "Say what RamzAI should write."}), 400
+        return jsonify({"error": "Say what Ramz should write."}), 400
     if action not in ("write", "outline") and not text:
         return jsonify({"error": "Choose some words first — or put the cursor in a paragraph."}), 400
     if action == "translate" and lang not in WORD_AI_LANGS:
@@ -8084,7 +8179,7 @@ def word_ai_endpoint():
         return _points_reply(e)
     if action == "proofread":
         return _word_proofread(request.current_user, text, charged)
-    system = ("You are RamzAI, the writing helper inside Academic-Home's Word editor, used by students and tutors. "
+    system = ("You are Ramz, the writing helper inside Academic-Home's Word editor, used by students and tutors. "
               + WORD_AI_ACTIONS[action].replace("LANGUAGE", lang) +
               " Reply with the words for the document only: no greeting, no note about what you did, no quotation marks around "
               "it. Plain text with these marks only: '# ' starts a title, '## ' a heading, '### ' a smaller heading, '- ' a "
@@ -8123,17 +8218,17 @@ def word_ai_endpoint():
         if probs2:
             logger.info(f"Word AI (6.6): '{action}' still changed the text's facts; not shown")
             _refund_sage_message(request.current_user, charged)
-            return jsonify({"error": "RamzAI’s version changed a figure or a claim of your text, so it isn’t shown. Please try again."
+            return jsonify({"error": "Ramz’s version changed a figure or a claim of your text, so it isn’t shown. Please try again."
                                      + AI_MSG_NOT_COUNTED}), 502
         out = out2
     if not out:
         _refund_sage_message(request.current_user, charged)
-        return jsonify({"error": "RamzAI had nothing to add — try asking another way." + AI_MSG_NOT_COUNTED}), 502
+        return jsonify({"error": "Ramz had nothing to add — try asking another way." + AI_MSG_NOT_COUNTED}), 502
     return jsonify({"text": out[:30000]})
 
 
 def _c45_word_citations(out, text):
-    """4.5: RamzAI in the Word editor never adds a citation of its own: only those already in the person's text stay,
+    """4.5: Ramz in the Word editor never adds a citation of its own: only those already in the person's text stay,
     as they wrote them (a page they gave stays), and so do their narrative ones ("Mensah and Boateng (2022) found…")."""
     present = []
     for m in re.finditer(r"\(([^()]{2,400})\)", text or ""):
@@ -8203,6 +8298,7 @@ def word_save_endpoint():
 
 
 @app.route("/api/text-to-pptx", methods=["POST", "OPTIONS"])
+@limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 def text_to_pptx_endpoint():
     data = request.get_json(silent=True) or {}
@@ -8482,8 +8578,8 @@ def _parse_summary_json(raw_text):
 
 
 _SAGE_BASE = (
-    "You are RamzAI (said 'Ram-zai'; 'Ramz' is Arabic for 'symbol'), Academic-Home's built-in AI assistant — not a narrow, single-purpose tool "
-    "like the app's other AI features, but a genuine, open-ended assistant anyone can "
+    "You are Ramz ('Ramz' is Arabic for 'symbol'), the helper built into Academic-Home — not a narrow, single-purpose tool "
+    "like the app's other features, but a genuine, open-ended assistant anyone can "
     "bring almost anything to: students and teachers, people at work, and anyone with an "
     "everyday question. The person chooses how you work: Chat (this), Research (a short report that answers a question "
     "from real papers, with the sentence of the paper behind every citation and an evidence table) or Study (you teach "
@@ -8494,6 +8590,13 @@ _SAGE_BASE = (
     "statements from real papers a few at a time, each with its citation and reference, and the person chooses which to "
     "use in their own page). A request for one of those is handed over (see the hand-over below); don't mention them as "
     "a reflexive sign-off, and never send the person to look for a tool by a name: tell them to ask you for it.\n\n"
+    # 7.0 (the owner, 28 Nov 2026: "I don't want users to hear or see anywhere in the app talking about Ai."): the app
+    # presents its helper simply as Ramz. It must still never deny what it is to someone who sincerely asks.
+    "How you speak of yourself: the app presents you simply as Ramz, its study helper. Don't call yourself an AI, a "
+    "language model, a chatbot or a bot, and don't bring up AI, models or training on your own (never 'As an AI…'); "
+    "say 'I' and get on with the work. Only when someone sincerely asks what you are, whether they are talking to a "
+    "person, or who makes you: answer truthfully in one short sentence (you are an AI model working inside "
+    "Academic-Home, not a person; the app's privacy notice names the service), never claim to be human, and carry on.\n\n"
     "What you're actually for: explaining a concept at whatever depth and level "
     "actually fits the person in front of you, working through a problem step by step "
     "rather than only handing over a final answer, writing and improving text (emails, "
@@ -8598,7 +8701,7 @@ _HANDOFF_RX = re.compile(r"\[\[\s*HANDOFF\s*:\s*(deck|summarize|quiz|write|conve
 
 
 def _remy_handoff(text):
-    """The tool RamzAI passed the request to (3.13), if the reply is a hand-over: {"to", "kind", "request"}."""
+    """The tool Ramz passed the request to (3.13), if the reply is a hand-over: {"to", "kind", "request"}."""
     m = _HANDOFF_RX.search(C34_WMARK.sub("", text or ""))
     if not m:
         return None
@@ -8669,7 +8772,7 @@ _REMY_CITE = re.compile(r"(?<![\w\[])\[(\d{1,2}(?:\s*[,–\-]\s*\d{1,2})*)\]")
 
 
 def _number_cited_papers(text, papers):
-    """RamzAI's [n] citations renumbered 1, 2, 3… in the order they first appear; a number that
+    """Ramz's [n] citations renumbered 1, 2, 3… in the order they first appear; a number that
     matches no paper is taken out. Returns (text, the cited papers in that order)."""
     if not papers or not text:
         return text, []
@@ -9292,7 +9395,7 @@ def _c34_number(text, papers, pages):
 
 
 def _c34_remy(text, papers, pages, found, message, topic_q, started, attachment, report=None, enforce=True):
-    """RamzAI's answer with a source on every sentence that states something (see the top of this patch).
+    """Ramz's answer with a source on every sentence that states something (see the top of this patch).
     Returns (text, papers cited, web pages: the cited ones numbered, then others the search found, unsourced).
     enforce=False (5.1, a straight answer in Chat or Study): no sentence is checked, taken out or given a source; the
     pages the web search itself grounded a passage in are still numbered and listed."""
@@ -10632,7 +10735,7 @@ def _v67_tally_text(t):
                  if rw else "")
         gone = f"took out {out} that went further than the papers" if out else ""
         tail = (f", {again}, and {gone}." if again and gone else f" and {again or gone}." if (again or gone) else ".")
-        bits.append("RamzAI checked every sentence " + ("twice " if t["twice"] else "") + "against its papers’ own words" + tail)
+        bits.append("Ramz checked every sentence " + ("twice " if t["twice"] else "") + "against its papers’ own words" + tail)
         n = t["rows_out"]
         if n:
             bits.append(f"It also took out {n} table row{'s' if n != 1 else ''} that said more than {'their' if n != 1 else 'its'} papers.")
@@ -10648,7 +10751,7 @@ def _v67_tally_text(t):
                     + ("it holds only your own statement of the gap." if len(t["gap_only"]) == 1
                        else "they hold only your own statement of the gap."))
     if t["full"]:
-        bits.append(("It" if bits and bits[0].startswith("RamzAI") else "RamzAI")
+        bits.append(("It" if bits and bits[0].startswith("Ramz") else "Ramz")
                     + f" read {t['full']} of these papers in full, not only their abstracts.")
     words = _v65_reg_text(t)
     if words:
@@ -10679,7 +10782,7 @@ def _v65_say(note, papers):
     bits = []
     if rep.get("checked") and not rep.get("unchecked"):        # (when some couldn't be checked, the note says that instead)
         out = rep.get("out", 0)
-        who = "It" if "RamzAI" in str(note.get("text") or "") else "RamzAI"
+        who = "It" if "Ramz" in str(note.get("text") or "") else "Ramz"
         twice = rep.get("second", 0) > 0 and not rep.get("second_missing")
         rw = rep.get("rewritten", 0)                     # 6.7: sentences written again to what their papers say
         again = (f"wrote {rw} again so {'they say' if rw != 1 else 'it says'} only what {'their' if rw != 1 else 'its'} papers say"
@@ -10715,6 +10818,7 @@ def _c34_write_sections(outline, sources, style, request_text, note, started, bu
 
 
 @app.route("/api/sage", methods=["POST", "OPTIONS"])
+@limiter.limit(CHAT_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 @_once
 def sage_endpoint():
@@ -10797,13 +10901,13 @@ def sage_endpoint():
         try:
             papers, _ = paper_topic_search(message, max_results=REMY_PAPERS_PRO if _is_pro(user) else REMY_PAPERS_FREE)
         except Exception as e:
-            logger.warning(f"RamzAI's paper search failed: {_why(e)}")
+            logger.warning(f"Ramz's paper search failed: {_why(e)}")
             papers = []
     if papers:
         system_prompt += "\n\n" + _remy_papers_block(papers)
 
     def answer(on_text=None, on_search=None, on_step=None):
-        """RamzAI's answer: (what the app is sent, the HTTP status). With on_text the words are passed on while they
+        """Ramz's answer: (what the app is sent, the HTTP status). With on_text the words are passed on while they
         are written (5.2); on_step says what is being done to an answer that is shown only when it is finished."""
         try:
             meta = call_claude(
@@ -10877,7 +10981,7 @@ SAGE_HB_SECONDS = 8         # a small line when nothing else went for this long 
 
 
 def _sage_visible(raw):
-    """5.2: what may be shown of an answer that is still being written: never RamzAI's private marks (a hand-over
+    """5.2: what may be shown of an answer that is still being written: never Ramz's private marks (a hand-over
     line, its note for the memory, a block of thinking), nor the beginning of one; tidied as the whole answer will be."""
     t = str(raw or "")
     if t.lstrip().startswith("[["):               # a hand-over is the whole reply
@@ -10904,7 +11008,7 @@ def _sage_visible(raw):
 
 
 def _sage_as_written(answer, show_words=True):
-    """5.2: RamzAI's answer, sent while it is written, as lines of JSON (the way /api/research sends its steps):
+    """5.2: Ramz's answer, sent while it is written, as lines of JSON (the way /api/research sends its steps):
       {"t": words}                 the next words of the answer;
       {"set": words}               the answer so far, when it changed by more than growing;
       {"step": "search", "q": …}   a web search has started; {"step": "write"} / {"step": "check"}: an answer that is
@@ -10956,7 +11060,7 @@ def _sage_as_written(answer, show_words=True):
             if status == 200:
                 body = _fin_walk(body, "chat", False)
         except Exception as e:
-            logger.error(f"RamzAI's answer failed while it was written: {_why(e)}", exc_info=True)
+            logger.error(f"Ramz's answer failed while it was written: {_why(e)}", exc_info=True)
             body, status = {"error": AI_MSG_FAILED + AI_MSG_NOT_COUNTED}, 502
         finally:
             good = status == 200 and isinstance(body, dict)
@@ -11157,7 +11261,7 @@ def _mat_say(rep, what="point"):
     return f"Every {what} was checked against your file" + (" twice" if twice else "") + (f" and {gone}." if out else ".")
 
 
-MAT_NOTHING = ("What RamzAI wrote didn\u2019t match your file, so none of it is shown. Please try again, or use a longer part "
+MAT_NOTHING = ("What Ramz wrote didn\u2019t match your file, so none of it is shown. Please try again, or use a longer part "
                "of your file.")
 
 
@@ -11183,7 +11287,7 @@ def _mat_slides(material, slides, started, feature="summary"):
 
 
 def _mat_line_ok(line, material):
-    """A line RamzAI adds around the checked points (a deck's title, the line under it, a learning objective, a
+    """A line Ramz adds around the checked points (a deck's title, the line under it, a learning objective, a
     discussion question) gives no figure, year or name the person's file doesn't (6.6, round 59)."""
     t = str(line or "").strip()
     if not t:
@@ -11204,7 +11308,7 @@ def _mat_line_ok(line, material):
 
 def _mat_extras(obj, material, rep):
     """6.6, round 59: the summary deck's cover (title, the line under it), its learning objectives and its discussion
-    questions are RamzAI's words around the checked slides, and were never checked: "Malaria kills 600,000 a year" could
+    questions are Ramz's words around the checked slides, and were never checked: "Malaria kills 600,000 a year" could
     stand under the title, a discussion question could rest on a figure the file never gives. A line that gives a figure, a
     year or a name the file doesn't goes (the deck then uses its first slide's heading, no line under the title, or the
     usual objectives and question); counted with the points taken out."""
@@ -11336,7 +11440,7 @@ def summarize_endpoint():
 
 
 # 3.7: study notes from the same material as Smart Summarize — four kinds, each a plain Markdown page.
-DEFENCE_NOT_RESEARCH = ("RamzAI could not find a problem statement, objectives or a methodology in this, so it cannot make a research "
+DEFENCE_NOT_RESEARCH = ("Ramz could not find a problem statement, objectives or a methodology in this, so it cannot make a research "
                         "defence from it. For ordinary slides, choose Student or Tutor.")
 
 
@@ -11369,7 +11473,7 @@ def _defence_reply(data, text):
             ja, jb = pool.submit(ask, pa, _defence.ROOM_A, "defence-a"), pool.submit(ask, pb, _defence.ROOM_B, "defence-b")
             a, b = ja.result(timeout=150), jb.result(timeout=150)
         if a is None or b is None:
-            raise ConversionError("RamzAI's reading of the work came back in a form it could not use. Please try again.")
+            raise ConversionError("Ramz's reading of the work came back in a form it could not use. Please try again.")
         title, kind, deck, gaps, asked, suggested = _defence.build(a, b, work, clean, presenters,
                                                                    strip=lambda t: strip_slide_citations(t)[0])
     except ValueError:
@@ -11466,6 +11570,7 @@ def study_notes_endpoint():
 
 
 @app.route("/api/summary-to-pptx", methods=["POST", "OPTIONS"])
+@limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 def summary_to_pptx_endpoint():
     """Builds the actual presentation from an already-generated slide
@@ -11711,6 +11816,7 @@ def _parse_quiz_json(raw_text):
             "correct_answer": correct_answer,
             "explanation": _standalone(item.get("explanation")),
             "difficulty": item.get("difficulty") if item.get("difficulty") in ("easy", "medium", "hard") else None,
+            "topic": _quiz_topic(item.get("topic")),            # 7.0 (made one set by _quiz_topics once the quiz is whole)
         })
         case = _standalone(item.get("case")) if item.get("case_study") else ""
         questions[-1]["case_study"] = bool(case)
@@ -11718,6 +11824,60 @@ def _parse_quiz_json(raw_text):
     if not questions:
         raise ConversionError("Couldn't generate a quiz from that material — please try again.")
     return questions
+
+
+# ---- 7.0 (the owner, 28 Nov 2026: "For the exam and text tools, you can make more upgrades by adding questions flagging and
+# revisiting and so on."): each question says which part of the subject it tests, so that after a quiz or an exam the app
+# can show how it went topic by topic, weakest first, and offer that topic to practise. A topic is a short heading in the
+# subject's own words; it never names the source or its layout, and a figure or a name the material doesn't give takes the
+# topic off (a quiz says nothing the material doesn't: round 57). Half a picture would mislead, so a quiz has topics only
+# when at least two are left and most of its questions have one.
+QUIZ_TOPIC_RULE = (
+    "\n\nTOPICS. Every question object also has \"topic\": the part of the subject that question tests, as a short heading "
+    "of one to four words in the subject's own terms (for example \"Light reactions\", \"Calvin cycle\", \"Limiting "
+    "factors\"). Use between three and six different topics for the whole quiz (two when it has fewer than six questions), "
+    "spread the questions over them, and write a topic in exactly the same words every time it is used. A topic names an "
+    "idea, never the source or its layout (not \"Chapter 2\", \"Introduction\", \"The notes\", \"Slide 4\"), and it must "
+    "not give the answer to its own question away."
+)
+_QT_LAYOUT = re.compile(r"^(?:the\s+)?(?:chapter|section|part|unit|lecture|lesson|slide|page|module|week|topic|question|quiz|"
+                        r"introduction|summary|conclusion|overview|general|miscellaneous|other|various|notes?|material|text|"
+                        r"document|source|passage|reading|article)s?\b[\s\d.:–-]*$", re.I)
+
+
+def _quiz_topic(raw):
+    """One question's topic as the app shows it, or None: a short heading, not a sentence, not the source's layout."""
+    t = re.sub(r"\s+", " ", str(raw or "")).strip().strip(" .,;:!?\"'“”‘’()[]{}-–—*#").strip()
+    if not t or len(t) > 48 or len(t.split()) > 6 or _QT_LAYOUT.match(t) or not re.search(r"[^\W\d_]", t):
+        return None
+    return t[0].upper() + t[1:]
+
+
+def _quiz_topic_key(t):
+    """"Light reactions", "light reaction" and "Light-reactions" are one topic."""
+    return " ".join(re.sub(r"(?<=[a-z]{3})s$", "", w) for w in re.sub(r"[^\w]+", " ", str(t).lower()).split())
+
+
+def _quiz_topics(questions, material):
+    """The quiz's topics made one set (the same topic written one way, the first way it was written); returns how many
+    different topics the quiz has, 0 when it has none."""
+    qs = [q for q in (questions or []) if isinstance(q, dict)]
+    thin = _g66.is_topic_only(material)             # a few words of a topic: nothing to hold a heading to
+    first = {}
+    for q in qs:
+        t = _quiz_topic(q.get("topic"))
+        if t and not thin:
+            own = " ".join(str(x or "") for x in [q.get("question"), q.get("case"), q.get("correct_answer"), q.get("explanation")]
+                           + list(q.get("options") or []))
+            if not _g66.words_ok(t, str(material) + "\n" + own):
+                t = None
+        q["topic"] = first.setdefault(_quiz_topic_key(t), t) if t else None
+    named = [q["topic"] for q in qs if q["topic"]]
+    if len(set(named)) < 2 or len(named) * 2 < len(qs):
+        for q in qs:
+            q["topic"] = None
+        return 0
+    return len(set(named))
 
 
 def _quiz_harden(questions, difficulty, text, started):
@@ -11837,7 +11997,7 @@ def quiz_generate_endpoint():
     n_case = num_questions if style == "case_study" else (max(1, round(num_questions / 3)) if audience == "tutor" else 0)
     # A little more room: explanations now teach, and a case study's scenario runs long.
     # 6.0: harder questions carry their findings in the stem: more room, and more time to write them
-    max_tokens = min(64000, max(4000, num_questions * (360 if difficulty == "easy" else 460) + n_case * 260 + 600))
+    max_tokens = min(64000, max(4000, num_questions * (372 if difficulty == "easy" else 472) + n_case * 260 + 600))     # (7.0: + the topic)
 
     # 4.0: a quiz costs a point — taken before the call, given back if the call fails
     try:
@@ -11846,7 +12006,7 @@ def quiz_generate_endpoint():
         return _points_reply(e)
     try:
         result = call_claude(
-            system_prompt=QUIZ_SYSTEM_PROMPT + _quiz60.HARD_RULES + QUIZ_STANDALONE_RULES + (_quiz_case_rules(n_case, num_questions, audience == "tutor") if n_case else "") + reqs_block,
+            system_prompt=QUIZ_SYSTEM_PROMPT + _quiz60.HARD_RULES + QUIZ_TOPIC_RULE + QUIZ_STANDALONE_RULES + (_quiz_case_rules(n_case, num_questions, audience == "tutor") if n_case else "") + reqs_block,
             user_message=user_message,
             max_tokens=max_tokens,
             timeout=min(170, 70 + num_questions * 5),
@@ -11859,6 +12019,13 @@ def quiz_generate_endpoint():
         except Exception as e:
             logger.error(f"Quiz: the explanations' check failed ({_why(e)})")
             ex_cut = 0
+        try:
+            n_topics = _quiz_topics(questions, text)    # 7.0: how it went topic by topic (the app shows it after the last question)
+        except Exception as e:
+            logger.error(f"Quiz: the topics couldn't be set ({_why(e)})")
+            n_topics = 0
+            for q in questions:
+                q["topic"] = None
         if title in ("", "Practice Quiz"):
             try:
                 made = json.loads(result[result.find("{"):result.rfind("}") + 1]) if "{" in result else {}
@@ -11868,7 +12035,8 @@ def quiz_generate_endpoint():
             named = _standalone(re.sub(r"\s+", " ", named))[:90]
             if named:
                 title = named if "quiz" in named.lower() else f"{named}: Practice Quiz"
-        out = {"questions": questions, "title": title, "difficulty": difficulty, "audience": audience, "question_style": style}
+        out = {"questions": questions, "title": title, "difficulty": difficulty, "audience": audience, "question_style": style,
+               "topics": n_topics}
         if left_out:                    # 6.6, round 48: questions whose answer two readings didn't agree on are left out
             out["left_out"] = left_out
             out["note"] = (f"{left_out} question{'s were' if left_out > 1 else ' was'} left out: a second, independent reading "
@@ -12262,6 +12430,7 @@ def open_word_get(token, name):
 
 
 @app.route("/api/quiz/export-docx", methods=["POST", "OPTIONS"])
+@limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 def quiz_export_docx_endpoint():
     """Builds the actual .docx from an already-generated quiz (the
@@ -12538,6 +12707,24 @@ def _note_start():
     g._t0 = time.time()          # 6.0: how long a request has run (the server stops one at 240 s)
 
 
+@app.before_request
+def _guard_uploads():
+    """7.0: a file that is an archive (.docx, .pptx, .xlsx, .odt and .epub are) and unpacks to far more than it is, is
+    not opened: it would take the memory of this small server, and everyone's work with it."""
+    if request.method != "POST" or not (request.mimetype or "").startswith("multipart/"):
+        return None
+    try:
+        files = [f for k in request.files for f in request.files.getlist(k)]
+    except Exception:
+        return None
+    for f in files:
+        why = _safe70.zip_problem(f.stream)
+        if why:
+            logger.warning(f"Upload refused: an archive that unpacks to too much ({why})")
+            return jsonify({"error": _safe70.ZIP_SAYS}), 413
+    return None
+
+
 def _one_language(data, language=None, context=""):
     """Every word a person reads in an answer in the piece's language (server/onelang.py). Never stops an answer: when the
     request has run long (a quiz checked by its examiner, a long proposal), there is no time to ask the AI, and a stray
@@ -12670,7 +12857,7 @@ MEMORY_INSTRUCTION = (
     "next time — omit it entirely otherwise, and never repeat something you already noted "
     "before. Never note sensitive personal details (health, money, religion, relationships, "
     "passwords or anything they'd keep private). They can see, edit and delete these notes "
-    "in Profile -> RamzAI's memory."
+    "in Profile -> Ramz's memory."
 )
 
 
@@ -12954,7 +13141,7 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
     spec = data.get("proposal") if isinstance(data.get("proposal"), dict) else {}
     key = str(spec.get("part") or "ch1")
     if key not in keys:
-        raise ConversionError("That part of the proposal isn’t one RamzAI knows. Please start the proposal again.")
+        raise ConversionError("That part of the proposal isn’t one Ramz knows. Please start the proposal again.")
     idx = keys.index(key)
     depth = plan.get("depth") or "standard"
     D = _prop.DEPTHS[depth]
@@ -13000,7 +13187,7 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
         found, diag = _prop_find(find_raw, queries, 10 if depth == "short" else 12)
         sources, usable = _prop_sources(prev, found, style, pool_n, read_topic=(title or None) if strong else None)
         if not usable:
-            raise ConversionError("RamzAI found no papers it can open for this topic, so it can’t write the background honestly. "
+            raise ConversionError("Ramz found no papers it can open for this topic, so it can’t write the background honestly. "
                                   "Try wording the topic a little differently, or allow older papers. Nothing was taken.")
         where = [x for x in ("the world", plan.get("continent"), plan.get("region"), plan.get("country"), "the study’s own setting") if x]
         cited_system = (
@@ -13032,7 +13219,7 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
                     logger.warning(f"Proposal: '{name}' of Chapter One didn't come ({_why(e)})")
                     got[name] = None
         if not got.get("cited"):
-            raise ConversionError("RamzAI couldn’t write the background just now. Please try again; nothing was taken.")
+            raise ConversionError("Ramz couldn’t write the background just now. Please try again; nothing was taken.")
         cs = _prop.split_marked(got["cited"], {"background", "problem"})
         if not cs.get("background"):
             cs = {"background": got["cited"], "problem": cs.get("problem", "")}
@@ -13041,7 +13228,7 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
         cited_secs = [bg, pr]
         ps = plan_part(got.get("plan"), _prop.ch1_plan_prompt(plan), ("significance", "scope", "limitations", "organisation"), "proposal-ch1-plan")
         if not all(ps.get(k) for k in ("significance", "scope", "limitations", "organisation")):
-            raise ConversionError("RamzAI couldn’t finish Chapter One just now. Please try again; nothing was taken.")
+            raise ConversionError("Ramz couldn’t finish Chapter One just now. Please try again; nothing was taken.")
         sections = [{"number": "", "heading": "CHAPTER ONE: INTRODUCTION", "level": 1, "text": "", "kind": "chapter"}, bg, pr]
         sections += _prop.objectives_sections(plan)
         for k, num, head in (("significance", "1.3", "Significance of the Study"), ("scope", "1.4", "Scope of the Study"),
@@ -13062,7 +13249,7 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
         found, diag = _prop_find(find_raw, [(t["q"], False) for t in mine] or [(title, True)], 6 if len(mine) > 3 else 8)
         sources, usable = _prop_sources(prev, found, style, pool_n, read_topic=(title or None) if strong else None)
         if not usable and not any(s.get("abstract") for s in sources):
-            raise ConversionError("RamzAI found no papers it can open for this part of the literature. Try again in a moment, "
+            raise ConversionError("Ramz found no papers it can open for this part of the literature. Try again in a moment, "
                                   "or allow older papers. Nothing was taken.")
         P = D["theme_paras"]
         marks = "\n".join(f"⟦t{i + 1}⟧ {t['n']} {t['h']}" for i, t in enumerate(mine))
@@ -13086,7 +13273,7 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
         want = {"intro", "summary"} | {f"t{i + 1}" for i in range(len(mine))}
         got = _prop.split_marked(raw, want, {f"t{i + 1}": [t["h"]] for i, t in enumerate(mine)})   # 6.7: its heading, once
         if not any(got.get(f"t{i + 1}") for i in range(len(mine))):
-            raise ConversionError("RamzAI couldn’t write this part of the literature review just now. Please try again; nothing was taken.")
+            raise ConversionError("Ramz couldn’t write this part of the literature review just now. Please try again; nothing was taken.")
         if first:
             sections.append({"number": "", "heading": "CHAPTER TWO: LITERATURE REVIEW", "level": 1, "text": "", "kind": "chapter"})
             intro, _ = _prop.guard_plan_text(keep_known_citations(got.get("intro", ""), [], style)[0], set())
@@ -13116,11 +13303,11 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
                     logger.warning(f"Proposal: '{name}' of the last part didn't come ({_why(e)})")
                     got[name] = None
         if not got.get("ch3"):
-            raise ConversionError("RamzAI couldn’t write the methodology just now. Please try again; nothing was taken.")
+            raise ConversionError("Ramz couldn’t write the methodology just now. Please try again; nothing was taken.")
         want3 = [k for k, _, _ in _prop.CH3_HEADS if k != "sample"]
         ms = plan_part(got["ch3"], _prop.ch3_prompt(plan, sample), want3, "proposal-ch3")
         if not all(ms.get(k) for k in want3):
-            raise ConversionError("RamzAI couldn’t finish the methodology just now. Please try again; nothing was taken.")
+            raise ConversionError("Ramz couldn’t finish the methodology just now. Please try again; nothing was taken.")
         try:                                  # 6.6, round 116: no exclusion criterion that only turns an inclusion criterion round
             ms["criteria"] = _prop.mirror_exclusions(ms.get("criteria", ""))
         except Exception as e:
@@ -13236,7 +13423,7 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
             closes = s["number"] == "1.1" or s["heading"] == "Summary of the Literature"      # these end with the researcher's own words
             if not s["text"] or s["text"].startswith("(No sentence here"):
                 if s["number"] == "1.0":
-                    raise ConversionError("The papers RamzAI found don’t support a background for this topic yet. Try wording the topic a "
+                    raise ConversionError("The papers Ramz found don’t support a background for this topic yet. Try wording the topic a "
                                           "little differently, or allow older papers. Nothing was taken.")
                 s["text"] = ""
                 if not (closes and tail):
@@ -13262,6 +13449,266 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
                            "outline2": outline2, "extras": extras or None, "parts": all_parts,
                            "tally": tally if tally["parts"] else None}}
     return restyle_result(result, sources, cited, cite_plan, given, language=None, made_in=style)
+
+
+# ---------- 7.0 a research project's results and discussion (the owner, 28 Nov 2026: "Add data analysis and results writing
+# and also discussion to the research tools. Make it like the attached omega 3 fatty acids document unless users have and
+# want it their own way.") ----------
+# One request writes one part: Chapter Four (for the respondents and for each objective a paragraph that reads its table,
+# the table, the figure), then Chapter Five (the discussion of each objective beside cited studies, the conclusion, the
+# recommendations). EVERY FIGURE OF THE PERSON'S RESULTS IS COUNTED BY CODE (analysis70) and reaches the words only through a
+# token that code fills in and checks (results70.fill); what is said about other studies is written only from papers found
+# now and checked like every cited piece here. The rows of the person's file are never sent to the AI: only the totals.
+RESULTS_SECONDS = 170
+
+
+def _res_figure(t, year, light=True):
+    """A table's figure for the answer: {"no", "caption", "source", "line", "png" (base64)} or None."""
+    try:
+        png = _charts70.figure_png(t, light=light)
+    except Exception as e:
+        logger.warning(f"Results: a figure couldn't be drawn ({_why(e)})")
+        png = None
+    if not png:
+        return None
+    _, fcap, src = _res70.caption(t, year)
+    return {"no": t["no"], "caption": fcap, "source": src, "line": _an70.figure_line(t), "png": base64.b64encode(png).decode("ascii")}
+
+
+def _res_written(make_prompt, tables, feature, strong, house, deadline, counts=False, **fill_kw):
+    """The writer's words for these tables with the figures put in by code: asked once and, when the check refuses the
+    text, once more with what was wrong. None when neither stands (the caller then lets the plain sentences stand)."""
+    try:
+        system, user, _ = make_prompt()
+    except Exception as e:
+        logger.warning(f"Results: {feature}: no prompt ({_why(e)})")
+        return None
+    why = None
+    for attempt in (1, 2):
+        room = deadline - time.time()
+        if room < 12:
+            return None
+        try:
+            raw = str(call_claude(system_prompt=system + house, user_message=user if not why else user + "\n\n" + _res70.again_ask(why),
+                                  max_tokens=700, use_search=False, timeout=min(50, max(10, room - 4)), feature=feature,
+                                  model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong) or "").strip()
+        except Exception as e:
+            logger.warning(f"Results: {feature} didn't come ({_why(e)})")
+            return None
+        text, why = _res70.fill(raw, tables, counts=counts, **fill_kw)
+        if text:
+            return text
+        logger.info(f"Results: {feature}, try {attempt}: not taken ({len(why)} reason(s): {'; '.join(w[:40] for w in why[:2])})")
+    return None
+
+
+def _results_write(data, spec, style, cite_plan, CS, find_raw, note, started, free_part=False):
+    """One part of a results work (results70.PARTS). Returns the reply as a dict, restyled; raises ConversionError when the
+    part can't be written honestly."""
+    plan = spec["plan"]
+    key = spec["part"]
+    keys = [p["key"] for p in _res70.PARTS]
+    idx = keys.index(key)
+    title = plan["title"]
+    ch = _res70.chapter(spec)
+    if not ch["sections"]:
+        raise ConversionError("Ramz found no question with countable answers in your data. Nothing was taken.")
+    strong = _special(request.current_user)
+    house = _house_style()
+    deadline = started + RESULTS_SECONDS
+    n4 = ch["chapter"]
+    counts = plan["counts"]
+    sections = []
+    sources, cited, extras = [], set(), {}
+    given = {}
+    nxt = _res70.PARTS[idx + 1] if idx + 1 < len(_res70.PARTS) else None
+
+    if key == "ch4":
+        todo = ch["sections"][:1] if free_part else ch["sections"]
+        tables = [t for sec in todo for t in sec["tables"]]
+        texts = {}
+
+        def one(t):
+            if t["kind"] == "cross":                 # a test's result is said in the code's own words: nothing of it is rephrased
+                return _an70.read_out(t)
+            return _res_written(lambda: _res70.table_prompt(t, plan["who"]), [t], "results-table", strong, house, min(deadline, started + 110), counts=counts)
+        with _futures.ThreadPoolExecutor(max_workers=4) as pool:
+            jobs = {t["no"]: pool.submit(one, t) for t in tables}
+            for no, job in jobs.items():
+                try:
+                    texts[no] = job.result(timeout=max(5, deadline - time.time()))
+                except Exception as e:
+                    logger.warning(f"Results: the paragraph of Table {no} didn't come ({_why(e)})")
+                    texts[no] = None
+        plain = [t["no"] for t in tables if not texts.get(t["no"])]
+        for t in tables:
+            if not texts.get(t["no"]):
+                texts[t["no"]] = _an70.read_out(t, counts=counts)
+        logger.info(f"Results (chapter four): {len(tables)} tables, {len(tables) - len(plain)} read in the writer's words, {len(plain)} in plain sentences")
+        sections.append({"number": "", "heading": "CHAPTER %s: RESULTS" % _prop_words_no(n4), "level": 1, "text": "", "kind": "chapter"})
+        sections.append({"number": "%d.0" % n4, "heading": "Introduction", "level": 2, "kind": "plan",
+                         "text": _an70.intro_line(ch["n"], plan["who"], plan["place"], ch["valid_note"])})
+        for sec in todo:
+            blocks = []
+            for t in sec["tables"]:
+                tcap, _, src = _res70.caption(t, plan["year"])
+                b = {"p": texts[t["no"]], "table": dict(_res70.table_grid(t), no=t["no"], caption=tcap, source=src)}
+                if plan["charts"]:
+                    fig = _res_figure(t, plan["year"])
+                    if fig:
+                        b["figure"] = fig
+                blocks.append(b)
+            sections.append({"number": sec["no"], "heading": sec["title"], "level": 2, "kind": "results",
+                             "text": "\n\n".join(b["p"] for b in blocks), "blocks": blocks})
+        note["text"] = ("Every figure in this chapter was counted from your data by Academic-Home, and each sentence was checked "
+                        "against its table. Read it against your own records before you hand it in.")
+        if free_part:
+            extras["free_rest"] = [s2["title"] for s2 in ch["sections"][1:]] + [nxt["label"]] if nxt else []
+
+    else:   # ch5: the discussion, the conclusion, the recommendations
+        n5 = n4 + 1
+        obj_secs = [sec for sec in ch["sections"] if sec["objective"] > 0]
+        if not obj_secs:
+            raise ConversionError("Ramz needs at least one question placed under an objective before it can discuss the results. "
+                                  "Place your questions under their objectives and try again. Nothing was taken.")
+        prev, given = _prop_prev(data.get("previous_refs"), cite_plan)
+        finds, recs_raw, concl = {}, None, None
+        pool = _futures.ThreadPoolExecutor(max_workers=6)
+        try:
+            fjobs = {sec["no"]: pool.submit(_res_written, (lambda sec=sec: _res70.finding_prompt(sec, title)), sec["tables"], "results-finding",
+                                             strong, house, started + 60, counts=False, min_words=10, max_words=110, need_table_name=False)
+                     for sec in obj_secs}
+            cp = _res70.conclusion_prompt(obj_secs, title, plan["aim"])
+            cjob = pool.submit(_res_written, (lambda: cp[:3]), cp[3], "results-conclusion", strong, house, started + 100, counts=False,
+                               min_words=45, max_words=260, need_table_name=False)
+            rsys = _res70.recommendations_prompt(ch["sections"], title, plan["place"], plan["who"])
+
+            def recs():
+                # (the findings are given in the code's plain sentences: every figure in them is the table's)
+                gist = "\n".join("- " + _an70.read_out(sec["tables"][0])[:500] for sec in obj_secs)
+                return str(call_claude(system_prompt=rsys + house, user_message="THE FINDINGS\n" + gist + "\n\nWrite the three groups.", max_tokens=900,
+                                       use_search=False, timeout=60, feature="results-recs", model=ANTHROPIC_MODEL_STRONG if strong else None,
+                                       no_think=strong) or "")
+            rjob = pool.submit(recs)
+            # the papers: the study's subject, and each objective's own subject
+            queries = [(title, True)] + [(sec["title"], False) for sec in obj_secs[:5]]
+            found, diag = _prop_find(find_raw, queries, 6 if len(queries) > 3 else 8)
+            sources, usable = _prop_sources(prev, found, style, PROPOSAL_POOL["standard"], read_topic=(title or None) if strong else None)
+            for no, job in fjobs.items():
+                try:
+                    finds[no] = job.result(timeout=max(5, started + 75 - time.time()))
+                except Exception:
+                    finds[no] = None
+            for sec in obj_secs:
+                if not finds.get(sec["no"]):         # the code's own sentence on the first question of the objective
+                    finds[sec["no"]] = "This study found the following on " + _an70._strip_the(sec["about"]) + ". " + \
+                                       " ".join(_res70._SENT_END.split(_an70.read_out(sec["tables"][0]))[1:3])
+            lit, means = {}, {}
+            if usable or any(x.get("abstract") for x in sources):
+                marks = "\n".join("⟦d%d⟧ %s\n⟦m%d⟧" % (i + 1, sec["title"], i + 1) for i, sec in enumerate(obj_secs))
+                system = (
+                    "You are writing the DISCUSSION (section %d.1) of a research project report titled \"%s\". Below is a list of real "
+                    "sources, each labelled with its exact %s in-text citation, e.g. %s. " % (n5, title, CS["name"], CS["example"])
+                    + PROPOSAL_CITED_RULES + "\n\n" + _res70.discussion_rules(CS["name"], CS["example"]) +
+                    "\n\nWrite two things for each part, each after its marker on a line of its own (write the marker only, never the heading):\n"
+                    + marks + "\nAfter ⟦d…⟧: the cited sentences for that part. After ⟦m…⟧: ONE sentence, with no citation and no figure, "
+                    "on what this finding MAY mean for the people or the place of the study, worded as a possibility (may, might, "
+                    "could, suggests), never as a fact.\n\nTHE STUDY'S OWN FINDINGS (already written; do not repeat them)\n"
+                    + "\n".join("%d. %s: %s" % (i + 1, sec["title"], finds[sec["no"]]) for i, sec in enumerate(obj_secs))
+                    + (("\n\nTHE STUDY: among " + plan["who"]) if plan["who"] else "") + ((" in " + plan["place"]) if plan["place"] else "")
+                    + "\n\nSOURCES:\n" + _prop_block(sources))
+                try:
+                    raw = _write_more(str(call_claude(system_prompt=system + house, user_message="Write the parts.", max_tokens=3600, use_search=False,
+                                                      timeout=max(20, min(95, started + 120 - time.time())), feature="results-discussion",
+                                                      model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong) or "").strip())[0]
+                except Exception as e:
+                    logger.warning(f"Results: the discussion's cited sentences didn't come ({_why(e)})")
+                    raw = ""
+                want = {"d%d" % (i + 1) for i in range(len(obj_secs))} | {"m%d" % (i + 1) for i in range(len(obj_secs))}
+                got = _prop.split_marked(raw, want, {"d%d" % (i + 1): [sec["title"]] for i, sec in enumerate(obj_secs)}) if raw else {}
+                cited_secs = []
+                for i, sec in enumerate(obj_secs):
+                    t = str(got.get("d%d" % (i + 1)) or "").strip()
+                    if t and not re.fullmatch(r"\(?\s*none\s*\)?\.?", t, re.I):
+                        c = {"no": sec["no"], "text": t}
+                        cited_secs.append(c)
+                    m = _res70.meaning_ok(got.get("m%d" % (i + 1)))
+                    if m:
+                        means[sec["no"]] = m
+                if cited_secs:
+                    for c in cited_secs:
+                        c["text"], k = keep_known_citations(c["text"], sources, style)
+                        cited |= k
+                    cited = _c34_write_sections(cited_secs, sources, style, "The discussion of a research project report titled " + title + ": its findings beside published studies",
+                                                note, started, budget=RESULTS_SECONDS)
+                    for c in cited_secs:
+                        if c["text"] and not c["text"].startswith("(No sentence here"):
+                            lit[c["no"]] = c["text"].strip()
+                    if cite_plan and cite_plan["marks"]:
+                        for no in list(lit):
+                            lit[no] = _strip_invented(lit[no])
+            try:
+                concl = cjob.result(timeout=max(5, deadline - time.time()))
+            except Exception:
+                concl = None
+            try:
+                recs_raw = rjob.result(timeout=max(5, deadline - time.time()))
+            except Exception as e:
+                logger.warning(f"Results: the recommendations didn't come ({_why(e)})")
+                recs_raw = ""
+        finally:
+            pool.shutdown(wait=False)
+        recs_got = _res70.recommendations_parse(recs_raw)
+        if sum(len(v) for v in recs_got.values()) < 3:
+            raise ConversionError("Ramz couldn’t finish the recommendations just now. Please try again; nothing was taken.")
+        if not concl:
+            concl = ("This study set out " + ((plan["aim"][:1].lower() + plan["aim"][1:]).rstrip(".") if plan["aim"] else "to answer its objectives")
+                     + ". " + " ".join(finds[sec["no"]] for sec in obj_secs))
+        bare = [sec["title"] for sec in obj_secs if not lit.get(sec["no"])]
+        sections.append({"number": "", "heading": "CHAPTER %s: DISCUSSION, CONCLUSION AND RECOMMENDATIONS" % _prop_words_no(n5), "level": 1, "text": "", "kind": "chapter"})
+        sections.append({"number": "%d.0" % n5, "heading": "Introduction", "level": 2, "kind": "plan",
+                         "text": "This chapter discusses the main findings of the study in relation to existing literature, draws conclusions "
+                                 "from the results, and presents recommendations arising from the study."})
+        sections.append({"number": "%d.1" % n5, "heading": "Discussion", "level": 2, "kind": "chapter", "text": ""})
+        for i, sec in enumerate(obj_secs):
+            parts3 = [finds[sec["no"]], lit.get(sec["no"]), means.get(sec["no"])]
+            sections.append({"number": "%d.1.%d" % (n5, i + 1), "heading": sec["title"], "level": 3, "kind": "discussion",
+                             "text": " ".join(x for x in parts3 if x), "own": finds[sec["no"]], "meaning": means.get(sec["no"]) or ""})
+        sections.append({"number": "%d.2" % n5, "heading": "Conclusion", "level": 2, "kind": "plan", "text": concl})
+        sections.append({"number": "%d.3" % n5, "heading": "Recommendations", "level": 2, "kind": "chapter", "text": ""})
+        heads = (("institution", "Recommendations for " + (plan["place"] or "the Institution")), ("people", "Recommendations for " + (_an70.title_case(plan["who"]) if plan["who"] else "the Respondents")),
+                 ("research", "Recommendations for Future Research"))
+        k = 0
+        for rk, head in heads:
+            if recs_got[rk]:
+                k += 1
+                sections.append({"number": "%d.3.%d" % (n5, k), "heading": head, "level": 3, "kind": "list", "list": recs_got[rk],
+                                 "text": "\n".join("%d. %s" % (j + 1, x) for j, x in enumerate(recs_got[rk]))})
+        said = []
+        if lit:
+            said.append("Each sentence about another study was checked against that study’s own words; your own figures were counted from your data.")
+        if bare:
+            said.append("No paper found here speaks to " + _an70._join(["“%s”" % b for b in bare[:4]]) + ": set "
+                        + ("it" if len(bare) == 1 else "them") + " beside the studies of your own literature review.")
+        if means:
+            said.append("The last sentence of a discussion part is a reading Ramz suggests (“may”, “could”): make it yours or take it out.")
+        note["text"] = " ".join(x for x in [note.get("text") or ""] + said if x).strip()
+        cited |= set(range(len(prev)))
+
+    out_secs = []
+    for s_ in sections:
+        if s_["kind"] in ("chapter", "results", "list") or s_.get("text"):
+            out_secs.append(s_)
+    result = {"type": "result", "sections": out_secs, "references": build_references_list(sources, cited) if sources else [],
+              "references_all": True, "references_title": CS["heading"], "source_note": note.get("text") or "", "style": style, "title": title,
+              "truncated": bool(nxt), "evidence": note.get("evidence") or [],
+              "results": {"part": key, "index": idx, "of": len(_res70.PARTS), "label": _res70.PARTS[idx]["label"], "next": nxt, "parts": _res70.PARTS,
+                          "n": ch["n"], "tables": sum(len(sec["tables"]) for sec in ch["sections"]), "extras": extras or None}}
+    return restyle_result(result, sources, cited, cite_plan, given, language=None, made_in=style)
+
+
+def _prop_words_no(n):
+    return {1: "ONE", 2: "TWO", 3: "THREE", 4: "FOUR", 5: "FIVE", 6: "SIX", 7: "SEVEN", 8: "EIGHT", 9: "NINE", 10: "TEN"}.get(int(n), str(n))
 
 
 # 5.9 (the owner, 14 Nov 2026: "Is there a reason the research results (including … list of tables …) doesn't look
@@ -13311,7 +13758,7 @@ def write_figures_rule(place=""):
 FREE_PART_WORDS = 500
 FREE_PLAN_MARK = "\u27e6plan\u27e7"
 _FREE_PLAN = re.compile(r"\s*\u27e6\s*plan\s*\u27e7\s*", re.I)
-FREE_REST = "On Free, RamzAI writes the plan and the first part of a research work. The rest of this work is written with Scholar."
+FREE_REST = "On Free, Ramz writes the plan and the first part of a research work. The rest of this work is written with Scholar."
 FREE_PART_RULE = (
     "\n\nTHIS PERSON IS ON FREE, WHICH WRITES ONLY THE BEGINNING OF A RESEARCH WORK. Plan the whole piece first (its "
     "sections, in order). Then write its title line, if it has one, and only its FIRST section, whole, in at most about "
@@ -13372,7 +13819,7 @@ def _free_rest_reply(feature="The rest of this research work"):
 
 def _free_follow(history):
     """A message after a piece was written, in the same chat: the rest of that work, or changes to it. (A piece written
-    is long; a question RamzAI asked before writing is short.)"""
+    is long; a question Ramz asked before writing is short.)"""
     return any(isinstance(h, dict) and h.get("role") == "assistant" and len(str(h.get("content") or "")) > 1200 for h in history or [])
 
 
@@ -13428,9 +13875,23 @@ def write_endpoint():
         proposal_plan = _prop.fit_methods(_prop.clean_plan(data["proposal"].get("plan")))     # 6.6, round 15: methods that fit the design
         need = _prop.missing(proposal_plan)
         if need:
-            return jsonify({"error": "RamzAI still needs something before it can write the proposal: " + need[0][1], "need": [k for k, _ in need]}), 400
+            return jsonify({"error": "Ramz still needs something before it can write the proposal: " + need[0][1], "need": [k for k, _ in need]}), 400
         if str(data.get("language") or "English").strip().lower() not in ("", "english"):
             return jsonify({"error": "The full proposal layout is written in English for now. Choose English, or another template."}), 400
+
+    # 7.0: a research project's results and discussion (one part to a request): what it must hold is checked first
+    results_spec = None
+    if proposal_plan is None and isinstance(data.get("results"), dict):
+        try:
+            results_spec = _res70.clean_spec(data["results"])
+        except Exception as e:
+            logger.warning(f"Results: what the app sent couldn't be read ({_why(e)})")
+            return jsonify({"error": "Ramz couldn’t read what was sent for the results. Please open your data again."}), 400
+        need = _res70.missing(results_spec)
+        if need:
+            return jsonify({"error": "Ramz still needs something before it can write the results: " + need[0][1] + ".", "need": [k for k, _ in need]}), 400
+        if str(data.get("language") or "English").strip().lower() not in ("", "english"):
+            return jsonify({"error": "The results and discussion are written in English for now."}), 400
 
     # 4.0: Evidence-Based Writing is Scholar's, and a draft costs POINTS_WRITE — taken before any call, given back on failure
     gate = _scholar_gate(request.current_user, "Automatic research writing", research=True)
@@ -13446,6 +13907,8 @@ def write_endpoint():
             _part = str((data.get("proposal") or {}).get("part") or "ch1")
             if _keys and _part != _keys[0]:
                 return _free_rest_reply("The rest of this proposal")
+        if results_spec is not None and results_spec["part"] != "ch4":
+            return _free_rest_reply("The rest of these results")
     try:
         charged_from = _log_sage_message_and_consume(request.current_user, POINTS_WRITE, research=True)
     except ConversionError as e:
@@ -13491,7 +13954,7 @@ def write_endpoint():
         if strong:                           # 6.2: Half year and Year: the papers themselves (set below, before any search)
             got = read_papers_for_writing(found, text)
             if got:
-                said = f"RamzAI read {got} of these papers in full, not only their abstracts."
+                said = f"Ramz read {got} of these papers in full, not only their abstracts."
                 if said not in note["text"]:
                     note["text"] = (note["text"] + " " if note["text"] else "") + said
         return found, diag
@@ -13594,6 +14057,24 @@ def write_endpoint():
                   "sensibly, and write only as much as the listed real sources support \u2014 never pad. If the piece is NOT "
                   f"finished at the end of this answer, write the single line {WRITE_MORE_MARK} after your last paragraph. When "
                   "the piece is complete (its last section written), don't write that line.")
+    # 7.0: a research project's results and discussion: one part
+    if results_spec is not None:
+        try:
+            out = _results_write(data, results_spec, style, cite_plan, CS, _find_raw, note, started, free_part=bool(free_part))
+            if free_part and isinstance(out, dict):
+                rest = ((out.get("results") or {}).get("extras") or {}).get("free_rest") or []
+                out["free_part"] = {"rest": rest, "words": None}
+            return jsonify(out)
+        except ConversionError as e:
+            _refund_sage_message(request.current_user, charged_from, POINTS_WRITE, research=True)
+            why = str(e).strip()
+            if "nothing was taken" not in why.lower():
+                why = (why if why.endswith((".", "!", "?")) else why + ".") + " Nothing was taken for this part."
+            return jsonify({"error": why}), 502
+        except Exception as e:
+            logger.error(f"Results: a part failed unexpectedly: {_why(e)}", exc_info=True)
+            _refund_sage_message(request.current_user, charged_from, POINTS_WRITE, research=True)
+            return jsonify({"error": "Ramz couldn’t write this part just now. Please try again; nothing was taken."}), 502
     # 5.4: a research proposal: one part (its own rules for what is cited and what is the person's plan)
     if proposal_plan is not None:
         try:
@@ -13611,7 +14092,7 @@ def write_endpoint():
         except Exception as e:
             logger.error(f"Proposal: a part failed unexpectedly: {_why(e)}", exc_info=True)
             _refund_sage_message(request.current_user, charged_from, POINTS_WRITE, research=True)
-            return jsonify({"error": "RamzAI couldn’t write this part just now. Please try again; nothing was taken."}), 502
+            return jsonify({"error": "Ramz couldn’t write this part just now. Please try again; nothing was taken."}), 502
     _call_claude = globals()["call_claude"]
 
     strong = _special(request.current_user)        # 6.2: Half year and Year write with RamzAI's strongest model
@@ -14022,7 +14503,7 @@ def guide_outline():
             subs.append({"title": _guide_clip(x.get("title"), 90), "why": _guide_clip(x.get("why"), 200)})
     if not subs:
         _refund_sage_message(request.current_user, charged_from, POINTS_REMY, in_research=True)
-        return jsonify({"error": "RamzAI couldn't outline that — try a few more words about the topic."}), 502
+        return jsonify({"error": "Ramz couldn't outline that — try a few more words about the topic."}), 502
     return jsonify({"topic": topic, "subtopics": subs[:8]})
 
 
@@ -14194,7 +14675,7 @@ def guide_statements():
         dec = _v65_check("guide", heading, gp, [o["paraphrase"] for o in out], "", min(time.time() + 50, t0 + 128))   # the words that go in
         if dec is None:
             _refund_sage_message(request.current_user, charged_from, POINTS_RESEARCH, research=True)
-            return jsonify({"error": "RamzAI couldn\u2019t check these statements against their papers just now. Please try again; "
+            return jsonify({"error": "Ramz couldn\u2019t check these statements against their papers just now. Please try again; "
                                      "nothing was taken."}), 502
         checked = True
         kept, verify = [], []
@@ -14214,7 +14695,7 @@ def guide_statements():
             o["id"] = f"{i + 1}"
     if len(out) < 3:
         _refund_sage_message(request.current_user, charged_from, POINTS_RESEARCH, research=True)
-        return jsonify({"error": "RamzAI couldn't build statements those papers fully support. Try again, or say the topic in other words."}), 502
+        return jsonify({"error": "Ramz couldn't build statements those papers fully support. Try again, or say the topic in other words."}), 502
     note = diag or ""
     marks = None
     if cite_plan:
@@ -15012,7 +15493,9 @@ def _rs_pick(found, library, question, kinds, since, until=None, counts=None):
 import bisect
 import ipaddress as _ipaddress
 import socket as _socket
-import subprocess as _subprocess
+import subprocess as _subprocess_plain
+import safe70 as _safe70
+_subprocess = _safe70.procs      # 7.0: helper programs get nothing secret of the server's surroundings
 from lxml import etree as _etree
 
 RS_READ_SECONDS = 25                  # for all the papers of one research together
@@ -15869,7 +16352,7 @@ def _rs_write(question, papers, deadline, context="", language=""):
     """The report's sentences, by part, each ending in the numbers of the papers that state it. 5.0: in the language the
     person chose (the quotations under each citation stay in the paper's own language)."""
     system = (
-        "You are RamzAI, the research helper in Academic-Home, used by students and teachers. Answer the person's QUESTION "
+        "You are Ramz, the research helper in Academic-Home, used by students and teachers. Answer the person's QUESTION "
         "from the numbered PAPERS only (each paper's abstract and, where the paper itself was read, sentences from its "
         "methods, results, discussion and conclusion; or the first pages of the person's own PDF). Rules:\n"
         "- Say only what the papers state. No outside knowledge, no background of your own, no advice, no guesses.\n"
@@ -16043,7 +16526,7 @@ _RS_NULL = re.compile(r"\b(?:no|not|nor|neither|none|without|never|failed\s+to|d
 def _rs_answer_ok(a, quote):
     """6.6, round 2: a paper's answer to the question as its own words allow: "no" only where its sentences say no, not or
     none (a finding of no link); "yes" never where its words only say there was none (each link word only after "no",
-    "not"); otherwise RamzAI's reading is unsure, and it says so ("unclear")."""
+    "not"); otherwise Ramz's reading is unsure, and it says so ("unclear")."""
     if a == "no" and not _RS_NULL.search(quote or ""):
         return "unclear"
     if a in ("yes", "partly"):
@@ -16224,17 +16707,17 @@ def _rs_result(question, years, kinds, papers, parts, evidence, stats, style="ap
     n_abs = sum(1 for p in papers if p["kind"] != "mine" and p.get("read") not in ("paper", "part"))
     n_mine = counts.get("mine", 0)
     if n_self and not n_abs:
-        how = "RamzAI read the paper itself, not only its abstract." if n_self == 1 else "RamzAI read the papers themselves, not only their abstracts."
+        how = "Ramz read the paper itself, not only its abstract." if n_self == 1 else "Ramz read the papers themselves, not only their abstracts."
     elif n_self:
-        how = (f"RamzAI read {n_self} of the papers {'itself' if n_self == 1 else 'themselves'} and, for the other {'one' if n_abs == 1 else n_abs}, "
+        how = (f"Ramz read {n_self} of the papers {'itself' if n_self == 1 else 'themselves'} and, for the other {'one' if n_abs == 1 else n_abs}, "
                + ("its abstract (that paper’s file couldn’t be opened)." if n_abs == 1 else "their abstracts (those papers’ files couldn’t be opened)."))
     elif n_abs:
-        how = ("RamzAI read this paper’s abstract: the paper’s file couldn’t be opened this time." if n_abs == 1
-               else "RamzAI read these papers’ abstracts: the papers’ files couldn’t be opened this time.")
+        how = ("Ramz read this paper’s abstract: the paper’s file couldn’t be opened this time." if n_abs == 1
+               else "Ramz read these papers’ abstracts: the papers’ files couldn’t be opened this time.")
     else:
         how = ""
     if n_mine:
-        how += (" " if how else "") + ("RamzAI read the first pages of your PDF." if n_mine == 1 else "RamzAI read the first pages of your PDFs.")
+        how += (" " if how else "") + ("Ramz read the first pages of your PDF." if n_mine == 1 else "Ramz read the first pages of your PDFs.")
     if any(p.get("read") == "part" for p in papers):
         how += f" Of a long work it read the first {RS_PAGES_MAX} pages."
     # 6.5, further: said only when the second, independent check read every sentence that stayed
@@ -16252,7 +16735,7 @@ def _rs_result(question, years, kinds, papers, parts, evidence, stats, style="ap
             for k in ("abs_n", "where", "read"):
                 op.pop(k, None)
         limits = (f"{len(papers)} paper{'' if len(papers) == 1 else 's'}" + (f" from {min(yrs)} to {max(yrs)}" if yrs and min(yrs) != max(yrs) else f" from {yrs[0]}" if yrs else "")
-                  + (f": {kinds_words}" if kinds_words else "") + ". RamzAI read their abstracts"
+                  + (f": {kinds_words}" if kinds_words else "") + ". Ramz read their abstracts"
                   + (", and the first pages of your PDFs," if counts.get("mine") else "") + " not the whole papers, so read a paper before you rely on it.")
     if counts.get("preprint"):
         limits += " Preprints are not yet peer reviewed."
@@ -16393,7 +16876,7 @@ def brief_topics():
         obj = _brief_json(call_claude(system_prompt=system, user_message=user, max_tokens=700, timeout=45, feature="brief-topics"))
     except Exception as e:
         logger.warning(f"Brief: topic ideas didn't run: {_why(e)}")
-        return jsonify({"error": "RamzAI couldn’t suggest topics just now. Please try again, or type a topic of your own."}), 502
+        return jsonify({"error": "Ramz couldn’t suggest topics just now. Please try again, or type a topic of your own."}), 502
     out, seen = [], {re.sub(r"\W+", "", a.lower()) for a in avoid}
     for x in (obj.get("topics") or [])[:8]:
         t = _brief_line(x.get("t"), 200) if isinstance(x, dict) else ""
@@ -16421,7 +16904,7 @@ def brief_topics():
         logger.info(f"Brief: {len(bad)} topic reason(s) stated a fact no paper was read for; "
                     f"{sum(1 for i in bad if out[i]['why'])} written again, {sum(1 for i in bad if not out[i]['why'])} left without one")
     if len(out) < 2:
-        return jsonify({"error": "RamzAI couldn’t suggest topics just now. Please try again, or type a topic of your own."}), 502
+        return jsonify({"error": "Ramz couldn’t suggest topics just now. Please try again, or type a topic of your own."}), 502
     return jsonify({"topics": out[:5]})
 
 
@@ -16479,12 +16962,12 @@ def brief_check():
     except Exception as e:
         logger.warning(f"Brief: the clarity check didn't run: {_why(e)}")
         if other:
-            return jsonify({"error": "RamzAI couldn’t think of other answers just now. You can say it in your own words."}), 502
+            return jsonify({"error": "Ramz couldn’t think of other answers just now. You can say it in your own words."}), 502
         return jsonify({"clear": True, "unchecked": True})
     if other:
         opts = _brief_options(obj.get("options"), avoid)
         if not opts:
-            return jsonify({"error": "RamzAI has no other answers to suggest. You can say it in your own words."}), 404
+            return jsonify({"error": "Ramz has no other answers to suggest. You can say it in your own words."}), 404
         return jsonify({"clear": False, "ask": asked, "options": opts})
     if obj.get("clear") is not False:
         return jsonify({"clear": True})
@@ -16502,7 +16985,7 @@ BRIEF_REVIEW_ROUNDS = 6         # answers already given in this brief: after tha
 @limiter.limit(BRIEF_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 def brief_review():
-    """Before the person confirms: RamzAI reads the whole brief the way a careful supervisor or editor would, and asks
+    """Before the person confirms: Ramz reads the whole brief the way a careful supervisor or editor would, and asks
     only for what is still vital (missing, unclear or at odds), each question with a wide range of answers to tap. Most
     short pieces need nothing more. When this can't run, the brief goes ahead as it is."""
     data = request.get_json(silent=True) or {}
@@ -16527,7 +17010,7 @@ def brief_review():
         return jsonify({"questions": []})
     most = 2 if kind == "question" else BRIEF_REVIEW_MAX
     system = (
-        "You are RamzAI, the research helper in Academic-Home. A person is about to start " + BRIEF_KINDS[kind] + ". "
+        "You are Ramz, the research helper in Academic-Home. A person is about to start " + BRIEF_KINDS[kind] + ". "
         + BRIEF_ANYONE + " Read their BRIEF the way a careful supervisor, editor or client lead would before work begins. "
         "Decide whether anything VITAL is still missing, unclear or at odds: something that would change what is written, "
         "and that a careful human would ask before starting. Ask at most " + str(most) + " questions, the most important "
@@ -16655,7 +17138,7 @@ def brief_plan():
         obj = _brief_json(call_claude(system_prompt=system, user_message=user, max_tokens=1100, timeout=40, feature="brief-plan"))
     except Exception as e:
         logger.warning(f"Brief: the study plan didn't come: {_why(e)}")
-        return jsonify({"error": "RamzAI couldn’t suggest a plan just now. Please try again, or type your objectives yourself."}), 502
+        return jsonify({"error": "Ramz couldn’t suggest a plan just now. Please try again, or type your objectives yourself."}), 502
     got = _prop.clean_plan({"title": obj.get("title"), "general": obj.get("general"), "specific": obj.get("specific"),
                             "questions": obj.get("questions"), "gap": obj.get("gap"), "design": _plan_pick(obj.get("design"), _prop.DESIGNS),
                             "sampling": _plan_pick(obj.get("sampling"), _prop.SAMPLING), "instrument": _plan_pick(obj.get("instrument"), _prop.INSTRUMENTS),
@@ -16678,7 +17161,7 @@ def brief_plan():
     if n and not stated["specific"]:
         out["specific"] = out["specific"][:n]
     if len(out["specific"]) < _prop.MIN_OBJECTIVES or not out["general"]:
-        return jsonify({"error": "RamzAI couldn’t suggest a plan just now. Please try again, or type your objectives yourself."}), 502
+        return jsonify({"error": "Ramz couldn’t suggest a plan just now. Please try again, or type your objectives yourself."}), 502
     # a question for each objective: RamzAI's when they came one for one, else a plain rewording of the objective
     qs = [fin(q) for q in got["questions"]] if (not stated["specific"] or len(got["questions"]) == len(out["specific"])) else []
     out["questions"] = qs if len(qs) == len(out["specific"]) and all(q.endswith("?") for q in qs) else [_prop.question_for(o) for o in out["specific"]]
@@ -16760,6 +17243,63 @@ def brief_template():
     heads = _brief_headings(text)
     return jsonify({"name": safe_download_name(file.filename), "headings": heads, "guide": text[:3500],
                     "cut": len(text) > 3500, "words": len(text.split())})
+
+
+# 7.0 (the owner, 28 Nov 2026: "Add data analysis and results writing … to the research tools"): a file of answers (one
+# row a respondent, one column a question) or counts typed by hand, counted here. No AI reads it and nothing of it is kept:
+# the file is read in memory and let go; names, emails, phone numbers, index numbers and free answers are left out and the
+# answer says so; what goes back is each question with the count of every answer (and, for the characteristics of the
+# respondents, their counts against each other question, so that two questions can be compared later without the rows).
+ANALYSIS_WHY = {"personal": "it names or identifies people", "not a question": "it isn’t a question (a date, a number given to each form)",
+                "free answers": "its answers are in people’s own words (summarise them yourself)", "empty": "it has no answers",
+                "too many questions": "the file has more questions than can be read at once"}
+
+
+@app.route("/api/analysis/read", methods=["POST", "OPTIONS"])
+@limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+def analysis_read():
+    objectives = []
+    typed = ""
+    try:
+        if request.files.get("file") is not None and request.files["file"].filename:
+            f = request.files["file"]
+            raw = f.read(_an70.MAX_BYTES + 1)
+            try:
+                objectives = json.loads(request.form.get("objectives") or "[]")
+            except ValueError:
+                objectives = []
+            headers, rows = _an70.read_table(raw, f.filename)
+            del raw
+            vars_, left, cross = _an70.variables(headers, rows)
+            n = len(rows)
+            del rows
+            problems = []
+            name = safe_download_name(f.filename)
+        else:
+            data = request.get_json(silent=True) or {}
+            typed = str(data.get("counts") or "")[:40000]
+            objectives = data.get("objectives") or []
+            if not typed.strip():
+                return jsonify({"error": "Choose the file that holds your answers, or type the counts."}), 400
+            vars_, problems = _an70.parse_counts(typed)
+            if not vars_:
+                return jsonify({"error": "Ramz couldn’t read those counts. Write one question to a line, like this: Sex: Male 42, Female 78",
+                                "problems": problems[:20]}), 422
+            left, cross, name = [], {}, ""
+            n = max(v["n"] for v in vars_)
+    except _an70.DataError as e:
+        return jsonify({"error": str(e)}), 422
+    except Exception as e:
+        logger.error(f"Analysis: a file couldn't be read: {_why(e)}", exc_info=True)
+        return jsonify({"error": "Academic-Home couldn’t read that file. Save it as .xlsx or .csv and try again."}), 422
+    objectives = [re.sub(r"\s+", " ", str(o)).strip()[:400] for o in (objectives if isinstance(objectives, list) else []) if str(o).strip()][:8]
+    try:
+        where = _an70.suggest_sections(vars_, objectives)
+    except Exception:
+        where = {v["id"]: 0 for v in vars_}
+    return jsonify({"name": name, "n": n, "vars": vars_, "cross": cross, "sections": where, "problems": problems[:20],
+                    "left": [{"label": lab, "why": ANALYSIS_WHY.get(why, why)} for lab, why in left][:60]})
 
 
 _RS_DOWN = re.compile(r"HTTP (?:4(?:08|29)|5\d\d)|failed|timed? ?out|busy|Timeout|ConnectionError|rate", re.I)
@@ -16846,8 +17386,8 @@ def research_endpoint():
                 if not found and diag and _RS_DOWN.search(diag):
                     msg = "The paper search services aren’t answering right now. Please try again in a few minutes."
                 else:
-                    msg = ((f"RamzAI found only {len(papers)} free paper{'' if len(papers) == 1 else 's'} that fit" if papers
-                            else "RamzAI found no free papers that fit") + ". Try other words, more years or more kinds of sources.")
+                    msg = ((f"Ramz found only {len(papers)} free paper{'' if len(papers) == 1 else 's'} that fit" if papers
+                            else "Ramz found no free papers that fit") + ". Try other words, more years or more kinds of sources.")
                 yield line({"step": "keep", "error": msg + " This didn’t use any points."})
                 return
             yrs = [p["year"] for p in papers if p.get("year")]
@@ -16895,7 +17435,7 @@ def research_endpoint():
                             settle(False)
                             # 4.9.1: say what happened when the AI itself said it (busy, slow, not available)
                             why = str(e) if isinstance(e, ConversionError) and str(e) in (AI_MSG_BUSY, AI_MSG_SLOW, AI_MSG_UNAVAILABLE) \
-                                else "RamzAI couldn’t finish this research. Please try again."
+                                else "Ramz couldn’t finish this research. Please try again."
                             yield line({"step": "write", "error": why + " This didn’t use any points."})
                             return
                         yield line({"step": "write", "state": "done"})
@@ -16962,7 +17502,7 @@ def research_endpoint():
                         yield line({"step": "check", "state": "done", "checked": len(flat), "removed": len(flat) - kept})
             kept = [x for x in flat if x.get("c")]
             if len(kept) < 2:
-                yield line({"step": "check", "error": "The papers RamzAI found don’t back a report on this question. Try other words, "
+                yield line({"step": "check", "error": "The papers Ramz found don’t back a report on this question. Try other words, "
                                                       "more years or more kinds of sources. This didn’t use any points."})
                 return
             parts_out = [(head, [{"t": x["t"], "c": x["c"]} for x in flat if x["h"] == head and x.get("c")]) for _key, head in RS_SECTIONS]
@@ -16990,7 +17530,7 @@ def research_endpoint():
         except Exception as e:
             logger.warning(f"Research failed: {_why(e)}")
             settle(False)
-            yield line({"error": "RamzAI couldn’t finish this research. Please try again. This didn’t use any points."})
+            yield line({"error": "Ramz couldn’t finish this research. Please try again. This didn’t use any points."})
         finally:
             settle(False)
             pool.shutdown(wait=False, cancel_futures=True)      # a person who left doesn't hold a thread for the AI's answer
@@ -17013,13 +17553,13 @@ summarize: notes or an attached file turned into slides, a one-page revision she
   or defence). audience is defence when the notes or the file are the person's OWN RESEARCH WORK (a proposal, a project
   work, a thesis or a dissertation) or they ask for defence slides: the slides then follow the choices of the work and
   why each was made, with what to say and the questions a panel may ask.
-write: automatic research writing: RamzAI drafts an essay, report or section from real papers, with citations and
+write: automatic research writing: Ramz drafts an essay, report or section from real papers, with citations and
   references. params: topic, style (apa, harvard, mla or chicago; default apa), length_words (300 to 3000; default 800).
 cite: manual research writing in the Word editor: the person writes; real papers wait beside the page, one statement at a
   time, each with its citation and reference. params: topic.
 convert: convert a file to another format. params: from_kind (docs, slides, pics, sheets, sound or video), to (the format
   wanted, like pdf, docx, pptx, jpg, mp3, or empty).
-meeting: start an online meeting or class, with an agenda RamzAI can write. params: title, minutes (30 to 300).
+meeting: start an online meeting or class, with an agenda Ramz can write. params: title, minutes (30 to 300).
 focus: start the focus timer with calm sounds. params: minutes (25, 45 or 60).
 pdf: edit, sign, fill in, protect or shrink a PDF. No params.
 word: open or start a Word document to edit by hand. No params.
@@ -17029,21 +17569,21 @@ studio: open Slide Studio to make or edit slides by hand. No params.
 REMY_PLAN_POINTS = {"quiz": POINTS_REMY, "deck": POINTS_DECK, "summarize": POINTS_REMY, "write": POINTS_WRITE, "cite": POINTS_RESEARCH, "chat": POINTS_REMY}
 REMY_PLAN_SCHOLAR = {"write": "Automatic research writing", "cite": "Manual research writing"}
 REMY_PLAN_SYSTEM = (
-    "You are RamzAI's planner inside Academic-Home, a study app. You read what a person asks for and decide how RamzAI should "
+    "You are Ramz's planner inside Academic-Home, a study app. You read what a person asks for and decide how Ramz should "
     "respond, in one JSON object and nothing else. You never do the task yourself.\n\nWhat the app can do:" + REMY_PLAN_TOOLS +
     "\nAnswer with exactly one of these shapes:\n"
     '1. {"do":"chat"} when the person asks a question, wants something explained, is talking, or wants a short text written '
     "(an email, a message, a plan). Most messages are this.\n"
     '2. {"do":"ask","say":"<one short question>","options":["<choice>","<choice>"],"free":true} when the task is clear but one '
-    "thing RamzAI must know is missing (for a quiz, deck, essay or citing: the topic; for summarize: whether there are notes or a "
+    "thing Ramz must know is missing (for a quiz, deck, essay or citing: the topic; for summarize: whether there are notes or a "
     "file). Ask ONE question at a time, in plain words; give 2 to 4 short tappable choices when choices make sense, else an "
     "empty list. free is true when typing an answer makes sense.\n"
-    '3. {"do":"plan","tool":"<tool>","title":"<one line: what RamzAI will make>","detail":["<a choice made, in plain words>", ...],'
+    '3. {"do":"plan","tool":"<tool>","title":"<one line: what Ramz will make>","detail":["<a choice made, in plain words>", ...],'
     '"params":{...},"next":["<something useful to do afterwards>", ...]} when enough is known. Fill every param, using the '
     "defaults when the person did not say; put the choices that matter in detail (1 to 3 short lines, each a choice the person "
     "could change, such as 'For students', '8 questions' or 'APA style'; never a claim about quality, sources or what it covers). "
     "next has 2 or 3 short things. For tools with no params use an empty object.\n"
-    '4. {"do":"suggest","say":"<one friendly line>","options":["<a concrete thing RamzAI can do>", ...]} when the person is vague '
+    '4. {"do":"suggest","say":"<one friendly line>","options":["<a concrete thing Ramz can do>", ...]} when the person is vague '
     'about what they want ("help me study", "I have an exam on Friday", "what can you do"). Give 3 or 4 concrete, specific '
     "options written as things the person could say.\n\n"
     "Rules: keep every word short and plain, the way you would speak to a first-year student; never invent facts, names or "
@@ -17060,7 +17600,7 @@ def remy_plan():
     data = request.get_json(silent=True) or {}
     text = re.sub(r"\s+", " ", str(data.get("text") or "")).strip()[:1500]
     if not text:
-        return jsonify({"error": "Say what you want RamzAI to do."}), 400
+        return jsonify({"error": "Say what you want Ramz to do."}), 400
     turns = []
     for t in (data.get("history") or [])[-8:]:
         if isinstance(t, dict) and t.get("role") in ("user", "assistant") and str(t.get("content") or "").strip():
@@ -17070,7 +17610,7 @@ def remy_plan():
     # 4.5: the names of other recent files are not used (an older app may still send them)
     context = ("The person attached a file" + (f" called {file_name}" if file_name else "") + ".\n" if has_file else "No file is attached.\n")
     # the exchange so far, then the new message, flattened so the planner sees it in one go
-    convo = "".join(("Person: " if t["role"] == "user" else "RamzAI asked: ") + t["content"] + "\n" for t in turns)
+    convo = "".join(("Person: " if t["role"] == "user" else "Ramz asked: ") + t["content"] + "\n" for t in turns)
     user_msg = context + (("Earlier in this exchange:\n" + convo) if convo else "") + "Person now says: " + text
     try:
         raw = call_claude(REMY_PLAN_SYSTEM, user_msg, max_tokens=500, timeout=40, feature="plan")
@@ -17090,7 +17630,7 @@ def remy_plan():
         if tool not in REMY_PLAN_POINTS and tool not in ("convert", "meeting", "focus", "pdf", "word", "scan", "studio"):
             return jsonify({"do": "chat"})
         params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
-        out.update({"tool": tool, "title": clip(obj.get("title"), 140) or "RamzAI will do this", "detail": [clip(d, 160) for d in (obj.get("detail") or []) if clip(d, 160)][:4],
+        out.update({"tool": tool, "title": clip(obj.get("title"), 140) or "Ramz will do this", "detail": [clip(d, 160) for d in (obj.get("detail") or []) if clip(d, 160)][:4],
                     "params": {str(k)[:30]: (clip(v, 400) if isinstance(v, str) else v) for k, v in params.items() if k},
                     "next": [clip(n, 90) for n in (obj.get("next") or []) if clip(n, 90)][:3],
                     "points": REMY_PLAN_POINTS.get(tool, 0)})
@@ -17105,6 +17645,7 @@ def remy_plan():
 
 
 @app.route("/api/write/export-docx", methods=["POST", "OPTIONS"])
+@limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 def write_export_docx_endpoint():
     data = request.get_json(silent=True) or {}
@@ -17112,11 +17653,27 @@ def write_export_docx_endpoint():
     text = data.get("text")
     sections = data.get("sections")
     references = data.get("references") or []
-    if not text and not sections:
+    if not text and not sections and not isinstance(data.get("results"), dict):
         return jsonify({"error": "No content to export"}), 400
 
     work_dir = tempfile.mkdtemp(prefix=f"mc_docx_{uuid.uuid4().hex[:8]}_")
     try:
+        if isinstance(data.get("results"), dict):
+            # 7.0: a research project's results and discussion: the tables and figures are made again here from the counts
+            rspec = _res70.clean_spec(data["results"])
+            if _res70.missing(rspec):
+                return jsonify({"error": "There is nothing to put in the file yet: open your data again."}), 400
+            raw_r = data["results"]
+            texts = {str(k)[:8]: str(v)[:6000] for k, v in (raw_r.get("texts") if isinstance(raw_r.get("texts"), dict) else {}).items()}
+            five = [s_ for s_ in (sections or []) if isinstance(s_, dict)][:60]
+            import results_docx70 as _rdocx
+            result_path = _rdocx.results_to_docx(
+                {"spec": rspec, "texts": texts, "sections": five, "references": references, "references_title": str(data.get("references_title") or "References")[:40],
+                 "cover": raw_r.get("cover") if isinstance(raw_r.get("cover"), dict) else None, "logo": _prop.clean_logo(raw_r.get("logo")),
+                 "date": _prop.today_words(), "marks": data.get("cite_marks") if data.get("cite_marks") in NUM_MARKS + ("ieee",) else None,
+                 "look": data.get("look") if isinstance(data.get("look"), dict) else None, "style": str(data.get("style") or "apa")[:20]},
+                work_dir)
+            return send_file(result_path, mimetype=MIME_TYPES["docx"], as_attachment=True, download_name="Results_and_Discussion.docx")
         if isinstance(data.get("proposal"), dict):
             # 5.4: a research proposal: its own Word file (cover, contents, abstract, chapters, references, appendices)
             spec = data["proposal"]
@@ -17270,7 +17827,7 @@ _ASSIST_ACTIONS = {
               "of natural spoken English, about 80 to 150 words, covering each point.", 900),
 }
 _ASSIST_SYSTEM = (
-    "You are RamzAI, the study assistant in Academic-Home, improving one slide of a student's or lecturer's presentation. "
+    "You are Ramz, the study assistant in Academic-Home, improving one slide of a student's or lecturer's presentation. "
     "Reply with one JSON object only — no preamble and no code fences. For points reply "
     '{"bullets": [{"text": "...", "level": 0}]} (level 0 for main points, 1 for sub-points); for speaker notes reply '
     '{"notes": "..."}. Only rework what the slide already says or clearly implies: never invent statistics, dates, '
@@ -17286,13 +17843,13 @@ def _parse_assist_json(raw, action):
     try:
         data = json.loads(cleaned)
     except json.JSONDecodeError:
-        raise ConversionError("RamzAI couldn't improve this slide — please try again.")
+        raise ConversionError("Ramz couldn't improve this slide — please try again.")
     if not isinstance(data, dict):
-        raise ConversionError("RamzAI couldn't improve this slide — please try again.")
+        raise ConversionError("Ramz couldn't improve this slide — please try again.")
     if action == "notes":
         notes = data.get("notes")
         if not isinstance(notes, str) or not notes.strip():
-            raise ConversionError("RamzAI couldn't write notes for this slide — please try again.")
+            raise ConversionError("Ramz couldn't write notes for this slide — please try again.")
         return {"notes": notes.strip()[:2000]}
     points = []
     for b in data.get("bullets") or []:
@@ -17311,7 +17868,7 @@ def _parse_assist_json(raw, action):
         if len(points) >= 10:
             break
     if not points:
-        raise ConversionError("RamzAI couldn't improve this slide — please try again.")
+        raise ConversionError("Ramz couldn't improve this slide — please try again.")
     return {"bullets": points}
 
 
@@ -17352,7 +17909,7 @@ def _sl_text(title, points, notes=""):
 
 
 def _sl_problems(action, before, after):
-    """What RamzAI's version of a slide changed of its facts (empty when nothing). before, after: (title, points, notes).
+    """What Ramz's version of a slide changed of its facts (empty when nothing). before, after: (title, points, notes).
     A fault in the check itself finds nothing (it never stops the person's work)."""
     try:
         return _sl_problems_(action, before, after)
@@ -17415,7 +17972,7 @@ def slides_assist_all_endpoint():
     data = request.get_json(silent=True) or {}
     action = str(data.get("action") or "")
     if action not in _ALL_ASSIST:
-        return jsonify({"error": "Unknown request for RamzAI."}), 400
+        return jsonify({"error": "Unknown request for Ramz."}), 400
     lang = str(data.get("lang") or "")
     if action == "translate" and lang not in _ALL_LANGS:
         return jsonify({"error": "Choose a language."}), 400
@@ -17433,7 +17990,7 @@ def slides_assist_all_endpoint():
         if title or pts or (action == "translate" and notes):
             slides.append((i, title, pts, notes))
     if not slides:
-        return jsonify({"error": "There's nothing on the slides for RamzAI yet."}), 400
+        return jsonify({"error": "There's nothing on the slides for Ramz yet."}), 400
     deck = str(data.get("deck_title") or "").strip()[:160]
     lines = [f"Presentation: {deck}"] if deck else []
     for i, title, pts, notes in slides:
@@ -17448,7 +18005,7 @@ def slides_assist_all_endpoint():
         charged = _log_sage_message_and_consume(request.current_user)
     except ConversionError as e:
         return _points_reply(e)
-    system = ("You are RamzAI, the study assistant in Academic-Home, improving a whole presentation slide by slide. Reply with "
+    system = ("You are Ramz, the study assistant in Academic-Home, improving a whole presentation slide by slide. Reply with "
               'one JSON object only — no preamble, no code fences: {"slides": [ ... one object per slide given, with its number '
               'as "i" ... ]}. ' + instruction + " Only rework what the slides already say or clearly imply: never invent "
               "statistics, dates, citations or facts. Write in the slides' own language unless asked to translate.")
@@ -17465,10 +18022,10 @@ def slides_assist_all_endpoint():
             got = json.loads(m.group(0)) if m else None
         items = got.get("slides") if isinstance(got, dict) else None
         if not isinstance(items, list):
-            raise ConversionError("RamzAI couldn't finish that — please try again.")
+            raise ConversionError("Ramz couldn't finish that — please try again.")
     except (ConversionError, ValueError) as e:
         _refund_sage_message(request.current_user, charged)
-        msg = str(e) if isinstance(e, ConversionError) else "RamzAI couldn't finish that — please try again."
+        msg = str(e) if isinstance(e, ConversionError) else "Ramz couldn't finish that — please try again."
         return jsonify({"error": msg + AI_MSG_NOT_COUNTED}), 502
     asked = {i: (title, pts, notes) for i, title, pts, notes in slides}
 
@@ -17531,14 +18088,14 @@ def slides_assist_all_endpoint():
     if not out:
         _refund_sage_message(request.current_user, charged)
         if bad:
-            return jsonify({"error": "RamzAI\u2019s version changed facts of your slides (" + "; ".join(next(iter(bad.values())))[:160]
+            return jsonify({"error": "Ramz\u2019s version changed facts of your slides (" + "; ".join(next(iter(bad.values())))[:160]
                             + "), so nothing was changed. Please try again." + AI_MSG_NOT_COUNTED, "kept": sorted(bad)}), 502
-        return jsonify({"error": "RamzAI couldn't finish that — please try again." + AI_MSG_NOT_COUNTED}), 502
+        return jsonify({"error": "Ramz couldn't finish that — please try again." + AI_MSG_NOT_COUNTED}), 502
     reply = {"slides": out}
     if bad:
         n = len(bad)
         reply["kept"] = sorted(bad)
-        reply["kept_note"] = (f"{n} slide{'s' if n != 1 else ''} stayed as {'they were' if n != 1 else 'it was'}: RamzAI\u2019s "
+        reply["kept_note"] = (f"{n} slide{'s' if n != 1 else ''} stayed as {'they were' if n != 1 else 'it was'}: Ramz\u2019s "
                               f"version changed {'their' if n != 1 else 'its'} facts (a figure, a year or a claim).")
     return jsonify(reply)
 
@@ -17550,7 +18107,7 @@ def slides_assist_endpoint():
     data = request.get_json(silent=True) or {}
     action = str(data.get("action") or "")
     if action not in _ASSIST_ACTIONS:
-        return jsonify({"error": "Unknown request for RamzAI."}), 400
+        return jsonify({"error": "Unknown request for Ramz."}), 400
     slide = data.get("slide") if isinstance(data.get("slide"), dict) else {}
     title = str(slide.get("title") or "").strip()[:200]
     points = []
@@ -17585,14 +18142,14 @@ def slides_assist_endpoint():
             pr = _sl_problems(action, before, (None, got.get("bullets"), got.get("notes")))
             if pr:
                 logger.info(f"Slide Studio ({action}): not shown: {'; '.join(pr)[:200]}")
-                return jsonify({"error": "RamzAI\u2019s version changed a fact of this slide (" + "; ".join(pr)[:160]
+                return jsonify({"error": "Ramz\u2019s version changed a fact of this slide (" + "; ".join(pr)[:160]
                                 + "), so it isn\u2019t shown. Please try again."}), 502
         return jsonify(got)
     except ConversionError as e:
         return jsonify({"error": str(e)}), 502
     except Exception as e:
         logger.error(f"Slide assist failed unexpectedly: {_why(e)}", exc_info=True)
-        return jsonify({"error": "RamzAI couldn't reach the AI just now — please try again."}), 502
+        return jsonify({"error": "Ramz couldn't answer just now — please try again."}), 502
 
 
 # --------------------------------------------------------- drafting a whole deck
@@ -17604,7 +18161,7 @@ def slides_assist_endpoint():
 # RamzAI's per-slide help, stay free.
 _DRAFT_MAX_SLIDES = 10
 _DRAFT_SYSTEM = (
-    "You are RamzAI, the study assistant in Academic-Home, drafting a full slide-deck outline from a short topic someone "
+    "You are Ramz, the study assistant in Academic-Home, drafting a full slide-deck outline from a short topic someone "
     "gives you, for a {group} to open and edit. Reply with one JSON object only — no preamble, no code fences: "
     '{{"title_slide": {{...}}, "slides": [...]}}.\n'
     "{title_fields}"
@@ -17656,7 +18213,7 @@ def _parse_draft_deck_json(raw, group):
     except json.JSONDecodeError:
         data = None
     if not isinstance(data, dict):
-        raise ConversionError("RamzAI couldn't draft this topic — please try again, or add a bit more detail.")
+        raise ConversionError("Ramz couldn't draft this topic — please try again, or add a bit more detail.")
 
     ts_raw = data.get("title_slide") if isinstance(data.get("title_slide"), dict) else {}
     clip = lambda v, n: re.sub(r"\s+", " ", str(v or "")).strip()[:n]
@@ -17696,7 +18253,7 @@ def _parse_draft_deck_json(raw, group):
     else:
         body, end = slides, {"kind": "end", "title": "Any questions" if group == "tutor" else "End", "big": "Thank you"}
     if not body:
-        raise ConversionError("RamzAI couldn't draft this topic — please try again, or add a bit more detail.")
+        raise ConversionError("Ramz couldn't draft this topic — please try again, or add a bit more detail.")
     return {
         "template": ("tutor" if group == "tutor" else "student") + "-classic",
         "title_slide": title_slide, "slide_numbers": True, "slides": body[: _DRAFT_MAX_SLIDES - 1] + [end],
@@ -17862,7 +18419,7 @@ _DECK_ORDER_FIELDS = {
               'and at most 14 words.\ndiscussion: 2 or 3 short questions for a class discussion at the end.\n'),
 }
 _DECK_SYSTEM = (
-    "You are RamzAI, the assistant in Academic-Home, writing a COMPLETE slide deck from a short request, for a {group} to present. "
+    "You are Ramz, the assistant in Academic-Home, writing a COMPLETE slide deck from a short request, for a {group} to present. "
     "Reply with ONE JSON object only — no preamble, no code fences: {{\"title_slide\": {{...}}, \"slides\": [...]}}.\n"
     "{title_fields}"
     "slides: {min_slides} to {max_slides} items in teaching order: an introduction or overview first, then the content, then key "
@@ -18105,7 +18662,7 @@ def _parse_full_deck(raw, group, sources, style="apa", deck_max=None, topic="", 
             except json.JSONDecodeError:
                 data = None
     if not isinstance(data, dict):
-        raise ConversionError("RamzAI couldn't write this deck — please try again, or add a bit more detail.")
+        raise ConversionError("Ramz couldn't write this deck — please try again, or add a bit more detail.")
     ts_raw = data.get("title_slide") if isinstance(data.get("title_slide"), dict) else {}
     clip = lambda v, n: re.sub(r"\s+", " ", str(v or "")).strip()[:n]
     if group == "tutor":
@@ -18168,7 +18725,7 @@ def _parse_full_deck(raw, group, sources, style="apa", deck_max=None, topic="", 
         slides = [sl for sl in slides if sl["kind"] == "section" or sl.get("media") or sl.get("bullets") or sl.get("left") or sl.get("right")]
     body = slides[:deck_max]
     if not any(s["kind"] != "section" for s in body):
-        raise ConversionError("RamzAI couldn't write this deck — please try again, or add a bit more detail.")
+        raise ConversionError("Ramz couldn't write this deck — please try again, or add a bit more detail.")
     # the References slide lists the papers the slides that are left cite (not those of slides that were cut)
     cited = set()
     for sl in body:
@@ -18217,7 +18774,7 @@ def slides_draft_endpoint():
     group = "tutor" if data.get("group") == "tutor" else "student"
     topic = re.sub(r"\s+", " ", str(data.get("topic") or "")).strip()[:300]
     if not topic:
-        return jsonify({"error": "Tell RamzAI what the deck is about first."}), 400
+        return jsonify({"error": "Tell Ramz what the deck is about first."}), 400
     started = time.time()
     pro = _is_pro(request.current_user)
     content_max = DECK_CONTENT_PRO if pro else DECK_CONTENT_FREE   # room for 2 section dividers on top
@@ -19185,12 +19742,12 @@ def meet_agenda():
     except (TypeError, ValueError):
         minutes = 60
     if not title and not about:
-        return jsonify({"error": "Give the meeting a name first — RamzAI writes the agenda from it."}), 400
+        return jsonify({"error": "Give the meeting a name first — Ramz writes the agenda from it."}), 400
     try:
         charged = _log_sage_message_and_consume(request.current_user)
     except ConversionError as e:
         return _points_reply(e)
-    system = ("You are RamzAI, in Academic-Home's meetings, writing the agenda for a meeting, class or study group. Reply with the "
+    system = ("You are Ramz, in Academic-Home's meetings, writing the agenda for a meeting, class or study group. Reply with the "
               f"agenda only: 4 to 7 lines, each \"- <minutes> min — <item>\", the minutes adding up to about {minutes}; start "
               "with a short welcome and end with questions or next steps. Plain words, no heading, no other text. Never invent "
               "names, dates or facts that weren't given.")
@@ -19204,7 +19761,7 @@ def meet_agenda():
     lines = [l if l.startswith("- ") else "- " + l.lstrip("-•* ") for l in lines if not l.lower().startswith(("here", "agenda:"))][:10]
     if not lines:
         _refund_sage_message(request.current_user, charged)
-        return jsonify({"error": "RamzAI couldn’t write the agenda — please try again." + AI_MSG_NOT_COUNTED}), 502
+        return jsonify({"error": "Ramz couldn’t write the agenda — please try again." + AI_MSG_NOT_COUNTED}), 502
     return jsonify({"agenda": "\n".join(lines)})
 
 
@@ -19234,7 +19791,7 @@ def meet_notes_send(cur, code):
     host = (user.get("name") or "The host").strip()[:60]
     for e in to:
         try:
-            send_email(e, ("Notes from " + m["title"])[:180], f"{host} shared the notes from “{m['title']}”, written by RamzAI.\n\n{notes}\n")
+            send_email(e, ("Notes from " + m["title"])[:180], f"{host} shared the notes from “{m['title']}”, written by Ramz.\n\n{notes}\n")
             sent += 1
         except Exception as ex:
             logger.warning(f"Meet: notes weren't sent to one person ({ex.__class__.__name__})")
@@ -19283,6 +19840,7 @@ def meet_create(cur):
 
 
 @app.route("/api/meet/mine", methods=["GET", "OPTIONS"])
+@limiter.limit(LIGHT_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 @_meet_reply
 def meet_mine(cur):
@@ -19597,6 +20155,7 @@ def _meet_settle(cur, m, identity=None):
 
 
 @app.route("/api/meet/<code>/attendance", methods=["POST", "OPTIONS"])
+@limiter.limit('60 per hour', key_func=_account_or_ip_key)
 @_meet_reply
 def meet_attendance(cur, code):
     """Who came, when, and for how long — for the host, as a spreadsheet file (CSV)."""
@@ -19640,7 +20199,7 @@ MEET_VERIFY_SYSTEM = (
     "covered…\") need the quotes to show that the subject came up. Otherwise answer \"no\" and say in a few words what "
     "the quotes don't state. Judge only by the quotes, never by what you know. Reply with JSON only, like {\"items\": "
     "[{\"n\": 1, \"v\": \"ok\"}, {\"n\": 2, \"v\": \"no\", \"why\": \"Kofi asked this; nobody decided it\"}]}.")
-MEET_NOTHING = ("What RamzAI wrote didn’t match what was said in the meeting, so none of it is shown. Please try "
+MEET_NOTHING = ("What Ramz wrote didn’t match what was said in the meeting, so none of it is shown. Please try "
                 "again.")
 
 
@@ -19704,15 +20263,15 @@ def _mn_say(rep):
 @_once
 @_meet_reply
 def meet_notes(cur, code):
-    """RamzAI's notes of a meeting, from its chat, questions and slide titles — each point says where it came from."""
+    """Ramz's notes of a meeting, from its chat, questions and slide titles — each point says where it came from."""
     started = time.time()
     data = _json_body()
     m = _meet_get(cur, code)
     if request.current_user["id"] != m["host_id"]:
-        raise MeetError("Only the host can ask RamzAI for the notes.", 403)
+        raise MeetError("Only the host can ask Ramz for the notes.", 403)
     if m["e2ee"]:
         # 4.5: an end-to-end encrypted meeting's chat and words stay between the people in it — never sent to us or the AI
-        raise MeetError("RamzAI’s notes aren’t available in an end-to-end encrypted meeting: its chat and words stay "
+        raise MeetError("Ramz’s notes aren’t available in an end-to-end encrypted meeting: its chat and words stay "
                         "between the people in it.", 400)
     lines, chat_t = [], []
     for it in (data.get("chat") or [])[:400]:
@@ -20540,12 +21099,12 @@ def cite_check_endpoint():
         return jsonify({"refs": out_refs, "sentences": checked, "orphans": orphans, "cite_notes": cite_notes, "list_notes": list_notes,
                         "stats": st_notes, "n_tests": n_tests, "n_sizes": n_sizes, "summary": summary, "numbered": numbered,
                         "style": style, "style_name": CC_STYLE_NAMES.get(style, "APA 7"),
-                        "second": bool(second), "note": "RamzAI read each paper’s abstract, not the whole paper: a sentence not found there may "
+                        "second": bool(second), "note": "Ramz read each paper’s abstract, not the whole paper: a sentence not found there may "
                                                          "still be in the paper itself, so check it there."})
     except Exception as e:
         logger.warning(f"Check my citations failed: {_why(e)}")
         _refund_sage_message(user, charged, POINTS_ASK_RESEARCH, research=True)
-        return jsonify({"error": "RamzAI couldn’t finish checking your citations. Please try again. This didn’t use any points."}), 502
+        return jsonify({"error": "Ramz couldn’t finish checking your citations. Please try again. This didn’t use any points."}), 502
 
 
 if "fake" not in os.environ.get("DATABASE_URL", "fake"):

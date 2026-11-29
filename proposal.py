@@ -321,7 +321,7 @@ def measurable(objective, qualitative=False):
 
 def question_for(objective):
     """A research question for one specific objective, when the person gave none ("To determine the level of X" →
-    "What is the level of X?"). A plain rewording: nothing is added to what the objective says. (RamzAI's own
+    "What is the level of X?"). A plain rewording: nothing is added to what the objective says. (Ramz's own
     suggestions come with their questions; this is for objectives a person typed without any.)"""
     o = _line(objective, 300).strip(" .")
     if not o:
@@ -371,7 +371,7 @@ def question_fits(objective, question, objectives, plan=None):
 
 def fit_questions(objectives, questions, plan=None):
     """The questions, one for each objective, each asking what its objective sets out to find: one that doesn't is written
-    again from its objective. (questions as RamzAI suggested them; the person's own are never passed here.)"""
+    again from its objective. (questions as Ramz suggested them; the person's own are never passed here.)"""
     objs = [str(o) for o in (objectives or [])]
     out = []
     for i, o in enumerate(objs):

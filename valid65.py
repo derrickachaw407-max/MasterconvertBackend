@@ -2151,7 +2151,7 @@ _CR_CORRECTED = {"correction", "erratum", "corrigendum"}                  # 6.6,
 def _cr_corrected(msg):
     """6.6, round 94: the year of the latest correction its journal published to a paper (its registry's "updated-by": a
     correction, an erratum or a corrigendum); 0 when the record gives no year; None when there is none. A corrected paper
-    is still cited, and the person is told: its abstract (what RamzAI checked against) may be from before the correction."""
+    is still cited, and the person is told: its abstract (what Ramz checked against) may be from before the correction."""
     best = None
     for u in ((msg or {}).get("updated-by") or []) if isinstance(msg, dict) else []:
         if not isinstance(u, dict) or str(u.get("type") or "").lower() not in _CR_CORRECTED:

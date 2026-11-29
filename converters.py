@@ -10,7 +10,9 @@ import hashlib
 import os
 import re
 import copy
-import subprocess
+import subprocess as _subprocess_plain
+import safe70 as _safe70
+subprocess = _safe70.procs       # 7.0: helper programs get nothing secret of the server's surroundings, and no way out
 import signal
 import threading
 import tempfile
@@ -1042,10 +1044,19 @@ def _soffice_convert_now(src_path, target_format, out_dir):
     stdout, stderr = "", ""
     failed = True
     try:
+        # 7.0: a locked profile (no outside links, no macros, no way out), a web page cleaned first whatever its name
+        # says, and the system ends LibreOffice (not the server) if memory runs out
+        os.makedirs(out_dir, exist_ok=True)
+        lost = []
+        open_path, infilter = _safe70.prepare_for_lo(src_path, os.path.join(out_dir, "_safe70"), left_out=lost)
+        if lost:
+            try:
+                _note(_safe70.left_out_note(lost))      # (beside the file, never in it)
+            except Exception:
+                pass
         proc = subprocess.Popen(
-            ["soffice", "--headless", "--nologo", "--nofirststartwizard",
-             f"-env:UserInstallation=file://{profile_dir}",
-             "--convert-to", target_format, "--outdir", out_dir, src_path],
+            _safe70.below(_safe70.lo_args(profile_dir) + ([f"--infilter={infilter}"] if infilter else [])
+                          + ["--convert-to", target_format, "--outdir", out_dir, open_path]),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True,
         )
@@ -5409,7 +5420,7 @@ def _p2w_run(src_path, out_dir, slides=False, notes=None, used=0.0):
             cmd += ["--notes", nf]
         cmd += [src_path, out_dir]
         proc = subprocess.Popen(cmd, cwd=here, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-                                env=dict(os.environ, P2W_SECONDS=str(int(limit))))
+                                env=_safe70.child_env({"P2W_SECONDS": str(int(limit))}))
         try:
             out, err = proc.communicate(timeout=limit)
         except subprocess.TimeoutExpired:
@@ -11853,7 +11864,7 @@ def _write_link(p, url, words, bold=False, italic=False):
 
 def _write_rich(p, text, links=None, bold=False, italic=False):
     """Markdown emphasis as Word formatting; each in-text citation a link to its reference; 5.5: code in its own
-    font, a link RamzAI wrote as a live link, lowered and raised letters as such."""
+    font, a link Ramz wrote as a live link, lowered and raised letters as such."""
     raised = bool(links and getattr(links, "marks", None) == "raised")
     for seg, b, it, extra in _inline_spans(text):
         b, it = b or bold, it or italic
@@ -12954,7 +12965,7 @@ def _rough_pages(payload):
 # would leave them, for the person to check before handing the work in. They are Word comments: they never print, and
 # Review > Delete > Delete All Comments takes them all away. Only when the app asks (notes: true): research writing, a
 # research report, a proposal.
-REVIEW_AUTHOR = "RamzAI"
+REVIEW_AUTHOR = "Ramz"
 _REVIEW_FIG = re.compile(r"(?<![\w.])\d+(?:[.,]\d+)*\s?(?:%|percent\b|per cent\b)|\b\d{2,}(?:[.,]\d+)*\s+(?:students|participants|respondents|"
                          r"people|patients|children|adults|women|men|nurses|teachers|pupils|schools|hospitals|cases|households)\b", re.I)
 _REVIEW_CITE = re.compile(r"\(([^()]*?[A-Za-z][^()]*?\b(?:1[5-9]|20)\d{2}[a-z]?)\)")
@@ -12983,7 +12994,7 @@ def _review_notes(doc, papers=0, kind="writing"):
     heads = [p for p in paras if style(p).startswith(("heading", "title"))]
     first = heads[0] if heads else (paras[0] if paras else None)
     if first is not None:
-        note(first, ("Written with RamzAI" + (" from " + str(papers) + (" paper" if papers == 1 else " papers") if papers else "") + ". Before you hand it in: read "
+        note(first, ("Written with Ramz" + (" from " + str(papers) + (" paper" if papers == 1 else " papers") if papers else "") + ". Before you hand it in: read "
                      "the papers it cites, check each figure, and put the ideas in your own words where you can. When you are done, "
                      "Review > Delete > Delete All Comments takes these notes away."))
     figures = 0

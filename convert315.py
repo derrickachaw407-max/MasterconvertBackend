@@ -15,7 +15,9 @@ import os
 import re
 import shutil
 import signal
-import subprocess
+import subprocess as _subprocess_plain
+import safe70 as _safe70
+subprocess = _safe70.procs       # 7.0: helper programs get nothing secret of the server's surroundings, and no way out
 import zipfile
 
 try:
@@ -153,10 +155,15 @@ def _lo(src, ext, out_dir, filt=None, infilter=None):
     profile = _lo_profile_dir()
     try:
         os.makedirs(out_dir, exist_ok=True)
-        args = ["soffice", "--headless", "--nologo", "--nofirststartwizard", f"-env:UserInstallation=file://{profile}"]
+        # 7.0: the locked profile; a web page (whatever its name says) cleaned before LibreOffice opens it
+        lost = []
+        src_open, infilter = _safe70.prepare_for_lo(src, os.path.join(out_dir, "_safe70"), infilter=infilter, left_out=lost)
+        if lost:
+            _say(_safe70.left_out_note(lost))          # (beside the file, never in it)
+        args = _safe70.below(_safe70.lo_args(profile))
         if infilter:
             args.append(f"--infilter={infilter}")
-        args += ["--convert-to", ext + (":" + filt if filt else ""), "--outdir", out_dir, src]
+        args += ["--convert-to", ext + (":" + filt if filt else ""), "--outdir", out_dir, src_open]
         try:
             _run(args, timeout=180, what="the document converter")
         except ConversionError:
@@ -935,7 +942,7 @@ MEDIA_MAX_MIN = {"audio": 60, "video_audio": 60, "video": 3, "gif": 0.25}
 
 def _seconds(src):
     try:
-        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", src],
+        r = subprocess.run(["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", src],
                            capture_output=True, text=True, timeout=30)
         return float((r.stdout or "0").strip() or 0)
     except Exception:
@@ -951,7 +958,8 @@ def convert_media(src, a, b, out_dir, stem):
     if secs and secs > limit and kind != "gif":
         raise ConversionError(f"That's {round(secs / 60)} minutes long. Up to {MEDIA_MAX_MIN[kind]} minutes can be converted at a time.")
     out = os.path.join(out_dir, stem + "." + b)
-    base = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", src]
+    # 7.0: only files (never an address), and only the kinds of sound and video the app takes
+    base = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-y", "-i", src]
     if b in _AUDIO:
         args = base + ["-vn"] + _A_CODEC[b] + [out]
     elif b == "gif":
