@@ -8149,6 +8149,256 @@ def _word_proofread(user, text, charged):
     return jsonify({"issues": issues, "summary": str(obj.get("summary") or "").strip()[:240], "tone": tone})
 
 
+# ---- 7.1 (the owner, 30 Nov 2026: "I wrote a something at the word with Ramz and I did see any cite in it. Work on that."):
+# Write in the Word editor cites real papers. Since 4.5 Ramz there never added a citation of its own (only the person's
+# own stayed), so a paragraph on a topic came back with none. Now "Write", with "Cite sources" (on unless the person turns
+# it off), finds papers for what is asked and writes from them as research writing does: every sentence cited with a key
+# from the list, and checked against its paper's own sentences (_c34_write). The citations go back as marks the editor
+# turns into its own citations ("[[c:1,2]]" in brackets, "[[n:1]]" in the sentence), with each source's details, so they
+# take the document's style and its list of references. A letter, a story, a speech… is written as before, with nothing
+# cited; so is anything when no paper is found, and the person is told.
+WORD_CITE_SECONDS = 100           # the app waits 120 s for Ramz in the editor: the search, the writing and the check end inside it
+WORD_CITE_PAPERS = 8
+WORD_CITE_WORDS = 600             # the length when the ask names none (a named one is kept, up to WORD_CITE_MAX_WORDS)
+WORD_CITE_MAX_WORDS = 1000
+# what is asked is a kind of writing that never cites papers (its first words name it: "a letter to…", "write an email…")
+_WORD_PLAIN_KIND = re.compile(
+    r"^\s*(?:(?:please|kindly|can you|could you|help me|i need|i want)\s+(?:to\s+)?)*"
+    r"(?:(?:write|draft|compose|prepare|create|make|give me|do)\s+)?(?:me\s+|us\s+)?(?:(?:a|an|the|my|our|one|two|three|some|\d+)\s+)?"
+    r"(?:(?:short|brief|long|formal|informal|polite|friendly|kind|warm|simple|nice|good|official|personal|quick|funny|"
+    r"heartfelt|professional|follow-?up|thank-?you|thank you|welcome|farewell|birthday|wedding|reference|recommendation|"
+    r"complaint|apology|resignation|application|cover|covering|motivation(?:al)?|request|reminder|invitation|"
+    r"condolence|sympathy|congratulat\w*|introduction|introductory)\s+){0,3}"
+    r"(?:letters?|e-?mails?|messages?|texts?|notes? to|memos?|stor(?:y|ies)|poems?|poetry|songs?|lyrics|jokes?|"
+    r"speech(?:es)?|toasts?|tributes?|eulog(?:y|ies)|invitations?|cvs?|r[ée]sum[ée]s?|minutes|agendas?|announcements?|"
+    r"adverts?|advertisements?|captions?|posts?|tweets?|slogans?|wish(?:es)?|prayers?|greetings?|cards?|notices?|"
+    r"apolog(?:y|ies)|complaints?|bios?|biograph(?:y|ies) of me|profiles?|personal statements?|statements? of purpose|"
+    r"dialogues?|scripts?|plays?|skits?|riddles?|quotes?|captions?|cover letters?|thank-?you notes?)\b"
+    # (and the kind is what is asked for, not the start of a topic: "stories patients tell about pain: a review")
+    r"(?=\s*(?:$|[,.;:!?(\-\u2013\u2014]|(?:to|for|about|of|on|from|asking|thanking|telling|inviting|that|which|with|in|at|by|"
+    r"regarding|congratulating|applying|requesting|complaining|introducing|announcing|welcoming|wishing|explaining|saying|"
+    r"describing|celebrating|apologi[sz]ing|informing|reminding|following)\b))", re.I)
+
+
+def _word_plain_kind(ask):
+    """The ask is for writing that never cites papers (a letter, an email, a story, a poem, a speech…)."""
+    return bool(_WORD_PLAIN_KIND.match(str(ask or "")))
+
+
+_WORD_KIND_LEAD = re.compile(
+    r"^(?:(?:a|an|the|one|two|three|four|five|six|\d{1,5})\s+)?(?:(?:short|brief|detailed|long|full|simple|good|clear|"
+    r"formal|academic|well-cited|cited)\s+){0,2}(?:paragraphs?|pages?|words?|sentences?|introduction|background|essay|section|"
+    r"summary|literature review|review|discussion|conclusion|report|overview|note|notes|piece|article|explanation|"
+    r"definition|account|description|outline)\s+(?:(?:of\s+)?\d{2,5}\s+words\s+)?(?:on|about|regarding|of|for|explaining|"
+    r"describing|discussing|covering|to explain)\s+", re.I)
+
+
+def _word_topic(ask):
+    """What to search papers for: the ask without its instruction ("Two paragraphs on …", "an introduction on …")."""
+    t = _search_topic(ask)
+    for _ in range(3):
+        u = _WORD_KIND_LEAD.sub("", t, count=1).strip()
+        u = re.sub(r"^(?:my|our|the|this)\s+(?:study|research|project|thesis|dissertation|work|paper|assignment|proposal|topic)\s+"
+                   r"(?:on|about|of|into|is)\s+", "", u, flags=re.I).strip()
+        if u == t:
+            break
+        t = u
+    return t or _search_topic(ask)
+
+
+def _word_length_rule(ask):
+    m = re.search(r"\b(\d{2,5})\s*(?:-\s*)?words?\b", str(ask or ""), re.I)
+    if m:
+        n = max(80, min(WORD_CITE_MAX_WORDS, int(m.group(1))))
+        return f"LENGTH: about {n} words (within 10%), only as long as the papers support."
+    m = re.search(r"\b(?:a|one|two|three|four|\d)\s+(?:short\s+)?paragraphs?\b", str(ask or ""), re.I)
+    if m:
+        return "LENGTH: the number of paragraphs asked for, only as long as the papers support."
+    return (f"LENGTH: what the ask needs and no more: at most about {WORD_CITE_WORDS} words, only as long as the papers "
+            "support.")
+
+
+def _word_source(s, pool):
+    """One paper as the editor keeps a source: type, au [{f, g} | {o}], year, title, cont, vol, iss, pages, doi, url
+    (and a chapter's editors and publisher). The title in sentence case, as APA and Cite Them Right ask (MLA and Chicago
+    put it in title case themselves)."""
+    names = [a for a in (_name_parts(x) for x in (s.get("authors") or [])[:60]) if a]
+    au = []
+    for a in names:
+        if a.get("org"):
+            au.append({"o": str(a["name"])[:200]})
+        else:
+            au.append({"f": (a["surname"] + (" " + a["suffix"] if a.get("suffix") else ""))[:120], "g": " ".join(a.get("given") or [])[:120]})
+    title = _sentence_case(_tidy_title(s.get("title") or "", s.get("venue")), _sc_evidence(s), "cap", pool)
+    venue = str(s.get("venue") or "").strip()
+    vol, iss, pages = _biblio_parts(s)
+    art = _biblio_article(s)
+    kind = s.get("kind") or "article"
+    out = {"type": "article", "au": au, "year": str(s.get("year") or "")[:12], "title": title[:400]}
+    if kind == "thesis" and not s.get("preprint"):
+        out.update(type="thesis", inst=str(s.get("institution") or venue)[:200])
+    elif kind == "report" and not s.get("preprint"):
+        out.update(type="report", pub=venue[:200])
+    elif kind == "book" and not s.get("preprint"):
+        chap, book, pub, eds = _book_bits(s)
+        if chap:
+            out.update(type="chapter", cont=book[:300], pub=pub[:200], pages=pages,
+                       ed=[{"f": a["surname"][:120], "g": " ".join(a.get("given") or [])[:120]} for a in eds])
+        else:
+            out.update(type="book", pub=(pub or venue)[:200])
+    else:
+        out.update(cont=venue[:300], vol=vol, iss=iss, pages=art or pages)
+    if s.get("doi"):
+        out["doi"] = str(s["doi"])[:200]
+    if s.get("url"):
+        out["url"] = str(s["url"])[:600]
+    return {k: v for k, v in out.items() if v not in ("", None, [])}
+
+
+def _word_marks(text, sources):
+    """The finished piece's citations (exactly its sources' APA keys, as _c34_write left them) as the editor's marks:
+    "[[c:1,3]]" for a citation in brackets, "[[n:2]]" for a study named in the sentence ("Mensah et al. (2021) found"),
+    numbered from 1 in the order the piece first cites them. A study named in the possessive ("Mensah's (2021) review")
+    keeps its words, and its citation goes in brackets at the end of its sentence. Returns (text, [source indices in the
+    order of their numbers])."""
+    if not text:
+        return text, []
+    inners, narr = {}, {}
+    for i, s in enumerate(sources or []):
+        key = str(s.get("citation_key") or "")
+        if key.startswith("(") and key.endswith(")"):
+            inner = key[1:-1]
+            inners.setdefault(_cite_norm(inner), i)
+            m = re.match(r"^(.*?)(?:,\s*|\s+)((?:1[5-9]|20)\d{2}[a-z]?|n\.\s?d\.(?:-[a-z])?|no date)$", inner)
+            if m:
+                narr.setdefault((_cite_norm(m.group(1)), _cite_norm(m.group(2))), i)
+    hits = []                    # (start, end, [indices], kind, words kept before the mark)
+    for m in re.finditer(r"\(([^()]{2,400})\)", text):
+        known, other = [], []
+        for part in m.group(1).split(";"):
+            p = _CITE_LEAD.sub("", part.strip())
+            q = _CITE_LOCATOR.sub("", p).rstrip(" ,")
+            i = inners.get(_cite_norm(p), inners.get(_cite_norm(q)))
+            if i is None:
+                other.append(part.strip())
+            elif i not in known:
+                known.append(i)
+        if known:
+            hits.append((m.start(), m.end(), known, "c", other))
+    taken = [(a, b) for a, b, *_ in hits]
+    for m in _NARRATIVE.finditer(text):
+        paren = text.find("(", m.end(1))
+        if paren < 0 or any(x <= paren < y for x, y in taken):
+            continue
+        yr = _cite_norm(m.group(2))
+        lo = max(0, m.start(1) - 300)
+        starts = [m.start(1)] + [w.start() + lo for w in re.finditer(r"(?<![\w'’\-])[A-Za-zÀ-ɏ]", text[lo:m.start(1)])][::-1]
+        tail = text[m.end(1):paren]
+        poss = bool(re.match(r"^['’]s?\s*$", tail)) or bool(re.search(r"['’]s?$", m.group(1)))
+        found = None
+        for st in starts:
+            names = _cite_norm(re.sub(r"['’]s?$", "", text[st:m.end(1)].strip()))
+            i = narr.get((names, yr))
+            if i is not None:
+                found = (st, i)
+                break
+        if found is None:
+            continue
+        st, i = found
+        if poss:
+            hits.append((paren, m.end(), [i], "p", []))
+        else:
+            hits.append((st, m.end(), [i], "n", []))
+    hits.sort(key=lambda h: h[0])
+    order = []
+    for _, _, idx, _, _ in hits:
+        for i in idx:
+            if i not in order:
+                order.append(i)
+    num = {i: k + 1 for k, i in enumerate(order)}
+    out = text
+    for a, b, idx, kind, other in sorted(hits, key=lambda h: -h[0]):
+        if kind == "n":
+            out = out[:a] + "[[n:" + str(num[idx[0]]) + "]]" + out[b:]
+            continue
+        mk = "[[c:" + ",".join(str(num[i]) for i in idx) + "]]"
+        if kind == "c":
+            rep = ("(" + "; ".join(other) + ") " if other else "") + mk
+            out = out[:a] + rep + out[b:]
+            continue
+        # the possessive: "Mensah's (2021) review showed…" -> "Mensah's review showed… [[c:k]]."
+        out = out[:a].rstrip(" \t") + out[b:]
+        a2 = len(out[:a].rstrip(" \t"))
+        e = re.search(r"[.!?](?=\s|$)|\n", out[a2:])
+        at = a2 + (e.start() if e else len(out) - a2)
+        before = out[:at].rstrip(" \t")
+        mm = re.search(r"\[\[c:([\d,]+)\]\]$", before)
+        if mm:
+            ids = mm.group(1).split(",")
+            if mk[4:-2] not in ids:
+                ids.append(mk[4:-2])
+            out = before[:mm.start()] + "[[c:" + ",".join(ids) + "]]" + out[at:]
+        else:
+            out = before + " " + mk + out[at:]
+    out = re.sub(r"[ \t]+([.,;:])", r"\1", out)
+    return out, order
+
+
+def _word_cited(ask, text, title, started):
+    """Writes what is asked from real papers, every sentence cited and checked. Returns {"text", "sources", "note"}, or
+    {"plain": note} when nothing can be cited (no paper found): the plain writing then goes ahead with that note.
+    Raises ConversionError when the writing fails."""
+    note = {"text": "", "registry": {}}
+    try:
+        st = {}
+        papers, diag = paper_topic_search(_word_topic(ask), max_results=WORD_CITE_PAPERS, kinds=list(WRITE_KINDS), stats=st)
+        _v65_merge(note["registry"], st.get("registry"))
+        papers = [p for p in papers if (p.get("kind") or "article") in WRITE_KINDS]
+    except Exception as e:
+        logger.info(f"Word AI (7.1): the paper search failed: {_why(e)}")
+        papers, diag = [], "error"
+    if not papers:
+        if diag == "not a topic":
+            return {"plain": ""}
+        return {"plain": "No papers were found for this, so nothing in it is cited. Check every statement before you use it."}
+    sources = enrich_sources(papers, "apa")
+    system = ("You are Ramz, the writing helper inside Academic-Home's Word editor, used by students and tutors. Write what the "
+              "person asks for, ready to go into their document, from the real papers listed below. Each paper is labelled with "
+              f"its exact APA in-text citation, e.g. {CITE_STYLES['apa']['example']}. Ground every sentence in one of these papers "
+              "and cite it with the EXACT key next to it, copied exactly: never change an author's name or a year, never cite "
+              "anything that is not on the list, and never write a placeholder ([Author, Year], [citation needed]). A sentence "
+              "you can't cite is left out. Put nothing else inside a citation's brackets (no “see”, no “e.g.”, "
+              "no page). You may name a study in the sentence instead (“Mensah et al. (2021) found…”), with its "
+              "names and year exactly as its key gives them, and never in the possessive. Write no list of references: the "
+              "editor makes it. " + _word_length_rule(ask) + " Reply with the words for the document only: no greeting, no note "
+              "about what you did, no quotation marks around it. Plain text with these marks only: '# ' starts a title, '## ' a "
+              "heading, '### ' a smaller heading, '- ' a bullet point, '1. ' a numbered point; a blank line between paragraphs. "
+              "No bold or italic marks, no tables. Write in the language of the ASK. Never make up quotations, figures or "
+              "references." + WRITE_NATURAL_RULE + WRITE_STRENGTH_RULE)
+    material = ""
+    if title:
+        material += "DOCUMENT: " + title + "\n"
+    material += "ASK: " + ask + "\n"
+    if text:
+        material += "THE DOCUMENT SO FAR (for context only: don't repeat it):\n" + text[:4000] + "\n"
+    material += "\nPAPERS:\n" + build_sources_block(sources)
+    out = call_claude(system, material, max_tokens=3000, feature="word-write-cited")
+    out = re.sub(r"^(?:here(?:'s| is)[^\n]*:\s*\n+)", "", (out or "").strip(), flags=re.I).replace("**", "").replace("__", "")
+    if not out:
+        raise ConversionError("Ramz had nothing to add — try asking another way.")
+    out, _ = keep_known_citations(out, sources, "apa")
+    out, cited = _c34_write(out, sources, "apa", ask, note, started, budget=WORD_CITE_SECONDS)
+    out = re.sub(r"\n{3,}", "\n\n", (out or "").strip())
+    if not out:
+        raise ConversionError("Nothing Ramz wrote could be backed by the papers found for this — try asking about it "
+                              "another way.")
+    if cited:
+        _v65_say(note, [sources[i] for i in sorted(cited) if i < len(sources)])
+    marked, order = _word_marks(out, sources)
+    pool = _sc_pool([sources[i] for i in order])
+    return {"text": marked[:30000], "sources": [_word_source(sources[i], pool) for i in order], "note": note["text"].strip()[:900]}
+
+
 @app.route("/api/word/ai", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
@@ -8159,6 +8409,7 @@ def word_ai_endpoint():
     {"text": …} in plain text with light marks: "# " a title, "## " a heading, "- " a point, "1. " a numbered point."""
     if request.method == "OPTIONS":
         return "", 204
+    started = time.time()
     data = request.get_json(silent=True) or {}
     action = str(data.get("action") or "")
     if action not in WORD_AI_ACTIONS:
@@ -8179,6 +8430,20 @@ def word_ai_endpoint():
         return _points_reply(e)
     if action == "proofread":
         return _word_proofread(request.current_user, text, charged)
+    plain_note = ""
+    if action == "write" and data.get("cite") is True and not _word_plain_kind(ask):        # 7.1: with real sources
+        try:
+            got = _word_cited(ask, text, title, started)
+        except ConversionError as e:
+            _refund_sage_message(request.current_user, charged)
+            return jsonify({"error": str(e) + AI_MSG_NOT_COUNTED}), 502
+        except Exception as e:
+            logger.error(f"Word AI (7.1): the cited writing failed unexpectedly: {_why(e)}", exc_info=True)
+            _refund_sage_message(request.current_user, charged)
+            return jsonify({"error": "Ramz couldn’t write this just now. Please try again." + AI_MSG_NOT_COUNTED}), 502
+        if "plain" not in got:
+            return jsonify(got)
+        plain_note = got["plain"]
     system = ("You are Ramz, the writing helper inside Academic-Home's Word editor, used by students and tutors. "
               + WORD_AI_ACTIONS[action].replace("LANGUAGE", lang) +
               " Reply with the words for the document only: no greeting, no note about what you did, no quotation marks around "
@@ -8224,7 +8489,7 @@ def word_ai_endpoint():
     if not out:
         _refund_sage_message(request.current_user, charged)
         return jsonify({"error": "Ramz had nothing to add — try asking another way." + AI_MSG_NOT_COUNTED}), 502
-    return jsonify({"text": out[:30000]})
+    return jsonify({"text": out[:30000], **({"note": plain_note} if plain_note else {})})
 
 
 def _c45_word_citations(out, text):
@@ -10580,9 +10845,17 @@ def _v67_rewrite(items, by_n, request_text, deadline):
                     lines.append(f"  {p.get('key') or 'Paper ' + str(pn)} S{pn}-{k}{tag}: {p['sents'][k][:700]}")
                 blocks.append("\n".join(lines))
             user = ("REQUEST:\n" + str(request_text or "")[:800] + "\n\n" + "\n\n".join(blocks))
-            raw = str(call_claude(system_prompt=system, user_message=user, max_tokens=min(3000, 110 * len(chunk) + 200),
+            raw = str(call_claude(system_prompt=system, user_message=user, max_tokens=min(3600, 170 * len(chunk) + 300),
                                   timeout=max(5, min(45, deadline - time.time() - 8)), feature="writing-rewrite") or "")
-            obj = _rs_json(raw)
+            try:
+                obj = _rs_json(raw)
+            except ValueError:
+                # 7.1 (the live log, 29 Nov 2026 21:02: "the rewrite didn't run (JSONDecodeError)"): an answer cut short or
+                # with a stray mark is read item by item; the items read whole are used, the rest are as if not written
+                its = _json_objects(raw, "n")
+                if not its:
+                    raise
+                obj = {"items": its}
         except Exception as e:
             logger.warning(f"Citations (writing, 6.7): the rewrite didn't run ({_why(e)})")
             return {}
@@ -16283,6 +16556,20 @@ def _rs_read_papers(papers, question, until):
     logger.info(f"Research: {out.get('paper', 0) + out.get('part', 0)} of {len(todo)} papers read themselves ({dict(via) or 'none'}), "
                 f"{out.get('abstract', 0)} by their abstract ({dict(why) or 'none'}), {time.time() - t0:.1f}s")
     return {k: out.get(k, 0) for k in ("paper", "part", "abstract", "mine")}
+
+
+def _json_objects(raw, key):
+    """7.1: every whole JSON object in raw that has the given key (an answer cut short or with a stray mark between its
+    items still gives the items that are whole)."""
+    raw, out, dec = str(raw or ""), [], json.JSONDecoder()
+    for m in re.finditer(r'\{\s*"' + re.escape(key) + r'"\s*:', raw):
+        try:
+            obj, _end = dec.raw_decode(raw, m.start())
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
 
 
 def _rs_json(raw):
