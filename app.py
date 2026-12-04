@@ -651,6 +651,31 @@ def get_db():
     return _PooledConn(raw, born)
 
 
+# 7.7: the table setup takes turns. The server starts two workers at once, and each runs init_db. When a release brought
+# a NEW table (7.5's surveys, published 4 Dec 2026), both ran its CREATE TABLE IF NOT EXISTS at the same moment: one
+# made the table, and Postgres gave the other a UniqueViolation from its own catalogue ("IF NOT EXISTS" does not cover
+# two sessions creating at once). That worker logged "table setup failed" and skipped every statement after it. Nothing
+# was missing that day (the first worker made everything; checked in the database), but the log said an error at a
+# clean start, and a worker must never skip the setup. Now one worker at a time goes through it: the second waits for
+# the first and then finds every table there. The lock belongs to the database session: it is given back below, and
+# it also goes when the connection is handed back (DISCARD ALL) or ends.
+INIT_DB_TURN = 770614            # the setup's own lock number (735001 and 735002 are the two sweepers' own)
+INIT_DB_WAIT_S = 20.0            # how long a worker waits for its turn before it goes on as it always did
+
+
+def _init_db_turn(cur, wait=None):
+    """True when this session now holds the setup's lock; False when it was still held after `wait` seconds."""
+    end = time.time() + (INIT_DB_WAIT_S if wait is None else wait)
+    while True:
+        cur.execute("SELECT pg_try_advisory_lock(%s) AS ok", (INIT_DB_TURN,))
+        row = cur.fetchone()
+        if row and row["ok"]:
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(0.1)
+
+
 def init_db():
     if not DATABASE_URL:
         return
@@ -664,8 +689,15 @@ def init_db():
             "Render free Postgres instance. Error: %s", _why(e),
         )
         return
+    turn = False
     try:
         with conn.cursor() as cur:
+            try:
+                turn = _init_db_turn(cur)
+                if not turn:
+                    logger.warning("init_db: another worker was still setting the tables up after %d seconds; going on", int(INIT_DB_WAIT_S))
+            except Exception as e:
+                logger.warning("init_db: could not take its turn (%s); going on", _why(e))
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS users (
@@ -907,6 +939,12 @@ def init_db():
     except Exception as e:
         logger.error("init_db: table setup failed: %s", _why(e))
     finally:
+        if turn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(%s)", (INIT_DB_TURN,))
+            except Exception:
+                pass                    # (it goes with the session: conn.close() below hands it back clean, or ends it)
         conn.close()
 
 
@@ -12564,7 +12602,9 @@ def quiz_generate_endpoint():
                 named = ""
             named = _standalone(re.sub(r"\s+", " ", named))[:90]
             if named:
-                title = named if "quiz" in named.lower() else f"{named}: Practice Quiz"
+                # 7.7 (the owner, 4 Dec 2026: "I don't want you to add anything extra to a result … Absolutely nothing at
+                # all"): the quiz's own title as Ramz wrote it (until 7.7 ": Practice Quiz" was put after it)
+                title = named
         out = {"questions": questions, "title": title, "difficulty": difficulty, "audience": audience, "question_style": style,
                "topics": n_topics}
         if left_out:                    # 6.6, round 48: questions whose answer two readings didn't agree on are left out
@@ -12972,7 +13012,8 @@ def quiz_export_docx_endpoint():
     with no way to review it first."""
     data = request.get_json(silent=True) or {}
     questions = data.get("questions")
-    title = (data.get("title") or "Practice Quiz").strip()[:150]
+    # 7.7: the quiz's own title, or none ("Practice Quiz" is the app's stand-in, taken out in converters.quiz_to_docx)
+    title = str(data.get("title") or "").strip()[:150]
     if not isinstance(questions, list) or not questions:
         return jsonify({"error": "No quiz to export."}), 400
 
@@ -12982,7 +13023,7 @@ def quiz_export_docx_endpoint():
             result_path = quiz_to_docx(title, questions, work_dir)
         except ConversionError as e:
             return jsonify({"error": str(e)}), 422
-        safe_title = safe_download_name(title).replace(" ", "_") or "Practice_Quiz"
+        safe_title = (safe_download_name(title).replace(" ", "_") if title else "") or "Practice_Quiz"
         return send_file(
             result_path, mimetype=MIME_TYPES["docx"], as_attachment=True,
             download_name=f"{safe_title}.docx",
@@ -18868,7 +18909,9 @@ def remy_plan():
 @auth_required
 def write_export_docx_endpoint():
     data = request.get_json(silent=True) or {}
-    title = (data.get("title") or "Academic Response").strip()
+    # 7.7: no stand-in title ("Academic Response" until 7.7): a writing with no title of its own has none in its file
+    # (the owner, 4 Dec 2026: nothing extra in a result; see converters._build_word)
+    title = str(data.get("title") or "").strip()
     text = data.get("text")
     sections = data.get("sections")
     references = data.get("references") or []
@@ -18927,7 +18970,7 @@ def write_export_docx_endpoint():
                  "extras": extras,
                  # the institution's logo for the cover: sent with this request alone, made safe, printed, not kept
                  "logo": _prop.clean_logo(spec.get("logo")),
-                 "complete": bool(spec.get("complete")), "date": _prop.today_words(), "notes": data.get("notes") is True,
+                 "complete": bool(spec.get("complete")), "date": _prop.today_words(), "notes": False,      # (7.7: no margin notes)
                  "marks": data.get("cite_marks") if data.get("cite_marks") in NUM_MARKS + ("ieee",) else None,
                  "look": data.get("look") if isinstance(data.get("look"), dict) else None, "style": str(data.get("style") or "apa")[:20]},
                 work_dir)
@@ -18943,8 +18986,8 @@ def write_export_docx_endpoint():
              # 5.5: what the writing is ("answer" and "notes" are set out as notes; a "report" and "writing" as a paper;
              # an app from before 5.5 doesn't say, and gets the paper's look as before)
              "kind": data.get("kind") if data.get("kind") in ("answer", "notes", "report", "writing") else "",
-             # 6.2: margin notes to check before handing it in (the app asks for them on research writing and reports)
-             "notes": data.get("notes") is True},
+             # (6.2's margin notes: none since 7.7, the owner, 4 Dec 2026: "the margin notes go")
+             "notes": False},
             work_dir,
         )
         return send_file(

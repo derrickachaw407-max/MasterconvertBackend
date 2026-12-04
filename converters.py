@@ -10404,7 +10404,7 @@ def _sd_wrap(text, size, width_pt, face, slack=0.98):
 def _sd_height(line, width_in):
     """(points of height, space above) for one line of a slide's words: (kind, words)."""
     face, size, spacing, above, indent = _SD_STYLE[line[0]]
-    words = line[1] + (_SD_CONT if line[0] == "subc" else "")
+    words = line[1]                  # 7.7: a sub-heading that carries on is written again without "(continued)"
     n = _sd_wrap(words, size, (width_in - indent) * 72.0, face)[0]
     return n * size * _SD_LINE * spacing, above
 
@@ -10806,8 +10806,6 @@ def _sd_text(shape, lines):
             else:
                 _sd_el("a:buNone", ppr)
         _sd_run(p, words, size=_SD_STYLE[kind][1] if kind == "line" else None)
-        if kind == "subc":
-            _sd_run(p, _SD_CONT, size=round(_SD_STYLE[kind][1] * 0.7), colour=_SD_INK_3)
         if kind == "ref":
             _link_urls_in_runs(p)
     return tf
@@ -10847,13 +10845,13 @@ def _sd_heading(slide, text, continued=False, body=None):
     one before. A heading too long for one line takes a second, and the words under it start a line lower. Returns
     where the words start (inches from the top)."""
     t = slide.shapes.title
-    size, n = _sd_heading_fit(text, continued)
+    # 7.7 (the owner, 4 Dec 2026: "I don't want you to add anything extra to a result … Absolutely nothing at all"):
+    # a slide that carries on from the one before has its heading as it was written, without "(continued)" beside it
+    size, n = _sd_heading_fit(text, False)
     tf = t.text_frame
     tf.auto_size = MSO_AUTO_SIZE.NONE
     p = tf.paragraphs[0]
     _sd_run(p, text, size=size if size != _SD_TITLE_PT else None)
-    if continued:
-        _sd_run(p, _SD_CONT, size=round(size * 0.6), colour=_SD_INK_3)
     top = _SD_BODY_TOP + (n - 1) * _SD_TITLE_STEP * size / _SD_TITLE_PT
     if n > 1:
         t.left, t.top, t.width, t.height = (Emu(_sd_emu(v)) for v in (_SD_LEFT, _SD_TITLE_TOP, _SD_WIDTH, top - _SD_TITLE_TOP - 0.1))
@@ -10999,7 +10997,7 @@ def _sd_file_details(prs, title, slides):
                 rel.target_part._blob = (
                     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
                     '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
-                    "<Application>Academic-Home</Application><PresentationFormat>Widescreen</PresentationFormat>"
+                    "<PresentationFormat>Widescreen</PresentationFormat>"
                     "<Slides>%d</Slides><Notes>0</Notes><HiddenSlides>0</HiddenSlides></Properties>" % slides).encode("utf-8")
         for rel in list(prs.part.rels.values()):
             if rel.reltype == _PPTX_RT.PRINTER_SETTINGS:
@@ -11060,7 +11058,9 @@ def summary_slides_to_pptx(slides, out_dir, style="plain", filename="Summary.ppt
     prs, layouts = _sd_presentation(head_font, text_font)
     text_font = text_font or _SD_TEXT_FONT
     deck_title = next((p["header"] for p in plan if p["kind"] == "cover"), "")
-    foot = deck_title if len(deck_title) <= 90 else deck_title[:88].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+    # 7.7: the deck's title is on its cover, and no longer said again at the foot of every slide (only the slide's
+    # number stands there)
+    foot = ""
     count = [0]
 
     def new_slide(layout_name):
@@ -12431,7 +12431,13 @@ def _build_word(payload, pages, front_matter=True):
         # drawn as a blue web link in the iPhone's Files viewer; the owner, 14 Nov 2026: "Does mine look good outside
         # the app?")
         links.plain = True
-    title = re.sub(r"\s+", " ", str(payload.get("title") or "Academic Response")).strip()[:200]
+    # 7.7 (the owner, 4 Dec 2026, of "Written response" over his writing: "I don't want you to add anything extra to a
+    # result … Absolutely nothing at all"): a writing with no title of its own has none in its file. Until 7.7 the app
+    # sent a stand-in ("Written response") and this file printed it, or "Academic Response" when nothing was sent. An
+    # app from before 7.7 still sends the stand-in: it is taken for what it is.
+    title = re.sub(r"\s+", " ", str(payload.get("title") or "")).strip()[:200]
+    if title.lower() in ("written response", "academic response"):
+        title = ""
 
     # ---- the body as blocks
     body = []
@@ -12461,7 +12467,7 @@ def _build_word(payload, pages, front_matter=True):
             first = body[0][2] if body[0][0] == "h" else body[0][1]
             if _norm_words(first) == _norm_words(title):
                 body = body[1:]
-            elif title.lower() in ("written response", "academic response") and _title_like(first):
+            elif not title and _title_like(first):
                 title = re.sub(r"[*_`]+", "", re.sub(r"\s+", " ", first)).strip()[:200]
                 body = body[1:]
 
@@ -12475,27 +12481,26 @@ def _build_word(payload, pages, front_matter=True):
             body[k] = ("h", b[1], b[2], bm)
             current_head = b[2]
         elif b[0] == "table":
-            # notes: a table has a title only when it was written with one. A research report's table stands under
-            # its own heading ("Evidence"), in whatever language the report is in: "Table 1" and the heading said
-            # again in italics over it said nothing more.
-            if (note or payload.get("kind") == "report") and not b[1]:
+            # 7.7 (the owner, 4 Dec 2026: "I don't want you to add anything extra to a result … Absolutely nothing at all"):
+            # a table has a number and a title only when it was WRITTEN with one. Until 7.7 a table without a title took
+            # "Table N" and its section's name (or "Summary", or its columns' names): words the writing did not hold.
+            # (Notes and a research report never had them.) The writer is told to title its tables (app.py
+            # WRITE_TABLE_RULE), so this is the rare table it left bare: it stands as it was written.
+            if not b[1]:
                 body[k] = ("table", None, b[2], None, None)
                 continue
             n = len(tables) + 1
-            # 5.9: a table written without a title takes its section's name, without the section's number ("Table 2 3
-            # Methodology" read as nonsense in the list of tables); a second one in that section says what its columns are
             cap = b[1]
-            if not cap:
-                cap = _sec_name(current_head) if current_head else "Summary"
-                if any(c == cap for _, _, c in tables):
-                    cols = [re.sub(r"[*_`]+", "", c).strip() for c in (b[2][0] if b[2] else []) if str(c).strip()][:5]
-                    cap = cap + (": " + (", ".join(cols[:-1]) + " and " + cols[-1] if len(cols) > 1 else cols[0]) if cols else f" ({n})")
             bm = f"_Tbl{n}"
             tables.append((bm, n, cap))
             body[k] = ("table", cap, b[2], n, bm)
         elif b[0] == "img":
+            # 7.7: the same for a picture: "Figure N" and a title only where the writing gave it one
+            if not b[1]:
+                body[k] = ("img", None, b[2], None, None)
+                continue
             n = len(figures) + 1
-            cap = b[1] or (_sec_name(current_head) if current_head else "Illustration")
+            cap = b[1]
             bm = f"_Fig{n}"
             figures.append((bm, n, cap))
             body[k] = ("img", cap, b[2], n, bm)
@@ -12525,8 +12530,9 @@ def _build_word(payload, pages, front_matter=True):
         for _ in range(3):
             para(WD_ALIGN_PARAGRAPH.CENTER)
         fp = para(WD_ALIGN_PARAGRAPH.CENTER)
-        _write_rich(fp, title, bold=True)
-        if lk.get("rule"):          # the elegant look: a short, fine line under the title
+        if title:
+            _write_rich(fp, title, bold=True)
+        if title and lk.get("rule"):          # the elegant look: a short, fine line under the title
             ppr = fp._p.get_or_add_pPr()
             bdr = OxmlElement("w:pBdr")
             bt = OxmlElement("w:bottom")
@@ -12550,6 +12556,8 @@ def _build_word(payload, pages, front_matter=True):
     title_after_lists = bool(front_lines) and lists_here
 
     def write_title():
+        if not title:           # 7.7: a writing with no title of its own starts with its own first line
+            return
         if note:                # notes: the title at the left, larger, a fine line under it
             tp = para(WD_ALIGN_PARAGRAPH.LEFT, spacing=1.1)
             for seg, _b, it in _emphasis_runs(title):
@@ -12748,7 +12756,8 @@ def _build_word(payload, pages, front_matter=True):
             p = None
         elif kind == "img":
             _, cap, data, n, bm = b
-            caption("Figure", n, cap, bm)
+            if n:
+                caption("Figure", n, cap, bm)
             try:
                 doc.add_paragraph().add_run().add_picture(io.BytesIO(data), width=DocxInches(6.0))
             except Exception:
@@ -12939,14 +12948,31 @@ def _finish_docx(doc, title="", subject="", author=""):
         pass
     cp = doc.core_properties
     cp.title = re.sub(r"[*_`]+", "", re.sub(r"\s+", " ", str(title or "")).strip())[:250]
-    cp.subject, cp.keywords, cp.comments, cp.category = str(subject or "")[:80], "", "", ""
+    # 7.7 (the owner, 4 Dec 2026: "I don't want you to add anything extra to a result … Absolutely nothing at all"):
+    # no label of the app's own in the file's details either ("Notes", "Study notes", "Research report" stood under
+    # Subject); and the empty file it grew from no longer says it was made by "Microsoft Macintosh Word"
+    cp.subject, cp.keywords, cp.comments, cp.category = "", "", "", ""
+    _blank_app_props(doc)
     cp.author = re.sub(r"\s+", " ", str(author or "")).strip()[:250]
     cp.last_modified_by = ""
     cp.created = cp.modified = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0, tzinfo=None)
     cp.revision = 1
 
 
-_DOC_SUBJECTS = {"answer": "Notes", "notes": "Study notes", "report": "Research report"}
+_DOC_SUBJECTS = {"answer": "Notes", "notes": "Study notes", "report": "Research report"}      # 7.7: no longer written (_finish_docx)
+
+
+def _blank_app_props(doc):
+    """7.7: python-docx's empty file says, in its details, that it was made by "Microsoft Macintosh Word" (version 14),
+    on 1 page with 0 words. None of it is true of a file the app made: the part stays (programs expect it) and says
+    nothing, as strip_tool_marks does for converted files since 6.4."""
+    try:
+        for part in doc.part.package.iter_parts():
+            if str(part.partname) == "/docProps/app.xml":
+                part._blob = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                              b'<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"/>')
+    except Exception:
+        pass
 
 
 def _rough_pages(payload):
@@ -12961,6 +12987,7 @@ def _rough_pages(payload):
     return words / per_page + 0.5
 
 
+# 7.7: NO LONGER USED (the owner, 4 Dec 2026 09:09: "the margin notes go"). Kept only as the record of what 6.2 did:
 # 6.2 (the owner, 15 Nov 2026 12:25, his answer "Comments in the Word file"): a few notes in the margin, as a supervisor
 # would leave them, for the person to check before handing the work in. They are Word comments: they never print, and
 # Review > Delete > Delete All Comments takes them all away. Only when the app asks (notes: true): research writing, a
@@ -13064,13 +13091,10 @@ def _essay_docx(payload, out_dir, out_path):
                 for u in list(h.iter(qn("w:u"))):
                     u.getparent().remove(u)
     front = payload.get("front") if isinstance(payload.get("front"), dict) else {}
-    if payload.get("notes") is True and str(payload.get("kind") or "") in ("writing", "report"):
-        try:
-            _review_notes(doc, len(payload.get("references") or []), str(payload.get("kind") or ""))
-        except Exception as e:
-            import logging as _logging
-            _logging.getLogger("academic-home").warning(f"Review notes not added: {_why_c(e)}")
-    _finish_docx(doc, getattr(doc, "_ah_title", None) or payload.get("title") or "", _DOC_SUBJECTS.get(str(payload.get("kind") or ""), ""), front.get("author") or "")
+    # 7.7 (the owner, 4 Dec 2026 09:09: "the margin notes go"): research writing and research reports no longer carry
+    # 6.2's notes in the margin, whatever an older app asks for (notes: true). The file holds the writing only.
+    # (7.7: the title the file really has: one with none of its own names none in its details either, not a stand-in)
+    _finish_docx(doc, getattr(doc, "_ah_title", None) if hasattr(doc, "_ah_title") else (payload.get("title") or ""), _DOC_SUBJECTS.get(str(payload.get("kind") or ""), ""), front.get("author") or "")
     doc.save(out_path)
     return out_path
 
@@ -13122,12 +13146,7 @@ def proposal_to_docx(payload, out_dir):
         doc, heads = _build_proposal(payload, pages)
         if any(bm not in pages for bm, _ in heads):
             _ask_word_to_update(doc)
-        if payload.get("notes") is True:           # 6.2: the margin notes, as for research writing
-            try:
-                _review_notes(doc, len(payload.get("references") or []), "proposal")
-            except Exception as e:
-                import logging as _logging
-                _logging.getLogger("academic-home").warning(f"Proposal: review notes not added: {_why_c(e)}")
+        # (7.7, the owner, 4 Dec 2026: "the margin notes go": a proposal carries no notes in its margin either)
         doc.save(out_path)
         return out_path
     finally:
@@ -13702,14 +13721,16 @@ def _build_proposal(payload, pages):
     except Exception:
         pass
     cp = doc.core_properties
-    cp.title, cp.subject, cp.keywords, cp.comments, cp.category = title[:250], "Research proposal", "", "", ""
+    cp.title, cp.subject, cp.keywords, cp.comments, cp.category = title[:250], "", "", "", ""      # 7.7: no "Research proposal" label
     cp.author = ", ".join(str(a["name"]) for a in authors)[:250]
+    _blank_app_props(doc)
     cp.last_modified_by = ""
     import datetime as _dt          # 5.5: the day it was made (it said 23 December 2013, the empty file's own date)
     cp.created = cp.modified = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0, tzinfo=None)
     return doc, heads
 
 
+_QUIZ_STAND_INS = ("practice quiz", "quiz")      # 7.7: the app's stand-ins for a quiz with no title of its own
 _QUIZ_FONT = "Times New Roman"      # every phone and computer has it (until 5.5 the file asked for Calibri, which an iPhone has not)
 _QUIZ_INK = DocxRGBColor(0x00, 0x00, 0x00)
 _QUIZ_SOFT = DocxRGBColor(0x40, 0x40, 0x40)       # explanations: dark enough to read in print (they were a pale grey)
@@ -13810,24 +13831,15 @@ def quiz_to_docx(title, questions, out_dir, filename="Practice_Quiz.docx"):
         _para_border(hp, "bottom", 4, _PROP_LINE, 8)
         return hp
 
-    heading(str(title or "Practice quiz")[:200])
-
-    # where to write the name, the date and the score: three lines drawn to their places
-    name_p = doc.add_paragraph()
-    name_p.paragraph_format.space_after = DocxPt(10)
-    stops = name_p.paragraph_format.tab_stops
-    stops.add_tab_stop(DocxInches(width * 0.50), WD_TAB_ALIGNMENT.LEFT, WD_TAB_LEADER.LINES)
-    stops.add_tab_stop(DocxInches(width * 0.53), WD_TAB_ALIGNMENT.LEFT)
-    stops.add_tab_stop(DocxInches(width * 0.78), WD_TAB_ALIGNMENT.LEFT, WD_TAB_LEADER.LINES)
-    stops.add_tab_stop(DocxInches(width * 0.81), WD_TAB_ALIGNMENT.LEFT)
-    stops.add_tab_stop(DocxInches(width * 0.94), WD_TAB_ALIGNMENT.LEFT, WD_TAB_LEADER.LINES)
-    run(name_p, "Name: ")
-    run(name_p, "\t", color=_QUIZ_LINE)
-    run(name_p, "\tDate: ")
-    run(name_p, "\t", color=_QUIZ_LINE)
-    run(name_p, "\tScore: ")
-    run(name_p, "\t", color=_QUIZ_LINE)
-    run(name_p, f" / {len(asked)}")
+    # 7.7 (the owner, 4 Dec 2026: "I don't want you to add anything extra to a result … Absolutely nothing at all"):
+    # the quiz's own title when it has one (never the stand-in "Practice quiz"), and no lines of the app's own for a
+    # name, a date and a score (5.5 drew them)
+    title = re.sub(r"\s+", " ", str(title or "")).strip()
+    title = re.sub(r"\s*[:–—-]\s*Practice Quiz$", "", title, flags=re.I)      # (a quiz named before 7.7: "Osmosis: Practice Quiz")
+    if title.lower() in _QUIZ_STAND_INS:
+        title = ""
+    if title:
+        heading(title[:200])
 
     for i, q in enumerate(asked, 1):
         q_type = q.get("type") or "short_answer"
@@ -13895,7 +13907,8 @@ def quiz_to_docx(title, questions, out_dir, filename="Practice_Quiz.docx"):
         if right:              # the letter a person circled, then the option's own words
             run(ans_p, right[0] + ". ", bold=True, color=_QUIZ_RIGHT)
             ans = right[1]
-        run(ans_p, ans or "See the explanation.", bold=True, color=_QUIZ_RIGHT)
+        if ans:
+            run(ans_p, ans, bold=True, color=_QUIZ_RIGHT)       # 7.7: no "See the explanation." of the app's own
         if expl:
             expl_p = doc.add_paragraph()
             expl_p.paragraph_format.left_indent = DocxInches(0.35)
@@ -13903,7 +13916,7 @@ def quiz_to_docx(title, questions, out_dir, filename="Practice_Quiz.docx"):
             run(expl_p, expl, size=11.5, color=_QUIZ_SOFT)
 
     _breaks_before(doc)        # 5.9: the answer key's page begins with "page break before" (no box in a phone's viewer)
-    _finish_docx(doc, str(title or "Practice quiz"), "Practice quiz")
+    _finish_docx(doc, title, "Practice quiz")
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, filename)
     doc.save(out_path)

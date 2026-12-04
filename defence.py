@@ -486,9 +486,8 @@ def notes_text(notes, marks_n=0):
     if asks:
         out.append("IF THEY ASK")
         for a in asks[:3]:
-            out += ["Q: " + re.sub(r"\s+", " ", str(a["q"])).strip(), "A: " + re.sub(r"\s+", " ", str(a["a"])).strip()
-                    + ("" if a.get("own") else "  (Ramz's suggestion: make it yours.)"), ""]
-    if marks_n:
-        out.append(("One reason" if marks_n == 1 else f"{marks_n} reasons") + " on this slide " + ("is" if marks_n == 1 else "are")
-                   + " Ramz's suggestion, not from your work: check that " + ("it is" if marks_n == 1 else "each is") + " true of your study.")
+            out += ["Q: " + re.sub(r"\s+", " ", str(a["q"])).strip(), "A: " + re.sub(r"\s+", " ", str(a["a"])).strip(), ""]
+    # 7.7 (the owner, 4 Dec 2026: "I don't want you to add anything extra to a result … Absolutely nothing at all"):
+    # which reasons and answers are Ramz's suggestions (not from the work) is said in the app, beside each slide, and no
+    # longer written into the file's notes. (marks_n is kept for older callers.)
     return "\n".join(out).strip()

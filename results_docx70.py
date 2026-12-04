@@ -98,7 +98,9 @@ def _build(payload, pages):
     links = cv._CiteLinks(references, numbered, marks) if references else None
     if links is not None:
         links.plain = True
-    title = re.sub(r"\s+", " ", str(plan.get("title") or "Results and Discussion")).strip()[:300]
+    # 7.7 (the owner, 4 Dec 2026: "… Absolutely nothing at all"): the study's own title, never a stand-in ("Results and
+    # Discussion" stood on the cover of a study with no title)
+    title = re.sub(r"\s+", " ", str(plan.get("title") or "")).strip()[:300]
     just = WD_ALIGN_PARAGRAPH.JUSTIFY if lk["align"] == "justify" else WD_ALIGN_PARAGRAPH.LEFT
     after = DocxPt(0 if lk["indent"] else round(lk["size"] * 0.67))
     bid, heads, toc, caps, lot, lof = [1], [], [], [], [], []
@@ -184,7 +186,10 @@ def _build(payload, pages):
             has_logo = True
         except Exception:
             has_logo = False
-    cover_line(title.upper(), size=14, before=(54 if has_logo else 110) if (inst or has_logo) else 170, after_pt=20)
+    if title:
+        cover_line(title.upper(), size=14, before=(54 if has_logo else 110) if (inst or has_logo) else 170, after_pt=20)
+    else:
+        used[0] += (54 if has_logo else 110) if (inst or has_logo) else 170
     n4 = ch["chapter"]
     if fin:                                    # 7.5: Finish my research: the whole work, chapters one to five
         cover_line("RESEARCH REPORT", size=12, spacing=1.3)
@@ -399,7 +404,8 @@ def _build(payload, pages):
     except Exception:
         pass
     cp = doc.core_properties
-    cp.title, cp.subject, cp.keywords, cp.comments, cp.category = title[:250], "Research report" if fin else "Results and discussion", "", "", ""
+    cp.title, cp.subject, cp.keywords, cp.comments, cp.category = title[:250], "", "", "", ""      # 7.7: no label of the app's own
+    cv._blank_app_props(doc)
     cp.author = ", ".join(re.sub(r"\s+", " ", str(a["name"])).strip() for a in authors)[:250]
     cp.last_modified_by = ""
     import datetime as _dt
@@ -475,7 +481,8 @@ def _appendices(extras, title, heading, para, just, text_w, doc):
     if tool and isinstance(tool.get("sections"), list) and tool["sections"]:
         guide = tool.get("kind") == "guide"
         appendix("INTERVIEW GUIDE" if guide else "QUESTIONNAIRE")
-        small(title.upper(), bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, after_pt=10)
+        if title:
+            small(title.upper(), bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, after_pt=10)
         if tool.get("intro"):
             small(tool["intro"], align=just, after_pt=8)
         if not guide:
@@ -520,7 +527,8 @@ def _appendices(extras, title, heading, para, just, text_w, doc):
     consent = [c for c in (extras.get("consent") or []) if isinstance(c, dict) and c.get("p")]
     if consent:
         appendix("INFORMED CONSENT FORM")
-        small(title.upper(), bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, after_pt=8)
+        if title:
+            small(title.upper(), bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, after_pt=8)
         for c in consent[:20]:
             if c.get("h"):
                 small(c["h"], bold=True, before=3, after_pt=1, keep=True)
