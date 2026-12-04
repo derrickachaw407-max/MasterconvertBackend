@@ -3,6 +3,7 @@ import logging
 import base64
 import hmac
 import io
+import csv
 import os
 import hashlib
 import html
@@ -59,6 +60,11 @@ import valid65 as _v65                             # 6.5: what a research tool c
 import ground66 as _g66                            # 6.6: what is made from the person's own file says only what it says
 import meetnotes66 as _mn66                        # 6.6, round 55: a meeting's notes say only what was said, where it was said
 import analysis70 as _an70                        # 7.0: a research project's data, counted by code (tables, tests)
+import geo75 as _geo75                            # 7.5: where a study is done, from the world down to its place
+import qual75 as _q75                              # 7.5: a qualitative study's themes, every quotation the participant's own
+import finish75 as _fin75                          # 7.5: a finished study's final report (the proposal's tense made past, checked)
+import survey75 as _sv75                           # 7.5: survey links (participants answer a questionnaire; the answers are counted)
+import correct75 as _cw75                          # 7.5: Correct my work (a work written anywhere, corrected in its own Word file)
 import results70 as _res70                        # 7.0: results, discussion, conclusion, recommendations: figures only by token
 import charts70 as _charts70                      # 7.0: the figures of a results chapter, drawn here
 
@@ -846,6 +852,36 @@ def init_db():
                 """
             )
             cur.execute("CREATE INDEX IF NOT EXISTS open_word_created ON open_word (created_at)")
+            # 7.5: survey links. A survey is kept for the person who made it until they delete it (or their account); its
+            # answers with it. No answer names anyone: the form asks nothing that identifies a participant (survey75).
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS surveys (
+                    id TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    form JSONB NOT NULL,
+                    collect_key TEXT NOT NULL,
+                    open BOOLEAN NOT NULL DEFAULT TRUE,
+                    answers INTEGER NOT NULL DEFAULT 0,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    closed_at TIMESTAMPTZ
+                )
+                """
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS surveys_user ON surveys (user_id)")
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS survey_answers (
+                    id BIGSERIAL PRIMARY KEY,
+                    survey_id TEXT NOT NULL REFERENCES surveys(id) ON DELETE CASCADE,
+                    client_id TEXT NOT NULL,
+                    via TEXT NOT NULL,
+                    body JSONB NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE (survey_id, client_id)
+                )
+                """
+            )
             # 6.2: a Month (or shorter) pass running when 6.2 came keeps every lock open until it ends; done once
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS all_open_until TIMESTAMPTZ")
             cur.execute("SELECT 1 FROM app_flags WHERE name = 'plans62'")
@@ -4138,10 +4174,226 @@ def _today_words():
     return f"{d.day} {d.strftime('%B')} {d.year}"
 
 
-def build_sources_block(sources):
+# ---------------------------------------------------------------- 7.5: from the world down to the study's own place
+# The owner, 2 Dec 2026 23:06 and 23:08: "Use users research setting to write their introduction, and literature review in
+# the form that focuses on worldwide studies (2 paragraphs), continent (1), the part of the continent that the study is done
+# (1), country (1), place (1). Unless the user has a specific format for their work." Each paper is told where its own
+# study was done (server/geo75.py), and the writer is given the papers level by level; a level no paper covers is left out
+# and the person is told, never filled with another level's studies or a made-up figure.
+V75_PARAS = (("world", 2), ("continent", 1), ("part", 1), ("country", 1), ("place", 1))
+
+
+def _v75_levels(setting="", country="", part="", continent=""):
+    """geo75.levels(), never raising: {"world", "continent", "part", "country", "place", "known"}."""
+    try:
+        return _geo75.levels(setting, country, part, continent)
+    except Exception as e:
+        logger.error(f"Levels: the setting wasn't read ({_why(e)})")
+        return {"world": "the world", "continent": "", "part": "", "country": "", "place": "", "known": False}
+
+
+def _v75_funnel(lv):
+    """The levels this writing goes through, widest first: [(key, name, paragraphs)]; only the world when no place is known."""
+    return [(k, ("the world" if k == "world" else lv.get(k)), n) for k, n in V75_PARAS if k == "world" or lv.get(k)]
+
+
+def _v75_on(lv):
+    return bool(lv) and len(_v75_funnel(lv)) > 1
+
+
+def _v75_tag(sources, lv):
+    """Each source with an abstract: where its own study was done, as a level of this writing (s["_lvl"]: world, continent,
+    part, country, place, unknown; s["_where"]: the place in words). Read from its title, then from its sentences about
+    its own study (never its background, which may speak of the world or other countries). A level this writing doesn't
+    have (no part of the continent given) goes to the next wider one. Never raises."""
+    have = {k for k, _n, _p in _v75_funnel(lv)}
+    wider = {"place": "country", "country": "part", "part": "continent", "continent": "world"}
+    for src in sources or []:
+        try:
+            ab, body = _v65_sents(src)
+            bg = _v65_background(ab) if ab else set()
+            own = " ".join(t for i, t in enumerate(ab) if i not in bg) + " " + " ".join(body)
+            lvl, where = _geo75.paper_level(src.get("title") or "", own, lv)
+        except Exception:
+            lvl, where = "unknown", ""
+        while lvl in wider and lvl not in have:
+            lvl = wider[lvl]
+        src["_lvl"], src["_where"] = lvl, where
+    return sources
+
+
+def _v75_heads(lv):
+    """What each level's group of sources is called in the writer's list."""
+    c, pt, co, pl = lv.get("continent"), lv.get("part"), lv.get("country"), lv.get("place")
+    outside = lambda *xs: next((x for x in xs if x), "")
+    return {"world": "THE WORLD (studies done " + ("outside " + c if c else "in other countries") + ", across many countries, or worldwide)",
+            "continent": f"{(c or '').upper()} (studies done in {c}" + (f", outside {outside(pt, co)})" if outside(pt, co) else ")"),
+            "part": f"{(pt or '').upper()} (studies done in {pt}" + (f", outside {co})" if co else ")"),
+            "country": f"{(co or '').upper()} (studies done in {co}" + (f", outside {pl})" if pl else ")"),
+            "place": f"{(pl or '').upper()} (studies done in {pl} itself)",
+            "unknown": "WHERE THE STUDY WAS DONE IS NOT STATED (use these only for what the subject is or how it works, in the world's paragraphs, never as a place's figure)"}
+
+
+def _v75_counts(sources):
+    """How many sources (with an abstract) each level has."""
+    out = {}
+    for src in sources or []:
+        if src.get("abstract"):
+            out[src.get("_lvl") or "unknown"] = out.get(src.get("_lvl") or "unknown", 0) + 1
+    return out
+
+
+def _v75_missing(lv, counts):
+    """The levels of the funnel no source covers, in order, by name."""
+    return [name for k, name, _n in _v75_funnel(lv) if k != "world" and not counts.get(k)]
+
+
+def _v75_join(names):
+    names = [n for n in names if n]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1] if names else ""
+
+
+def _v75_say_missing(lv, missing, part="introduction"):
+    """One sentence for the person on the levels no paper covered (empty when none)."""
+    missing = [m for m in missing or () if m]
+    if not missing:
+        return ""
+    rows = _v75_funnel(lv)
+    names = _v75_join(missing)
+    if rows and rows[-1][1] in missing:
+        deepest = next((name for _k, name, _n in reversed(rows) if name not in missing), "the world")
+        return (f"No paper about {names} came up, so the {part} goes from the world down to {deepest}, and nothing about "
+                f"{names} is filled in from elsewhere. If you know studies from {names}, add them.")
+    return (f"No paper about {names} came up, so {'that level is' if len(missing) == 1 else 'those levels are'} left out of the "
+            f"{part} rather than filled in from elsewhere.")
+
+
+def _v75_note(note, lv, sources):
+    """7.5: the person is told which levels of their setting no paper covered (research writing)."""
+    try:
+        said = _v75_say_missing(lv, _v75_missing(lv, _v75_counts(sources)))
+        if said and said not in (note.get("text") or ""):
+            note["text"] = ((note.get("text") or "") + " " + said).strip()
+    except Exception as e:
+        logger.error(f"Levels: the note wasn't written ({_why(e)})")
+
+
+def _v75_block(sources, lv):
+    """build_sources_block, the sources grouped by the level their study was done at, each saying where."""
+    heads = _v75_heads(lv)
+    order = [k for k, _n, _p in _v75_funnel(lv)] + ["unknown"]
+    out = []
+    for k in order:
+        group = [x for x in sources if x.get("abstract") and (x.get("_lvl") or "unknown") == k]
+        if not group:
+            continue
+        out.append("\n" + heads[k] + ":")
+        for x in group:
+            out.append(_v75_line(x))
+    return "\n".join(out).strip("\n")
+
+
+def _v75_line(s):
+    where = s.get("_where") or ""
+    where = "worldwide, or across many countries" if where == "worldwide" else where or "not stated"
+    return _source_line(s) + "\n    Done in: " + where
+
+
+def _v75_queries(wide, title, lv, theme=None):
+    """The searches for a funnel, side by side: the subject anywhere (the world), then in the continent, its part, the
+    country and the place, and the title itself (a theme's own query when given, for the world and the country)."""
+    base = theme or wide
+    qs = [(base, False)]
+    for k in ("continent", "part", "country"):
+        if lv.get(k):
+            qs.append((f"{base if k == 'country' else wide} {lv[k]}", False))
+    key = _v75_place_word(lv)
+    if key:
+        qs.append((f"{wide} {key}", False))
+    if not theme:
+        t = _search_topic(title) or title
+        if t.lower() not in {q.lower() for q, _ in qs}:
+            qs.append((title, True))
+    out, seen = [], set()
+    for q, topic in qs:
+        if q.lower() not in seen:
+            seen.add(q.lower())
+            out.append((q, topic))
+    return out
+
+
+def _v75_place_word(lv):
+    """The word of the study's place a search looks for: its town or city when it names one ("Tamale" in "Sankofa College
+    of Health, Tamale"), else its first own word; "" when the place has none."""
+    try:
+        keys = _geo75.place_keys(lv)
+    except Exception:
+        return ""
+    return next((k for k in keys if k.lower() in _geo75.CITIES), keys[0] if keys else "")
+
+
+def _v75_unheads(lv):
+    """The headings a level's paragraphs may start with when the writer adds one after its marker (taken off)."""
+    return {"world": ["The World", "World", "Global", "Globally", "Global Perspective", "Global Overview", "Global Context", "Worldwide",
+                      "International Perspective"],
+            "continent": [x for x in (lv.get("continent"), (lv.get("continent") or "") + " Perspective", "Continental Perspective") if x],
+            "part": [x for x in (lv.get("part"), (lv.get("part") or "") + " Perspective", "Regional Perspective", "Sub-regional Perspective") if x],
+            "country": [x for x in (lv.get("country"), (lv.get("country") or "") + " Perspective", "National Perspective", "National Context") if x],
+            "place": [x for x in (lv.get("place"), "Local Perspective", "Local Context", "The Study Area", "Study Setting") if x],
+            "background": ["Background of the Study", "Background to the Study", "Background"],
+            "problem": ["Problem Statement", "Statement of the Problem"]}
+
+
+def _v75_names(lv, counts=None):
+    """The levels the writing goes through (those with sources when counts is given), each with its paragraphs, in words:
+    "the world (two paragraphs), Africa (one paragraph), West Africa (one), Ghana (one) and Tamale (one)"."""
+    rows = [(k, name, n) for k, name, n in _v75_funnel(lv) if counts is None or k == "world" or counts.get(k)]
+    words = []
+    for i, (k, name, n) in enumerate(rows):
+        words.append(f"{name} ({'two paragraphs' if n == 2 else 'one paragraph' if i < 2 else 'one'})")
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+
+
+def v75_rule(lv, counts=None):
+    """7.5: what the writer of a whole piece is told (automatic research writing): the introduction and the literature
+    review go from the world down to the study's place, level by level, from the sources listed for each level."""
+    if not _v75_on(lv):
+        return ""
+    names = _v75_names(lv, counts)
+    return ("\n\nFROM THE WORLD DOWN TO THE PLACE (the person's research setting: " + _geo75.describe(lv) + "). The introduction "
+            "(or background) and the literature review go from the widest view to the narrowest, in this order: " + names + ". "
+            "In a literature review with themes, each theme that reviews what studies found goes through the same levels in the "
+            "same order, a paragraph for each level its sources reach (the world's two paragraphs may be one there); a theme that "
+            "explains a concept, a theory or a model needs no places. The SOURCES are listed by the level their study was done at, "
+            "each with 'Done in:'. Write each level from that level's sources, and say where each study was done ('In Ethiopia, "
+            "Tesfaye et al. (2020) found…'); name a continent, a part of it or the world only for a study that covers it. A level "
+            "with no listed source is left out: never fill it with another level's studies or with a figure no source gives. Give "
+            "prevalence, rates and other figures exactly as the sources give them. If THE PERSON'S REQUIREMENTS or THE PERSON'S "
+            "TEMPLATE OR GUIDE set out another order or form, follow theirs instead.")
+
+
+def _source_line(s):
+    """One source as the writer sees it: its exact citation, title, venue and year, its abstract and what was read of it."""
+    line = f"{s['citation_key']} {s['title']}"
+    if s.get("venue") or s.get("year"):
+        line += f" — {s.get('venue') or 'paper'}, {s.get('year') or 'n.d.'}"
+    ab, body = _v65_sents(s)
+    if ab:
+        line += "\n    Abstract: " + _v65_join(ab, V65_WRITER_CHARS)
+    if body:
+        line += "\n    From the paper itself: " + " ".join(body)
+    if not ab and not body:
+        line += "\n    (Only its title is known here: cite it for nothing new.)"
+    return line
+
+
+def build_sources_block(sources, lv=None):
     """Source list for the writing prompt, keyed by the exact citation (in the chosen style) the model must copy
     verbatim. 6.5: with each paper's whole abstract (it was its first 700 characters, so the results of a structured
-    abstract were cut off), in the same sentences the check reads, and what was read of the paper itself."""
+    abstract were cut off), in the same sentences the check reads, and what was read of the paper itself. 7.5: with lv
+    (geo75.levels), grouped by where each study was done, from the world down to the study's place."""
+    if lv is not None and _v75_on(lv):
+        return _v75_block(sources, lv)
     lines = []
     for s in sources:
         line = f"{s['citation_key']} {s['title']}"
@@ -5011,7 +5263,7 @@ def add_cors_headers(resp):
     # 7.0: PUT and PATCH too. The memory page's switch (PUT /api/memory/settings) and a note's edit (PATCH /api/memory/<id>)
     # were refused by every browser before they reached the server, since 3.x: the tests' stand-in server allowed them.
     resp.headers["Access-Control-Allow-Methods"] = "POST, GET, PUT, PATCH, DELETE, OPTIONS"
-    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Device"      # 4.9: X-Device (sent with /api/auth/me since 4.1) was refused by browsers
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Device, X-Collect-Key"      # 4.9: X-Device (sent with /api/auth/me since 4.1) was refused by browsers; 7.5: a survey's collecting key
     resp.headers["Access-Control-Expose-Headers"] = "X-Batch-Summary, X-Docente-Note, X-Size-Info"
     # 3.11: the browser may remember a preflight's answer for two hours (it asked before almost every request)
     if request.method == "OPTIONS":
@@ -10940,7 +11192,7 @@ def _v67_tally_in(t):
     """A tally the app sent back, made safe (whole numbers in range, a few short headings, known designs), or a new one."""
     out = {k: 0 for k in _V67_INTS}
     out.update({"twice": True, "unsourced": False, "unreached": False, "older": False, "left": [], "gap_only": [],
-                "corrected": [], "designs": {}})
+                "corrected": [], "designs": {}, "levels": []})
     if not isinstance(t, dict):
         return out
     for k in _V67_INTS:
@@ -10949,7 +11201,7 @@ def _v67_tally_in(t):
     for k in ("twice", "unsourced", "unreached", "older"):
         if isinstance(t.get(k), bool):
             out[k] = t[k]
-    for k, cap in (("left", 12), ("gap_only", 4)):
+    for k, cap in (("left", 12), ("gap_only", 4), ("levels", 5)):
         got = t.get(k) if isinstance(t.get(k), list) else []
         out[k] = [re.sub(r"\s+", " ", x).strip()[:200] for x in got if isinstance(x, str) and x.strip()][:cap]
     for r in (t.get("corrected") if isinstance(t.get("corrected"), list) else [])[:12]:
@@ -10982,7 +11234,7 @@ def _v67_tally_add(t, note, papers, left=(), gap_only=()):
     t["corrected"] = t["corrected"][:12]
     for d in _v65_design_rows(papers):
         t["designs"][d or ""] = t["designs"].get(d or "", 0) + 1
-    for k, new, cap in (("left", left, 12), ("gap_only", gap_only, 4)):
+    for k, new, cap in (("left", left, 12), ("gap_only", gap_only, 4), ("levels", note.get("levels_missing") or (), 5)):
         for h in new or ():
             if h and h not in t[k]:
                 t[k].append(h)
@@ -11023,6 +11275,11 @@ def _v67_tally_text(t):
         bits.append(f"No paper found here supports {_v67_quoted(t['gap_only'])}, so "
                     + ("it holds only your own statement of the gap." if len(t["gap_only"]) == 1
                        else "they hold only your own statement of the gap."))
+    if t.get("levels"):            # 7.5: the levels of the setting no paper covered
+        names = _v75_join(t["levels"])
+        bits.append(f"No paper about {names} came up, so the background leaves {'it' if len(t['levels']) == 1 else 'them'} out "
+                    f"rather than filling {'it' if len(t['levels']) == 1 else 'them'} in from elsewhere. If you know studies from "
+                    f"{names}, add them.")
     if t["full"]:
         bits.append(("It" if bits and bits[0].startswith("Ramz") else "Ramz")
                     + f" read {t['full']} of these papers in full, not only their abstracts.")
@@ -13151,6 +13408,7 @@ def split_memory_note(text):
 # 5.0: how long a piece may be, how much one answer holds, and the line that says "there is more to come"
 WRITE_MAX_WORDS = 12000
 WRITE_FIGURE_PAPERS = 4         # 6.2: papers added by the search for the world's and the place's figures
+V75_FIGURE_PAPERS = 10          # 7.5: … and with a research setting, those of every level (the world down to the place)
 WRITE_ONE_WORDS = 3000          # up to here a piece is one answer, as before 5.0
 WRITE_PART_WORDS = 2400
 WRITE_MORE_MARK = "\u27e6more\u27e7"
@@ -13358,7 +13616,7 @@ def _prop_find(find_raw, queries, n_each):
     if len(queries) == 1:
         results[0] = run(0)
     else:
-        with _futures.ThreadPoolExecutor(max_workers=min(4, len(queries))) as pool:
+        with _futures.ThreadPoolExecutor(max_workers=min(6, len(queries))) as pool:
             jobs = {pool.submit(run, i): i for i in range(len(queries))}
             for job, i in jobs.items():
                 try:
@@ -13448,36 +13706,56 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
         return got
 
     if key == "ch1":
-        # three searches side by side, so the background can go from the world to the place: the subject anywhere (the
-        # title without its place), the subject in the region or continent, and the title itself (the country, the place)
+        # 7.5 (the owner, 2 Dec 2026): the background goes from the world (two paragraphs) to the continent, its part, the
+        # country and the place (one each). A search for each level side by side: the subject anywhere (the title without
+        # its place), the subject in the continent, in its part, in the country and in the place, and the title itself
+        lv = _v75_levels(plan.get("setting") or "", plan.get("country") or "", plan.get("region") or "", plan.get("continent") or "")
         wide = _search_topic(_prop.wide_topic(plan)) or title
-        queries = [(title, True)]
-        if wide.lower() != (_search_topic(title) or title).lower():
-            queries.insert(0, (wide, False))
-        for place in (plan.get("country"), plan.get("region") or plan.get("continent")):
-            if place and not any(place.lower() in q.lower() for q, _ in queries):
-                queries.append((f"{wide} {place}", False))
-        found, diag = _prop_find(find_raw, queries, 10 if depth == "short" else 12)
+        queries = _v75_queries(wide, title, lv)
+        found, diag = _prop_find(find_raw, queries, (8 if depth == "short" else 10) if len(queries) > 4 else (10 if depth == "short" else 12))
         sources, usable = _prop_sources(prev, found, style, pool_n, read_topic=(title or None) if strong else None)
         if not usable:
             raise ConversionError("Ramz found no papers it can open for this topic, so it can’t write the background honestly. "
                                   "Try wording the topic a little differently, or allow older papers. Nothing was taken.")
-        where = [x for x in ("the world", plan.get("continent"), plan.get("region"), plan.get("country"), "the study’s own setting") if x]
-        cited_system = (
-            "You are writing the opening of CHAPTER ONE of a research proposal titled \"" + title + "\". Below is a list of real "
-            f"sources, each labelled with its exact {CS['name']} in-text citation, e.g. {CS['example']}. " + PROPOSAL_CITED_RULES +
-            "\n\nWrite two sections, each after its marker on a line of its own:\n"
-            f"⟦background⟧ Background of the Study: {D['bg']} paragraphs of five or six sentences each, as a funnel from the widest "
-            "view to the narrowest: " + ", then ".join(where) + ". Use each source for the level its own study was done at "
-            "(its title or abstract says where); when no source speaks to a level, leave that level out. Start with what the "
-            "subject is and how common or serious it is; end with what the sources show closest to the study's setting. "
-            # 6.2 (the owner, 15 Nov 2026 12:46): prevalence and statistics, the world first (about two paragraphs), then down
-            "Give prevalence, rates and other figures exactly as the sources give them at each level: about two paragraphs "
-            "on the world first, then down to the place.\n"
-            f"⟦problem⟧ Problem Statement: {D['problem']} paragraph{'s' if D['problem'] > 1 else ''} of five or six sentences each: how large and "
-            "how serious the problem is for the people in the study, with the sources' own figures, and what has and has not been "
-            "examined in the listed studies. Do not state the aim of the study and do not claim a gap in general: that sentence is "
-            "added separately.\n\nTHE STUDY\n" + _prop.plan_block(plan) + "\n\nSOURCES:\n" + _prop_block(sources))
+        funnel = _v75_on(lv)
+        problem_rule = (f"⟦problem⟧ Problem Statement: {D['problem']} paragraph{'s' if D['problem'] > 1 else ''} of five or six sentences each: how large and "
+                        "how serious the problem is for the people in the study, with the sources' own figures, and what has and has not been "
+                        "examined in the listed studies. Do not state the aim of the study and do not claim a gap in general: that sentence is "
+                        "added separately.")
+        if funnel:
+            counts = _v75_counts(_v75_tag(sources, lv))
+            rows = [(k, name, n) for k, name, n in _v75_funnel(lv) if k == "world" or counts.get(k)]
+            sent = "four or five" if depth == "short" else "five or six"
+            marks = "\n".join(f"⟦{k}⟧ {name.upper() if k == 'world' else name}: {'two paragraphs' if n == 2 else 'one paragraph'} of {sent} sentences"
+                              + (", from the sources listed under THE WORLD: what the subject is, then how common or serious it is worldwide"
+                                 if k == "world" else f", from the sources listed under {name.upper()}") for k, name, n in rows)
+            cited_system = (
+                "You are writing the opening of CHAPTER ONE of a research proposal titled \"" + title + "\". Below is a list of real "
+                f"sources, each labelled with its exact {CS['name']} in-text citation, e.g. {CS['example']}. " + PROPOSAL_CITED_RULES +
+                "\n\nThe Background of the Study goes from the widest view to the narrowest, one level after another. Write each "
+                "level after its marker on a line of its own (the marker only, never a heading):\n" + marks +
+                "\nThe SOURCES are listed by the level their study was done at; each says where (Done in:). Say where each study was "
+                "done ('In Ethiopia, Tesfaye et al. (2020) found…', 'Across sub-Saharan Africa, …'); name a continent, a part of it or "
+                "the world only for a study that covers it. Give prevalence, rates and other figures exactly as the sources give them. "
+                "A source whose place is not stated may help the world's paragraphs say what the subject is, never a place's figure. "
+                "End the last level with what the sources show closest to the study's setting.\n"
+                + problem_rule + "\n\nTHE STUDY\n" + _prop.plan_block(plan) + "\n\nSOURCES:\n" + build_sources_block(sources, lv))
+            missing = _v75_missing(lv, counts)
+        else:
+            where = [x for x in ("the world", plan.get("continent"), plan.get("region"), plan.get("country"), "the study’s own setting") if x]
+            cited_system = (
+                "You are writing the opening of CHAPTER ONE of a research proposal titled \"" + title + "\". Below is a list of real "
+                f"sources, each labelled with its exact {CS['name']} in-text citation, e.g. {CS['example']}. " + PROPOSAL_CITED_RULES +
+                "\n\nWrite two sections, each after its marker on a line of its own:\n"
+                f"⟦background⟧ Background of the Study: {D['bg']} paragraphs of five or six sentences each, as a funnel from the widest "
+                "view to the narrowest: " + ", then ".join(where) + ". Use each source for the level its own study was done at "
+                "(its title or abstract says where); when no source speaks to a level, leave that level out. Start with what the "
+                "subject is and how common or serious it is; end with what the sources show closest to the study's setting. "
+                # 6.2 (the owner, 15 Nov 2026 12:46): prevalence and statistics, the world first (about two paragraphs), then down
+                "Give prevalence, rates and other figures exactly as the sources give them at each level: about two paragraphs "
+                "on the world first, then down to the place.\n"
+                + problem_rule + "\n\nTHE STUDY\n" + _prop.plan_block(plan) + "\n\nSOURCES:\n" + _prop_block(sources))
+            rows, missing = [], []
         jobs = {}
         with _futures.ThreadPoolExecutor(max_workers=3) as pool:
             jobs["cited"] = pool.submit(ask, cited_system, "Write the Background of the Study and the Problem Statement.", 5600, "proposal-ch1")
@@ -13493,9 +13771,22 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
                     got[name] = None
         if not got.get("cited"):
             raise ConversionError("Ramz couldn’t write the background just now. Please try again; nothing was taken.")
-        cs = _prop.split_marked(got["cited"], {"background", "problem"})
-        if not cs.get("background"):
-            cs = {"background": got["cited"], "problem": cs.get("problem", "")}
+        if funnel:
+            lk = [k for k, _n, _p in rows]
+            cs = _prop.split_marked(got["cited"], set(lk) | {"problem", "background"}, _v75_unheads(lv))
+            levels_text = [cs[k] for k in lk if cs.get(k)]
+            if levels_text:
+                cs["background"] = "\n\n".join(levels_text)
+            elif not cs.get("background"):
+                cs = {"background": re.split(r"⟦\s*problem\s*⟧", got["cited"])[0].strip(), "problem": cs.get("problem", "")}
+            skipped = [name for k, name, _n in rows if k != "world" and not cs.get(k)]
+            note["levels_missing"] = missing + [x for x in skipped if x not in missing]
+            logger.info(f"Proposal: the background went through {len(levels_text)} of {len(rows)} level(s) with papers"
+                        + (f"; none for {len(note['levels_missing'])} level(s)" if note["levels_missing"] else ""))
+        else:
+            cs = _prop.split_marked(got["cited"], {"background", "problem"})
+            if not cs.get("background"):
+                cs = {"background": got["cited"], "problem": cs.get("problem", "")}
         bg = {"number": "1.0", "heading": "Background of the Study", "level": 2, "text": cs.get("background", ""), "kind": "cited"}
         pr = {"number": "1.1", "heading": "Problem Statement", "level": 2, "text": cs.get("problem", ""), "kind": "cited"}
         cited_secs = [bg, pr]
@@ -13519,13 +13810,39 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
             outline2 = _prop.fallback_outline(plan)
         mine = _prop.share_themes(outline2, plan, key)
         first, last = key == "ch2-1", key == "ch2-%d" % D["ch2_parts"]
-        found, diag = _prop_find(find_raw, [(t["q"], False) for t in mine] or [(title, True)], 6 if len(mine) > 3 else 8)
-        sources, usable = _prop_sources(prev, found, style, pool_n, read_topic=(title or None) if strong else None)
+        # 7.5: each theme from the world down to the place: the theme anywhere and in the country, and the subject in the
+        # continent, its part and the place (searches side by side)
+        lv = _v75_levels(plan.get("setting") or "", plan.get("country") or "", plan.get("region") or "", plan.get("continent") or "")
+        funnel = _v75_on(lv) and bool(mine)
+        if funnel:
+            wide = _search_topic(_prop.wide_topic(plan)) or title
+            qs = []
+            for t in mine:
+                qs += [(t["q"], False)] + ([(f"{t['q']} {lv['country']}", False)] if lv.get("country") else [])
+            word = _v75_place_word(lv)
+            for extra_q in [f"{wide} {lv[k]}" for k in ("continent", "part") if lv.get(k)] + ([f"{wide} {word}"] if word else []):
+                if extra_q.lower() not in {q.lower() for q, _ in qs}:
+                    qs.append((extra_q, False))
+            found, diag = _prop_find(find_raw, qs, 5 if len(qs) > 8 else 6)
+        else:
+            found, diag = _prop_find(find_raw, [(t["q"], False) for t in mine] or [(title, True)], 6 if len(mine) > 3 else 8)
+        sources, usable = _prop_sources(prev, found, style, pool_n + (4 if funnel else 0), read_topic=(title or None) if strong else None)
         if not usable and not any(s.get("abstract") for s in sources):
             raise ConversionError("Ramz found no papers it can open for this part of the literature. Try again in a moment, "
                                   "or allow older papers. Nothing was taken.")
         P = D["theme_paras"]
         marks = "\n".join(f"⟦t{i + 1}⟧ {t['n']} {t['h']}" for i, t in enumerate(mine))
+        if funnel:
+            counts = _v75_counts(_v75_tag(sources, lv))
+            fun_rule = ("\nEach numbered section that reviews what studies found goes from the world down to the study's own place: "
+                        "a paragraph of three or four sentences for each level whose SOURCES speak to that theme, in this order: "
+                        + _v75_names(lv, counts).replace("two paragraphs", "one or two paragraphs") + ". The SOURCES are listed by the "
+                        "level their study was done at (Done in:); a level with no source on that theme is left out of that section, "
+                        "never filled with another level's studies. Say where each study was done ('In Nigeria, Okoro (2020) found…'); "
+                        "name a continent, a part of it or the world only for a study that covers it. A section that explains a "
+                        f"concept, a theory or a model needs no places: {P} paragraph{'s' if P > 1 else ''} of five or six sentences.")
+        else:
+            fun_rule = ""
         system = (
             "You are writing part of CHAPTER TWO (LITERATURE REVIEW) of a research proposal titled \"" + title + "\". Below is a list "
             f"of real sources, each labelled with its exact {CS['name']} in-text citation, e.g. {CS['example']}. " + PROPOSAL_CITED_RULES +
@@ -13533,15 +13850,15 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
             + (("⟦intro⟧ one paragraph of three or four sentences that says what this chapter reviews and names its themes in "
                 "order (" + "; ".join(t["h"] for t in outline2) + "). This one paragraph states nothing about the subject itself, "
                 "so it carries no citation.\n") if first else "")
-            + marks + f"\nEach numbered section: {P} paragraph{'s' if P > 1 else ''} of five or six sentences, reviewing what the "
-            "listed studies found on that theme: what was studied, where, among whom, and the result, comparing studies that "
-            "agree and those that differ. Keep to the theme; a study belongs where its findings fit. Where the studies give "
-            "prevalence, rates or other figures, report them exactly as given, from studies done worldwide down to those done "
-            "closest to the study's own setting."
+            + marks + (fun_rule if funnel else f"\nEach numbered section: {P} paragraph{'s' if P > 1 else ''} of five or six sentences") +
+            "\nIn every section, review what the listed studies found on that theme: what was studied, where, among whom, and the "
+            "result, comparing studies that agree and those that differ. Keep to the theme; a study belongs where its findings fit. "
+            "Where the studies give prevalence, rates or other figures, report them exactly as given, from studies done worldwide "
+            "down to those done closest to the study's own setting."
             + ("\n⟦summary⟧ Summary of the Literature: one paragraph of five or six sentences that draws together what the "
                "reviewed studies show, each sentence citing the sources it draws on. Do not claim a gap and do not state the "
                "study's aim: that is added separately." if last else "")
-            + "\n\nTHE STUDY\n" + _prop.plan_block(plan) + "\n\nSOURCES:\n" + _prop_block(sources))
+            + "\n\nTHE STUDY\n" + _prop.plan_block(plan) + "\n\nSOURCES:\n" + (build_sources_block(sources, lv) if funnel else _prop_block(sources)))
         raw = ask(system, "Write the sections.", 6000, "proposal-" + key)
         want = {"intro", "summary"} | {f"t{i + 1}" for i in range(len(mine))}
         got = _prop.split_marked(raw, want, {f"t{i + 1}": [t["h"]] for i, t in enumerate(mine)})   # 6.7: its heading, once
@@ -13577,10 +13894,17 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
                     got[name] = None
         if not got.get("ch3"):
             raise ConversionError("Ramz couldn’t write the methodology just now. Please try again; nothing was taken.")
-        want3 = [k for k, _, _ in _prop.CH3_HEADS if k != "sample"]
+        heads3 = _prop.ch3_heads(plan)              # 7.5: the sections this kind of study is judged by
+        want3 = [k for k, _, _ in heads3 if k != "sample"]
         ms = plan_part(got["ch3"], _prop.ch3_prompt(plan, sample), want3, "proposal-ch3")
         if not all(ms.get(k) for k in want3):
             raise ConversionError("Ramz couldn’t finish the methodology just now. Please try again; nothing was taken.")
+        try:                                  # 7.5: nothing of another kind of study's methods (no alpha in interviews)
+            ms, gone_kind = _prop.keep_kind(plan, ms)
+            if gone_kind:
+                logger.info(f"Proposal: {gone_kind} sentence(s) of chapter three spoke of another kind of study's methods, and went")
+        except Exception as e:
+            logger.error(f"Proposal: chapter three's methods weren't held to the design ({_why(e)})")
         try:                                  # 6.6, round 116: no exclusion criterion that only turns an inclusion criterion round
             ms["criteria"] = _prop.mirror_exclusions(ms.get("criteria", ""))
         except Exception as e:
@@ -13635,7 +13959,7 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
             logger.info(f"Proposal: the ethics section lacked {egaps + bgaps}" + (" (children take part)" if egaps else "") + "; "
                         + ("written again with them" if not (e2 or b2) else f"still without {e2 + b2}"))
         sections.append({"number": "", "heading": "CHAPTER THREE: METHODOLOGY", "level": 1, "text": "", "kind": "chapter"})
-        for k, num, head in _prop.CH3_HEADS:
+        for k, num, head in heads3:
             if k == "sample":
                 sections.append({"number": num, "heading": head, "level": 2, "text": _prop.sample_text(sample), "kind": "sample"})
             else:       # 6.6, round 13: the method is a plan ("will be collected"); the setting's history stays past
@@ -13775,9 +14099,256 @@ def _res_written(make_prompt, tables, feature, strong, house, deadline, counts=F
     return None
 
 
+def _q75_sub(theme, sub, n_total, title, strong, house, deadline):
+    """A sub-theme's paragraph: the writer's words with the quotations put in by code; asked once more with what was wrong;
+    the code's own paragraph when neither stands."""
+    system, user = _q75.sub_prompt(theme, sub, n_total, title)
+    why = None
+    for attempt in (1, 2):
+        room = deadline - time.time()
+        if room < 12:
+            break
+        try:
+            raw = str(call_claude(system_prompt=system + house, user_message=user if not why else user + "\n\nYOUR LAST ANSWER WAS NOT TAKEN: "
+                                  + "; ".join(why) + ". Write it again, keeping every rule.", max_tokens=600, use_search=False,
+                                  timeout=min(45, max(10, room - 4)), feature="qual-sub", model=ANTHROPIC_MODEL_STRONG if strong else None,
+                                  no_think=strong) or "").strip()
+        except Exception as e:
+            logger.warning(f"Results (qualitative): a sub-theme's paragraph didn't come ({_why(e)})")
+            break
+        text, why = _q75.fill(raw, sub, n_total)
+        if text:
+            return text, True
+        logger.info(f"Results (qualitative): a sub-theme's paragraph, try {attempt}: not taken ({'; '.join(w[:40] for w in why[:2])})")
+    return _q75.plain(sub, n_total), False
+
+
+def _q75_themes(plan, people, strong, house, deadline):
+    """The themes of a qualitative study, every quotation found word for word in its participant's own words: (themes,
+    report). Asked once more, with what went wrong, when most quotations didn't stand."""
+    system, user = _q75.coding_prompt(plan, people)
+    themes, rep, extra = [], {"quotes": 0, "kept": 0, "gone": []}, ""
+    for attempt in (1, 2):
+        room = deadline - time.time()
+        if room < 25:
+            break
+        try:
+            raw = str(call_claude(system_prompt=system + house, user_message=user + extra, max_tokens=7000, use_search=False,
+                                  timeout=min(110, max(20, room - 8)), feature="qual-themes", model=ANTHROPIC_MODEL_STRONG if strong else None,
+                                  no_think=strong) or "")
+        except Exception as e:
+            logger.warning(f"Results (qualitative): the themes didn't come ({_why(e)})")
+            break
+        got, r = _q75.verify(raw, people, len(plan["objectives"]))
+        if len(got) >= len(themes):
+            themes, rep = got, r
+        logger.info(f"Results (qualitative): try {attempt}: {len(got)} theme(s), {r['kept']} of {r['quotes']} quotation(s) word for word")
+        if themes and rep["kept"] * 2 >= rep["quotes"]:
+            break
+        extra = ("\n\nIN YOUR LAST ANSWER most quotations were not word for word in the participant's own lines (" + "; ".join(r["gone"][:4]) +
+                 "). Copy every quotation exactly as the participant said it, from that participant's own lines only.")
+    return themes, rep
+
+
+def _qual_write(data, spec, style, cite_plan, CS, find_raw, note, started, free_part=False):
+    """7.5: one part of a qualitative study's results: chapter four (the themes and sub-themes of each objective, in the
+    participants' own words) or chapter five (the discussion beside cited studies, the conclusion, the recommendations)."""
+    plan, key, people = spec["plan"], spec["part"], spec["people"]
+    keys = [p["key"] for p in _res70.PARTS]
+    idx = keys.index(key)
+    nxt = _res70.PARTS[idx + 1] if idx + 1 < len(_res70.PARTS) else None
+    title, objs, n_total = plan["title"], plan["objectives"], len(people)
+    strong, house = _special(request.current_user), _house_style()
+    deadline = started + RESULTS_SECONDS
+    n4 = plan["chapter"] or 4
+    sections, sources, cited, given, extras = [], [], set(), {}, {}
+    ordinal = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth")
+    if key == "ch4":
+        themes, rep = _q75_themes(plan, people, strong, house, started + 115)
+        if not themes:
+            raise ConversionError("Ramz found no theme that the participants’ own words support in these transcripts. Check that each "
+                                  "participant’s answers are labelled (for example “P1:”) and try again. Nothing was taken.")
+        if free_part:                                  # Free writes the beginning: the first objective's themes
+            first_o = themes[0]["objective"]
+            themes, rest = [t for t in themes if t["objective"] == first_o], [t for t in themes if t["objective"] != first_o]
+            extras["free_rest"] = ["Theme: " + t["theme"] for t in rest] + ([nxt["label"]] if nxt else [])
+        jobs, texts, written = {}, {}, 0
+        with _futures.ThreadPoolExecutor(max_workers=6) as pool:
+            for ti, t in enumerate(themes):
+                for si, sub in enumerate(t["subthemes"]):
+                    jobs[(ti, si)] = pool.submit(_q75_sub, t, sub, n_total, title, strong, house, deadline)
+            for k_, job in jobs.items():
+                try:
+                    texts[k_], ok = job.result(timeout=max(5, deadline - time.time()))
+                    written += 1 if ok else 0
+                except Exception:
+                    ti, si = k_
+                    texts[k_] = _q75.plain(themes[ti]["subthemes"][si], n_total)
+        logger.info(f"Results (qualitative): {len(themes)} theme(s), {len(texts)} sub-theme(s), {written} in the writer's words")
+        year = plan["year"]
+        grid = {"head": ["Objective", "Theme", "Sub-themes", "Participants (n)"], "wide": True,
+                "rows": [{"kind": "row", "cells": [r["objective"], r["theme"], r["subthemes"], str(r["n"])]} for r in _q75.table(themes, objs)],
+                "no": "%d.1" % n4, "caption": "Table %d.1: Themes and sub-themes of the study (N=%d)" % (n4, n_total),
+                "source": "SOURCE: Field Data (%d)" % year if year else "SOURCE: Field Data"}
+        who = plan["who"] or "participants"
+        codes = [p_["code"] for p_ in people]
+        # the codes as they are (the person's own where the transcripts gave them: P2, P5, P9…), else "P1 to Pn"
+        code_words = ("P1 to P%d" % n_total if codes == ["P%d" % (i + 1) for i in range(n_total)] else
+                      _an70._join(codes) if n_total <= 8 else "%s to %s, as in the transcripts" % (codes[0], codes[-1]))
+        intro = ("This chapter presents the findings from the interviews with %s %s%s. The findings are organised under the study’s "
+                 "objectives, each with its themes and sub-themes, and supported by the participants’ own words. To keep their identity "
+                 "confidential, each participant is identified by a code (%s). Table %d.1 summarises the themes and sub-themes."
+                 % (_q75._word(n_total).lower() if n_total <= 12 else str(n_total), who, (" in " + plan["place"]) if plan["place"] else "", code_words, n4))
+        sections.append({"number": "", "heading": "CHAPTER %s: RESULTS" % _prop_words_no(n4), "level": 1, "text": "", "kind": "chapter"})
+        sections.append({"number": "%d.0" % n4, "heading": "Introduction", "level": 2, "kind": "results", "text": intro, "blocks": [{"p": intro, "table": grid}]})
+        for ti, t in enumerate(themes):
+            o = t["objective"]
+            obj = objs[o - 1] if 0 < o <= len(objs) else ""
+            lead = ("This theme relates to the %s objective of the study, %s. It is made up of %s sub-theme%s: %s."
+                    % (ordinal[o - 1] if o <= len(ordinal) else "next", (obj[:1].lower() + obj[1:]).rstrip(".") if obj else "",
+                       _q75._word(len(t["subthemes"])).lower(), "" if len(t["subthemes"]) == 1 else "s",
+                       _an70._join([x["name"].lower() for x in t["subthemes"]])))
+            sections.append({"number": "%d.%d" % (n4, ti + 1), "heading": "Theme %d: %s" % (ti + 1, t["theme"]), "level": 2, "kind": "plan", "text": lead})
+            for si, sub in enumerate(t["subthemes"]):
+                sections.append({"number": "%d.%d.%d" % (n4, ti + 1, si + 1), "heading": "Sub-theme %d.%d: %s" % (ti + 1, si + 1, sub["name"]),
+                                 "level": 3, "kind": "plan", "text": texts[(ti, si)]})
+        summary = " ".join("Under the %s objective, %s." % (ordinal[o - 1] if o <= len(ordinal) else "next",
+                                                           _an70._join(["the theme “%s” (%d of %d participants)" % (t["theme"], t["n"], n_total)
+                                                                        for t in themes if t["objective"] == o]))
+                           for o in sorted({t["objective"] for t in themes}))
+        sections.append({"number": "%d.%d" % (n4, len(themes) + 1), "heading": "Summary of the Findings", "level": 2, "kind": "plan", "text": summary})
+        extras["qual"] = {"themes": themes, "n": n_total}
+        gone = rep["quotes"] - rep["kept"]
+        note["text"] = ("Every quotation in this chapter was found word for word in its own participant’s answers"
+                        + (f"; {gone} that weren’t were left out" if gone > 0 else "") + ". How many participants each theme rests on was "
+                        "counted from those quotations, not written by Ramz. Read the chapter against your transcripts before you hand it in.")
+        result = {"type": "result", "sections": sections, "references": [], "references_all": True, "references_title": CS["heading"],
+                  "source_note": note["text"], "style": style, "title": title, "truncated": bool(nxt), "evidence": [],
+                  "results": {"part": key, "index": idx, "of": len(_res70.PARTS), "label": _res70.PARTS[idx]["label"], "next": nxt,
+                              "parts": _res70.PARTS, "n": n_total, "tables": 1, "extras": extras or None}}
+        return restyle_result(result, [], set(), cite_plan, {}, language=None, made_in=style)
+
+    # ---- chapter five: the discussion of each objective's themes beside cited studies, the conclusion, the recommendations
+    themes, _rep = _q75.recheck(spec["themes"], people, len(objs))
+    if not themes:
+        raise ConversionError("Chapter four’s themes no longer stand on these transcripts. Write chapter four again first. Nothing was taken.")
+    n5 = n4 + 1
+    prev, given = _prop_prev(data.get("previous_refs"), cite_plan)
+    by_o = {}
+    for t in themes:
+        by_o.setdefault(t["objective"], []).append(t)
+    obj_secs = [{"no": str(o), "objective": o, "title": _an70.section_title(objs[o - 1]) if 0 < o <= len(objs) else "Objective %d" % o,
+                 "find": "This study found " + _an70._join(["that participants described %s (%d of %d participants: %s)"
+                                                             % (t["theme"].lower(), t["n"], n_total, _an70._join([x["name"].lower() for x in t["subthemes"]]))
+                                                             for t in ts]) + "."} for o, ts in sorted(by_o.items())]
+    queries = [(title, True)] + [(objs[sec["objective"] - 1], False) for sec in obj_secs[:5] if 0 < sec["objective"] <= len(objs)]
+    found, diag = _prop_find(find_raw, queries, 6 if len(queries) > 3 else 8)
+    sources, usable = _prop_sources(prev, found, style, PROPOSAL_POOL["standard"], read_topic=(title or None) if strong else None)
+    lit, means = {}, {}
+    if usable or any(x.get("abstract") for x in sources):
+        marks = "\n".join("⟦d%d⟧ %s\n⟦m%d⟧" % (i + 1, sec["title"], i + 1) for i, sec in enumerate(obj_secs))
+        system = ("You are writing the DISCUSSION (section %d.1) of a qualitative research project report titled \"%s\". Below is a list of "
+                  "real sources, each labelled with its exact %s in-text citation, e.g. %s. " % (n5, title, CS["name"], CS["example"])
+                  + PROPOSAL_CITED_RULES + "\n\n" + _res70.discussion_rules(CS["name"], CS["example"]) +
+                  "\n\nWrite two things for each part, each after its marker on a line of its own (write the marker only, never the heading):\n"
+                  + marks + "\nAfter ⟦d…⟧: the cited sentences for that part, setting the study's themes beside what other studies found. "
+                  "After ⟦m…⟧: ONE sentence, with no citation and no figure, on what this finding MAY mean for the people or the place of the "
+                  "study, worded as a possibility (may, might, could, suggests), never as a fact.\n\nTHE STUDY'S OWN FINDINGS (already "
+                  "written; do not repeat them, and quote no participant)\n" + "\n".join("%d. %s: %s" % (i + 1, sec["title"], sec["find"]) for i, sec in enumerate(obj_secs))
+                  + "\n\nSOURCES:\n" + _prop_block(sources))
+        try:
+            raw = _write_more(str(call_claude(system_prompt=system + house, user_message="Write the parts.", max_tokens=3600, use_search=False,
+                                              timeout=max(20, min(95, started + 120 - time.time())), feature="qual-discussion",
+                                              model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong) or "").strip())[0]
+        except Exception as e:
+            logger.warning(f"Results (qualitative): the discussion's cited sentences didn't come ({_why(e)})")
+            raw = ""
+        want = {"d%d" % (i + 1) for i in range(len(obj_secs))} | {"m%d" % (i + 1) for i in range(len(obj_secs))}
+        got = _prop.split_marked(raw, want, {"d%d" % (i + 1): [sec["title"]] for i, sec in enumerate(obj_secs)}) if raw else {}
+        cited_secs = []
+        for i, sec in enumerate(obj_secs):
+            t = str(got.get("d%d" % (i + 1)) or "").strip()
+            if t and not re.fullmatch(r"\(?\s*none\s*\)?\.?", t, re.I):
+                cited_secs.append({"no": sec["no"], "text": t})
+            m = _res70.meaning_ok(got.get("m%d" % (i + 1)))
+            if m:
+                means[sec["no"]] = m
+        if cited_secs:
+            for c in cited_secs:
+                c["text"], k = keep_known_citations(c["text"], sources, style)
+                cited |= k
+            cited = _c34_write_sections(cited_secs, sources, style, "The discussion of a qualitative research project report titled " + title
+                                        + ": its themes beside published studies", note, started, budget=RESULTS_SECONDS)
+            for c in cited_secs:
+                if c["text"] and not c["text"].startswith("(No sentence here"):
+                    lit[c["no"]] = c["text"].strip()
+            if cite_plan and cite_plan["marks"]:
+                for no in list(lit):
+                    lit[no] = _strip_invented(lit[no])
+    # the conclusion: the code's own sentences on what each objective found (a conclusion adds nothing new)
+    concl = ("This study set out " + ((plan["aim"][:1].lower() + plan["aim"][1:]).rstrip(".") if plan["aim"] else "to answer its objectives") + ". "
+             + " ".join(sec["find"] for sec in obj_secs))
+    rsys = ("You write the RECOMMENDATIONS of a qualitative research project titled \"%s\"%s, from its findings below only. Three groups, "
+            "each after its marker on a line of its own: ⟦institution⟧ for %s, ⟦people⟧ for %s, ⟦research⟧ for future research. Two to four "
+            "numbered recommendations in each, each one sentence that follows from a finding and says who should do what. No figure, "
+            "no citation, no quotation, nothing the findings do not support."
+            % (title, (" among " + plan["who"]) if plan["who"] else "", plan["place"] or "the institution", plan["who"] or "the participants"))
+    try:
+        recs_raw = str(call_claude(system_prompt=rsys + house, user_message="THE FINDINGS\n" + "\n".join("- " + sec["find"] for sec in obj_secs),
+                                   max_tokens=900, use_search=False, timeout=max(15, min(60, deadline - time.time())), feature="qual-recs",
+                                   model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong) or "")
+    except Exception as e:
+        logger.warning(f"Results (qualitative): the recommendations didn't come ({_why(e)})")
+        recs_raw = ""
+    recs_got = _res70.recommendations_parse(recs_raw)
+    if sum(len(v) for v in recs_got.values()) < 3:
+        raise ConversionError("Ramz couldn’t finish the recommendations just now. Please try again; nothing was taken.")
+    sections.append({"number": "", "heading": "CHAPTER %s: DISCUSSION, CONCLUSION AND RECOMMENDATIONS" % _prop_words_no(n5), "level": 1, "text": "", "kind": "chapter"})
+    sections.append({"number": "%d.0" % n5, "heading": "Introduction", "level": 2, "kind": "plan",
+                     "text": "This chapter discusses the themes of the study in relation to existing literature, draws conclusions from the "
+                             "findings, and presents recommendations arising from the study."})
+    sections.append({"number": "%d.1" % n5, "heading": "Discussion", "level": 2, "kind": "chapter", "text": ""})
+    bare = []
+    for i, sec in enumerate(obj_secs):
+        if not lit.get(sec["no"]):
+            bare.append(sec["title"])
+        sections.append({"number": "%d.1.%d" % (n5, i + 1), "heading": sec["title"], "level": 3, "kind": "discussion",
+                         "text": " ".join(x for x in (sec["find"], lit.get(sec["no"]), means.get(sec["no"])) if x),
+                         "own": sec["find"], "meaning": means.get(sec["no"]) or ""})
+    sections.append({"number": "%d.2" % n5, "heading": "Conclusion", "level": 2, "kind": "plan", "text": concl})
+    sections.append({"number": "%d.3" % n5, "heading": "Recommendations", "level": 2, "kind": "chapter", "text": ""})
+    k = 0
+    for rk, head in (("institution", "Recommendations for " + (plan["place"] or "the Institution")),
+                     ("people", "Recommendations for " + (_an70.title_case(plan["who"]) if plan["who"] else "the Participants")),
+                     ("research", "Recommendations for Future Research")):
+        if recs_got[rk]:
+            k += 1
+            sections.append({"number": "%d.3.%d" % (n5, k), "heading": head, "level": 3, "kind": "list", "list": recs_got[rk],
+                             "text": "\n".join("%d. %s" % (j + 1, x) for j, x in enumerate(recs_got[rk]))})
+    said = []
+    if lit:
+        said.append("Each sentence about another study was checked against that study’s own words; your themes are those chapter four found.")
+    if bare:
+        said.append("No paper found here speaks to " + _an70._join(["“%s”" % b for b in bare[:4]]) + ": set "
+                    + ("it" if len(bare) == 1 else "them") + " beside the studies of your own literature review.")
+    if means:
+        said.append("The last sentence of a discussion part is a reading Ramz suggests (“may”, “could”): make it yours or take it out.")
+    note["text"] = " ".join(x for x in [note.get("text") or ""] + said if x).strip()
+    cited |= set(range(len(prev)))
+    out_secs = [s_ for s_ in sections if s_["kind"] in ("chapter", "results", "list") or s_.get("text")]
+    result = {"type": "result", "sections": out_secs, "references": build_references_list(sources, cited) if sources else [],
+              "references_all": True, "references_title": CS["heading"], "source_note": note.get("text") or "", "style": style, "title": title,
+              "truncated": bool(nxt), "evidence": note.get("evidence") or [],
+              "results": {"part": key, "index": idx, "of": len(_res70.PARTS), "label": _res70.PARTS[idx]["label"], "next": nxt, "parts": _res70.PARTS,
+                          "n": n_total, "tables": 1, "extras": extras or None}}
+    return restyle_result(result, sources, cited, cite_plan, given, language=None, made_in=style)
+
+
 def _results_write(data, spec, style, cite_plan, CS, find_raw, note, started, free_part=False):
     """One part of a results work (results70.PARTS). Returns the reply as a dict, restyled; raises ConversionError when the
     part can't be written honestly."""
+    if spec.get("kind") == "qual":                 # 7.5: a qualitative study's themes, from its transcripts
+        return _qual_write(data, spec, style, cite_plan, CS, find_raw, note, started, free_part)
     plan = spec["plan"]
     key = spec["part"]
     keys = [p["key"] for p in _res70.PARTS]
@@ -14233,10 +14804,21 @@ def write_endpoint():
         return found, diag
 
     def _figures_more(text, have):
-        """6.2: papers that give the figures, the world's and the place's (two more searches side by side), not already found."""
+        """6.2: papers that give the figures, the world's and the place's (two more searches side by side), not already found.
+        7.5: with a research setting, one search for each level (the world, the continent, its part, the country, the place)."""
         qs = [text + " prevalence worldwide"]
+        cap = WRITE_FIGURE_PAPERS
         try:
-            if write_place and write_place.lower() not in text.lower():
+            if write_lv is not None:
+                low = text.lower()
+                for k in ("continent", "part", "country"):
+                    if write_lv.get(k) and write_lv[k].lower() not in low:
+                        qs.append(text + " " + write_lv[k])
+                word = _v75_place_word(write_lv)
+                if word and word.lower() not in low:
+                    qs.append(text + " " + word)
+                cap = V75_FIGURE_PAPERS
+            elif write_place and write_place.lower() not in text.lower():
                 qs.append(text + " " + write_place)
         except NameError:
             pass
@@ -14249,12 +14831,17 @@ def write_endpoint():
                 return [p for p in ps if (p.get("kind") or "article") in kinds]
             except Exception:
                 return []
-        with _futures.ThreadPoolExecutor(max_workers=2) as pool:
-            for ps in pool.map(one, qs):
-                for p in ps:
+        with _futures.ThreadPoolExecutor(max_workers=min(6, len(qs))) as pool:
+            lists = list(pool.map(one, qs))
+        k = 0                                   # in turn, so every level's search is represented when the list is cut
+        while any(k < len(ps) for ps in lists) and len(got) < cap:
+            for ps in lists:
+                if k < len(ps):
+                    p = ps[k]
                     if p.get("url") and p["url"] not in have and p["url"] not in {x.get("url") for x in got}:
                         got.append(p)
-        return got[:WRITE_FIGURE_PAPERS]
+            k += 1
+        return got[:cap]
 
     def _find_raw(text, n=None, topic=True, figures=False):
         """The same papers before they are given their citations (5.4: a proposal joins several searches into one list)."""
@@ -14310,7 +14897,13 @@ def write_endpoint():
     extra += WRITE_STRENGTH_RULE        # 6.5: no sentence says more than its sources do
     _focus = re.search(r"Focus on:\s*([^\n.]{2,80})", reqs or "")
     write_place = _focus.group(1).strip() if _focus else ""
-    extra += write_figures_rule(write_place)          # 6.2: prevalence and figures, from the world to the place
+    # 7.5: the research setting, level by level (the world, the continent, its part, the country, the place)
+    write_lv = _v75_levels(write_place) if write_place else None
+    if write_lv is not None and _v75_on(write_lv):
+        extra += v75_rule(write_lv)
+    else:
+        write_lv = None
+        extra += write_figures_rule(write_place)      # 6.2: prevalence and figures, from the world to the place
     kinds_more = re.sub(r"\s+", " ", str(data.get("kinds_more") or "")).strip()[:200]
     if kinds_more:
         extra += ("\n\nTHE PERSON ALSO ASKED FOR THESE KINDS OF SOURCES: " + kinds_more + ". Use any of the listed sources that are of "
@@ -14432,7 +15025,9 @@ def write_endpoint():
                     fresh.append(c)
                 cont_sources = prev + fresh
             if cont_sources:
-                cont_sources_block = build_sources_block(cont_sources)
+                if write_lv is not None:
+                    _v75_tag(cont_sources, write_lv)
+                cont_sources_block = build_sources_block(cont_sources, write_lv)
                 cont_system_prompt = (
                     f"{ROLE_DESCRIPTION} You are continuing your own previous response, which "
                     "was cut off partway through. Below is a list of real sources for this "
@@ -14590,7 +15185,10 @@ def write_endpoint():
             sources, search_diag = _find(search_query, figures=True)
 
             if sources:
-                sources_block = build_sources_block(sources)
+                if write_lv is not None:
+                    _v75_tag(sources, write_lv)
+                    _v75_note(note, write_lv, sources)
+                sources_block = build_sources_block(sources, write_lv)
                 system_prompt = (
                     f"{role_with_memory} {THINKING_INSTRUCTION} {MEMORY_INSTRUCTION} {CLARIFY_INSTRUCTION} You're in an ongoing "
                     "conversation with the student — below is the conversation so far, then "
@@ -14627,7 +15225,10 @@ def write_endpoint():
             sources, search_diag2 = _find(topic, figures=True)
 
             if sources:
-                sources_block = build_sources_block(sources)
+                if write_lv is not None:
+                    _v75_tag(sources, write_lv)
+                    _v75_note(note, write_lv, sources)
+                sources_block = build_sources_block(sources, write_lv)
                 system_prompt = (
                     f"{role_with_memory} {THINKING_INSTRUCTION} {MEMORY_INSTRUCTION} {CLARIFY_INSTRUCTION} Below is a list of real "
                     f"sources found for this exact topic, each labeled with its exact {CS['name']} "
@@ -17447,6 +18048,12 @@ def brief_plan():
            "country": stated["country"] or got["country"], "region": stated["region"] or got["region"], "continent": stated["continent"] or got["continent"]}
     if n and not stated["specific"]:
         out["specific"] = out["specific"][:n]
+    # 7.5: the country, the part of the continent and the continent from the same table the writing uses (the AI's guess
+    # of "a region" could be "sub-Saharan Africa" for one study and "West Africa" for the next); a country it doesn't know
+    # stays as the person or the AI gave it
+    lv = _v75_levels(place or "", out["country"] or "", out["region"] or "", out["continent"] or "")
+    if lv.get("known"):
+        out["country"], out["region"], out["continent"] = lv["country"], lv["part"], lv["continent"]
     if len(out["specific"]) < _prop.MIN_OBJECTIVES or not out["general"]:
         return jsonify({"error": "Ramz couldn’t suggest a plan just now. Please try again, or type your objectives yourself."}), 502
     # a question for each objective: RamzAI's when they came one for one, else a plain rewording of the objective
@@ -17587,6 +18194,331 @@ def analysis_read():
         where = {v["id"]: 0 for v in vars_}
     return jsonify({"name": name, "n": n, "vars": vars_, "cross": cross, "sections": where, "problems": problems[:20],
                     "left": [{"label": lab, "why": ANALYSIS_WHY.get(why, why)} for lab, why in left][:60]})
+
+
+# ---------------------------------------------------------------- 7.5: survey links
+# The owner, 3 Dec 2026 01:17, 01:21 and 01:29 (server/survey75.py). The person's own routes (signed in): make a survey,
+# see it, open or close it, delete it, download its answers, read them into Results and discussion. The participants'
+# routes (no account): the form, and an answer. "Each phone can answer multiple times" (01:29): a phone may send the form
+# again and again at the link (the next person on a shared phone, or someone filling it for others); each answer is kept
+# once even when its phone sends it twice (its client_id), and keeps the time it came in, so repeats can be seen. A phone
+# collecting with the survey's key (the app's "Collect on this phone", which works with no internet) sends its answers
+# in batches. Nothing a participant answers is written to the logs.
+SURVEY_LINK_LIMIT = "240 per minute;6000 per hour"     # a whole class answering behind one school address
+
+
+def _sv_row(sid, uid=None):
+    if not re.fullmatch(r"[0-9a-f]{32}", sid or ""):
+        return None
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            if uid is None:
+                cur.execute("SELECT * FROM surveys WHERE id = %s", (sid,))
+            else:
+                cur.execute("SELECT * FROM surveys WHERE id = %s AND user_id = %s", (sid, uid))
+            return cur.fetchone()
+    finally:
+        conn.close()
+
+
+def _sv_public(row):
+    f = row["form"] if isinstance(row["form"], dict) else json.loads(row["form"])
+    return {"title": f["title"], "intro": f.get("intro") or "", "consent": f.get("consent") or "", "sections": f["sections"], "open": bool(row["open"]),
+            "full": int(row["answers"] or 0) >= _sv75.MAX_ANSWERS, "scales": _sv75.SCALES}
+
+
+def _sv_mine(row):
+    return {"id": row["id"], "title": (row["form"] or {}).get("title") if isinstance(row["form"], dict) else "", "open": bool(row["open"]),
+            "answers": int(row["answers"] or 0), "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
+            "closed_at": row["closed_at"].isoformat() if row.get("closed_at") else None}
+
+
+@app.route("/api/surveys", methods=["GET", "POST", "OPTIONS"])
+@limiter.limit(LIGHT_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+def surveys_endpoint():
+    user = request.current_user
+    if request.method == "GET":
+        conn = get_db()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM surveys WHERE user_id = %s ORDER BY created_at DESC LIMIT 60", (user["id"],))
+                rows = cur.fetchall()
+        finally:
+            conn.close()
+        return jsonify({"surveys": [_sv_mine(r) for r in rows]})
+    data = request.get_json(silent=True) or {}
+    try:
+        if isinstance(data.get("instrument"), dict):
+            form = _sv75.from_instrument(data["instrument"], str(data.get("title") or ""))
+            extra = data.get("form") if isinstance(data.get("form"), dict) else {}
+            form["consent"] = _sv75._line(extra.get("consent"), 2400) or form.get("consent", "")
+            if extra.get("intro"):
+                form["intro"] = _sv75._line(extra.get("intro"), 1200)
+        else:
+            form = _sv75.clean_form(data.get("form"))
+    except _sv75.SurveyError as e:
+        return jsonify({"error": str(e)}), 422
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT count(*) AS n FROM surveys WHERE user_id = %s AND open", (user["id"],))
+            if int(cur.fetchone()["n"] or 0) >= _sv75.MAX_OPEN:
+                return jsonify({"error": f"You have {_sv75.MAX_OPEN} surveys open. Close one you have finished with first."}), 409
+            sid, key = _sv75.token(), _sv75.token()
+            cur.execute("INSERT INTO surveys (id, user_id, form, collect_key) VALUES (%s, %s, %s, %s) RETURNING *",
+                        (sid, user["id"], json.dumps(form), key))
+            row = cur.fetchone()
+        conn.commit()
+    finally:
+        conn.close()
+    logger.info(f"Surveys: one made ({sum(1 for _q in _sv75.questions(form))} questions)")
+    return jsonify(dict(_sv_mine(row), form=form, key=key, path=f"/s/{sid}")), 201
+
+
+@app.route("/api/surveys/<sid>", methods=["GET", "DELETE", "OPTIONS"])
+@limiter.limit(LIGHT_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+def survey_one_endpoint(sid):
+    user = request.current_user
+    row = _sv_row(sid, user["id"])
+    if not row:
+        return jsonify({"error": "That survey isn’t yours, or it was deleted."}), 404
+    if request.method == "DELETE":
+        conn = get_db()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM surveys WHERE id = %s AND user_id = %s", (sid, user["id"]))
+            conn.commit()
+        finally:
+            conn.close()
+        logger.info("Surveys: one deleted, with its answers")
+        return jsonify({"ok": True})
+    return jsonify(dict(_sv_mine(row), form=row["form"], key=row["collect_key"], path=f"/s/{sid}"))
+
+
+@app.route("/api/surveys/<sid>/open", methods=["POST", "OPTIONS"])
+@limiter.limit(LIGHT_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+def survey_open_endpoint(sid):
+    user = request.current_user
+    want = bool((request.get_json(silent=True) or {}).get("open"))
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE surveys SET open = %s, closed_at = CASE WHEN %s THEN NULL ELSE now() END WHERE id = %s AND user_id = %s RETURNING *",
+                        (want, want, sid, user["id"]))
+            row = cur.fetchone()
+        conn.commit()
+    finally:
+        conn.close()
+    if not row:
+        return jsonify({"error": "That survey isn’t yours, or it was deleted."}), 404
+    return jsonify(_sv_mine(row))
+
+
+@app.route("/api/surveys/<sid>/read", methods=["POST", "OPTIONS"])
+@limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+def survey_read_endpoint(sid):
+    """the answers as Results and discussion reads a file of answers (the same counting, the same questions left out)"""
+    user = request.current_user
+    row = _sv_row(sid, user["id"])
+    if not row:
+        return jsonify({"error": "That survey isn’t yours, or it was deleted."}), 404
+    data = request.get_json(silent=True) or {}
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT body FROM survey_answers WHERE survey_id = %s ORDER BY id", (sid,))
+            answers = [r["body"] if isinstance(r["body"], dict) else json.loads(r["body"]) for r in cur.fetchall()]
+    finally:
+        conn.close()
+    if not answers:
+        return jsonify({"error": "No one has answered yet. Share the link, or collect answers on this phone."}), 422
+    try:
+        heads, rows = _sv75.table(row["form"], answers)
+        vars_, left, cross = _an70.variables(heads, rows)
+    except _an70.DataError as e:
+        return jsonify({"error": str(e)}), 422
+    objectives = [re.sub(r"\s+", " ", str(o)).strip()[:400] for o in (data.get("objectives") if isinstance(data.get("objectives"), list) else []) if str(o).strip()][:8]
+    try:
+        where = _an70.suggest_sections(vars_, objectives)
+    except Exception:
+        where = {v["id"]: 0 for v in vars_}
+    return jsonify({"name": (row["form"] or {}).get("title", "Survey")[:120], "n": len(rows), "vars": vars_, "cross": cross, "sections": where, "problems": [],
+                    "left": [{"label": lab, "why": ANALYSIS_WHY.get(why, why)} for lab, why in left][:60], "survey": sid})
+
+
+def _sv_cell(v):
+    """a cell of the CSV: a participant's words never start a spreadsheet formula (=, +, -, @, a tab or a return first)"""
+    v = str(v)
+    return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") and not re.fullmatch(r"-?\d+(?:\.\d+)?", v) else v
+
+
+@app.route("/api/surveys/<sid>/answers.csv", methods=["GET", "OPTIONS"])
+@limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+def survey_csv_endpoint(sid):
+    """every answer as a spreadsheet (one row a participant, one column a question, the order they came in): the person's
+    own data, to keep, to read the written answers, or to open in SPSS or Excel"""
+    user = request.current_user
+    row = _sv_row(sid, user["id"])
+    if not row:
+        return jsonify({"error": "That survey isn’t yours, or it was deleted."}), 404
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT body, created_at, via FROM survey_answers WHERE survey_id = %s ORDER BY id", (sid,))
+            got = cur.fetchall()
+    finally:
+        conn.close()
+    answers = [r["body"] if isinstance(r["body"], dict) else json.loads(r["body"]) for r in got]
+    heads, rows = _sv75.table(row["form"], answers)
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["No.", "Sent (UTC)", "Taken"] + [_sv_cell(h) for h in heads])
+    for k, (r, g) in enumerate(zip(rows, got), 1):
+        when = g["created_at"].astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M") if g.get("created_at") else ""
+        w.writerow([k, when, "on a collecting phone" if g.get("via") == "phone" else "at the link"] + [_sv_cell(c) for c in r])
+    name = safe_download_name(re.sub(r"[^\w\- ]+", "", str((row["form"] or {}).get("title") or "Survey"))[:60].strip().replace(" ", "_") or "Survey") + "_answers.csv"
+    resp = Response("\ufeff" + buf.getvalue(), mimetype="text/csv")
+    resp.headers["Content-Disposition"] = f'attachment; filename="{name}"'
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/api/s/<sid>", methods=["GET", "OPTIONS"])
+@limiter.limit(SURVEY_LINK_LIMIT)
+def survey_public_endpoint(sid):
+    """the form, for a participant (no account): its title, the consent statement, its questions; never who made it or how
+    many answered"""
+    if request.method == "OPTIONS":
+        return "", 204
+    row = _sv_row(sid)
+    if not row:
+        r = jsonify({"error": "This survey link isn’t right, or the survey was deleted."})
+        r.status_code = 404
+        return r
+    r = jsonify(_sv_public(row))
+    r.headers["Cache-Control"] = "no-store"
+    r.headers["X-Robots-Tag"] = "noindex, nofollow"
+    return r
+
+
+def _sv_take(row, items, key_ok):
+    """keeps the answers that stand: [(client_id, None or why)]"""
+    out = []
+    conn = get_db()
+    try:
+        conn.autocommit = False
+        with conn.cursor() as cur:
+            cur.execute("SELECT open, answers FROM surveys WHERE id = %s FOR UPDATE", (row["id"],))
+            cur_row = cur.fetchone()
+            if not cur_row or not cur_row["open"]:
+                conn.rollback()
+                return [(c, "closed") for c, _a in items]
+            left = _sv75.MAX_ANSWERS - int(cur_row["answers"] or 0)
+            added = 0
+            for cid, ans in items:
+                if added >= left:
+                    out.append((cid, "full"))
+                    continue
+                try:
+                    body = _sv75.answer_ok(row["form"], ans)
+                except _sv75.SurveyError as e:
+                    out.append((cid, str(e)))
+                    continue
+                cur.execute("INSERT INTO survey_answers (survey_id, client_id, via, body) VALUES (%s, %s, %s, %s) "
+                            "ON CONFLICT (survey_id, client_id) DO NOTHING RETURNING id",
+                            (row["id"], cid, "phone" if key_ok else "link", json.dumps(body)))
+                if cur.fetchone():
+                    added += 1
+                out.append((cid, None))
+            if added:
+                cur.execute("UPDATE surveys SET answers = answers + %s WHERE id = %s", (added, row["id"]))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return out
+
+
+_SV_SAY = {"closed": ("This survey is closed. Thank you.", 410), "full": ("This survey has all the answers it can take. Thank you.", 409)}
+
+
+def _sv_ip_survey_key():
+    return _client_ip() + "|" + str((request.view_args or {}).get("sid") or "")[:40]
+
+
+@app.route("/api/s/<sid>/answer", methods=["POST", "OPTIONS"])
+@limiter.limit(SURVEY_LINK_LIMIT)
+@limiter.limit("600 per hour", key_func=_sv_ip_survey_key)     # a lecture hall on one network: yes; a script filling a survey in minutes: no
+def survey_answer_endpoint(sid):
+    """one answer at the link (a phone may send several, one after another), or a batch taken on one phone with the
+    survey's collecting key"""
+    if request.method == "OPTIONS":
+        return "", 204
+    if (request.content_length or 0) > (4 * 1024 * 1024 if request.headers.get("X-Collect-Key") else 160 * 1024):
+        return jsonify({"error": "That answer is too long to send."}), 413
+    row = _sv_row(sid)
+    if not row:
+        return jsonify({"error": "This survey link isn’t right, or the survey was deleted."}), 404
+    data = request.get_json(silent=True) or {}
+    key = str(request.headers.get("X-Collect-Key") or "")
+    key_ok = bool(key) and hmac.compare_digest(key, str(row["collect_key"]))
+    if key and not key_ok:
+        return jsonify({"error": "This phone isn’t set to collect for this survey any more. Open the survey again in Academic-Home."}), 403
+    raw = data.get("items") if key_ok and isinstance(data.get("items"), list) else [data]
+    items = []
+    for it in raw[:100]:
+        if not isinstance(it, dict):
+            continue
+        cid = str(it.get("client_id") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", cid):
+            continue
+        items.append((cid, it.get("answers")))
+    if not items:
+        return jsonify({"error": "That answer couldn’t be read."}), 400
+    try:
+        got = _sv_take(row, items, key_ok)
+    except Exception as e:
+        logger.warning(f"Surveys: an answer wasn't kept ({_why(e)})")
+        return jsonify({"error": "Your answer couldn’t be saved just now. Please try again: nothing is lost."}), 503
+    if key_ok:
+        return jsonify({"saved": [c for c, why in got if why is None], "refused": [{"client_id": c, "why": why} for c, why in got if why]})
+    cid, why = got[0]
+    if why is None:
+        return jsonify({"ok": True})
+    msg, code = _SV_SAY.get(why, (why, 422))
+    return jsonify({"error": msg, "why": why if why in _SV_SAY else "answer"}), code
+
+
+@app.route("/api/analysis/transcripts", methods=["POST", "OPTIONS"])
+@limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+def analysis_transcripts():
+    """7.5: a qualitative study's transcripts read into its participants' own words (each coded P1, P2…; a speaker's name
+    in a transcript is never kept). Word or text files, or pasted text. Nothing is kept here and nothing is charged: the
+    app keeps them on the device and sends them with the request that writes the chapter."""
+    try:
+        files = [(f.filename or "", f.read(_q75.MAX_BYTES + 1)) for f in request.files.getlist("files")[:_q75.MAX_FILES] if f and f.filename]
+        typed = ""
+        if not files:
+            data = request.get_json(silent=True) or {}
+            typed = str(data.get("text") or "")[:600000]
+        if not files and not typed.strip():
+            return jsonify({"error": "Choose your transcripts (Word or text files), or paste them."}), 400
+        people = _q75.read(files, typed)
+    except _q75.QualError as e:
+        return jsonify({"error": str(e)}), 422
+    except Exception as e:
+        logger.error(f"Transcripts: they couldn't be read: {_why(e)}", exc_info=True)
+        return jsonify({"error": "Academic-Home couldn’t read those transcripts. Save each as .docx or .txt and try again."}), 422
+    return jsonify({"people": people, "n": len(people), "words": sum(p["words"] for p in people)})
 
 
 _RS_DOWN = re.compile(r"HTTP (?:4(?:08|29)|5\d\d)|failed|timed? ?out|busy|Timeout|ConnectionError|rate", re.I)
@@ -17952,15 +18884,34 @@ def write_export_docx_endpoint():
                 return jsonify({"error": "There is nothing to put in the file yet: open your data again."}), 400
             raw_r = data["results"]
             texts = {str(k)[:8]: str(v)[:6000] for k, v in (raw_r.get("texts") if isinstance(raw_r.get("texts"), dict) else {}).items()}
-            five = [s_ for s_ in (sections or []) if isinstance(s_, dict)][:60]
+            five = [s_ for s_ in (sections or []) if isinstance(s_, dict)][:(160 if rspec.get("kind") == "qual" else 60)]
             import results_docx70 as _rdocx
+            # 7.5: Finish my research: the whole work (the abstract, chapters one to three, the questionnaire and the consent form)
+            fin = None
+            if isinstance(data.get("finish"), dict):
+                fd = data["finish"]
+                fplan = _prop.clean_plan(fd.get("plan")) if isinstance(fd.get("plan"), dict) else {}
+                fab = fd.get("abstract") if isinstance(fd.get("abstract"), dict) else {}
+                fex = {}
+                tool = _prop.clean_instrument((fd.get("extras") or {}).get("instrument") if isinstance(fd.get("extras"), dict) else None, fplan) if fplan else None
+                if tool:
+                    fex["instrument"] = tool
+                if fplan:
+                    try:
+                        fex["consent"] = [{"h": h, "p": p_} for h, p_ in _prop.consent(fplan)]
+                    except Exception as e:
+                        logger.warning(f"Finish my research: the consent form wasn't made ({_why(e)})")
+                fin = {"abstract": {k: str(fab.get(k) or "")[:3000] for k in ("introduction", "aim", "methodology", "results", "conclusion", "keywords")},
+                       "early": _fin_sections(fd.get("early"), 160), "extras": fex}
+                five = [s_ for s_ in (sections or []) if isinstance(s_, dict)][:160]
             result_path = _rdocx.results_to_docx(
                 {"spec": rspec, "texts": texts, "sections": five, "references": references, "references_title": str(data.get("references_title") or "References")[:40],
+                 "finish": fin,
                  "cover": raw_r.get("cover") if isinstance(raw_r.get("cover"), dict) else None, "logo": _prop.clean_logo(raw_r.get("logo")),
                  "date": _prop.today_words(), "marks": data.get("cite_marks") if data.get("cite_marks") in NUM_MARKS + ("ieee",) else None,
                  "look": data.get("look") if isinstance(data.get("look"), dict) else None, "style": str(data.get("style") or "apa")[:20]},
                 work_dir)
-            return send_file(result_path, mimetype=MIME_TYPES["docx"], as_attachment=True, download_name="Results_and_Discussion.docx")
+            return send_file(result_path, mimetype=MIME_TYPES["docx"], as_attachment=True, download_name="Research_Report.docx" if fin else "Results_and_Discussion.docx")
         if isinstance(data.get("proposal"), dict):
             # 5.4: a research proposal: its own Word file (cover, contents, abstract, chapters, references, appendices)
             spec = data["proposal"]
@@ -21392,6 +22343,402 @@ def cite_check_endpoint():
         logger.warning(f"Check my citations failed: {_why(e)}")
         _refund_sage_message(user, charged, POINTS_ASK_RESEARCH, research=True)
         return jsonify({"error": "Ramz couldn’t finish checking your citations. Please try again. This didn’t use any points."}), 502
+
+
+
+# ---------------------------------------------------------------- 7.5: Finish my research
+# The owner, 3 Dec 2026 01:11: "I want the research to be finally cleaned and to be automatically correct it's after it's
+# completed for example, from future tense to past tense." The proposal (chapters one to three, its abstract, its
+# appendices) and its results and discussion (chapters four and five), as the app keeps them, become one final report
+# (server/finish75.py): every sentence the proposal tells in the future is put as the completed study reports it, and
+# taken only if nothing but its verbs changed; the abstract with the results (every figure in chapter four) and the
+# conclusion; one reference list; what doesn't agree said. 1 point, research (a research work's own step).
+FINISH_SECONDS = 150                 # the app waits 175
+FINISH_BATCH = 24
+
+
+def _fin_sections(raw, cap=160):
+    out = []
+    for x in (raw if isinstance(raw, list) else [])[:cap]:
+        if not isinstance(x, dict):
+            continue
+        s = {"number": re.sub(r"\s+", " ", str(x.get("number") or "")).strip()[:16], "heading": re.sub(r"\s+", " ", str(x.get("heading") or "")).strip()[:220],
+             "kind": str(x.get("kind") or "")[:20], "text": str(x.get("text") or "")[:20000]}
+        try:
+            s["level"] = max(1, min(int(x.get("level") or 2), 3))
+        except (TypeError, ValueError):
+            s["level"] = 2
+        if isinstance(x.get("list"), list):
+            s["list"] = [str(i)[:1200] for i in x["list"][:40]]
+        if isinstance(x.get("blocks"), list):
+            s["blocks"] = x["blocks"][:40]
+        out.append(s)
+    return out
+
+
+def _fin_refs(raw):
+    out = []
+    for r in (raw if isinstance(raw, list) else [])[:400]:
+        if isinstance(r, dict) and str(r.get("text") or "").strip():
+            out.append({k: (str(r.get(k))[:2000] if r.get(k) is not None else None) for k in ("text", "url", "doi", "after")})
+    return out
+
+
+def _fin_tense(sentences, deadline, strong, house):
+    """[new wording or None] for each sentence: put by the writer, taken only where nothing but verbs changed"""
+    out = [None] * len(sentences)
+    batches = [list(range(i, min(i + FINISH_BATCH, len(sentences)))) for i in range(0, len(sentences), FINISH_BATCH)]
+
+    def one(idx):
+        b = [sentences[i] for i in idx]
+        for attempt in (1, 2):
+            room = deadline - time.time()
+            if room < 12:
+                return idx, [None] * len(b)
+            try:
+                raw = call_claude(system_prompt=_fin75.TENSE_SYSTEM + house, user_message=_fin75.tense_user(b), max_tokens=min(7000, 110 * len(b) + 600),
+                                  use_search=False, timeout=min(70, max(10, room - 4)), feature="finish-tense",
+                                  model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong)
+            except Exception as e:
+                logger.warning(f"Finish my research: a batch of sentences didn't come ({_why(e)})")
+                continue
+            got = _fin75.read_tense(raw, b)
+            if any(g for g in got) or attempt == 2:
+                return idx, got
+        return idx, [None] * len(b)
+    with _futures.ThreadPoolExecutor(max_workers=4) as pool:
+        for idx, got in pool.map(one, batches):
+            for i, g in zip(idx, got):
+                out[i] = g
+    return out
+
+
+def _fin_results_line(four_text, kind, deadline, strong, house):
+    """the abstract's results: written from chapter four and taken only when every figure in it stands there; else the
+    first sentence chapter four itself gives under each objective (written by code from the counts)"""
+    for attempt in (1, 2):
+        room = deadline - time.time()
+        if room < 12:
+            break
+        try:
+            raw = str(call_claude(system_prompt=_fin75.abstract_results_system(kind) + house, user_message="CHAPTER FOUR\n" + four_text[:24000],
+                                  max_tokens=700, use_search=False, timeout=min(45, max(10, room - 4)), feature="finish-abstract",
+                                  model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong) or "").strip()
+        except Exception as e:
+            logger.warning(f"Finish my research: the abstract's results didn't come ({_why(e)})")
+            break
+        raw = re.sub(r"\s+", " ", raw).strip().strip('"')
+        if raw and _fin75.figures_ok(raw, four_text) and "“" not in raw and len(raw) < 1600:
+            return raw
+        logger.info(f"Finish my research: the abstract's results, try {attempt}: not taken (a figure chapter four doesn't give)")
+    return ""
+
+
+@app.route("/api/research/finish", methods=["POST", "OPTIONS"])
+@limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+@_once
+def research_finish_endpoint():
+    started = time.time()
+    deadline = started + FINISH_SECONDS
+    data = request.get_json(silent=True) or {}
+    prop = data.get("proposal") if isinstance(data.get("proposal"), dict) else {}
+    res = data.get("results") if isinstance(data.get("results"), dict) else {}
+    psecs, rsecs = _fin_sections(prop.get("sections")), _fin_sections(res.get("sections"))
+    plan = _prop.clean_plan(prop.get("plan")) if isinstance(prop.get("plan"), dict) else {}
+    if not psecs or not any(_fin75._chapter(x) == 3 for x in psecs):
+        return jsonify({"error": "This needs your whole proposal, written in Academic-Home: its chapter three isn’t there yet."}), 400
+    if not any(_fin75._chapter(x) == 5 for x in rsecs):
+        return jsonify({"error": "Write chapters four and five first: the final report is made from all five chapters."}), 400
+    user = request.current_user
+    gate = _scholar_gate(user, "Finish my research", research=True)
+    if gate:
+        return gate
+    try:
+        charged = _log_sage_message_and_consume(user, POINTS_ASK_RESEARCH, research=True)
+    except ConversionError as e:
+        return _points_reply(e)
+    try:
+        strong, house = _special(user), _house_style()
+        kind = "qual" if res.get("kind") == "qual" else "quant"
+        early = [x for x in psecs if _fin75._chapter(x) in (1, 2, 3) or (x.get("level") == 1 and _fin75._chapter(x) == 0 and not x.get("text"))]
+        found = _fin75.future_sentences(early)
+        ab = prop.get("abstract") if isinstance(prop.get("abstract"), dict) else {}
+        ab = {k: re.sub(r"\s+", " ", str(ab.get(k) or "")).strip()[:3000] for k in ("introduction", "aim", "methodology", "analysis", "keywords")}
+        ab_sents = []
+        for k in ("aim", "methodology", "analysis"):
+            for snt in (re.split(r"(?<=[.!?])\s+(?=[A-Z])", ab[k]) if ab[k] else []):
+                ab_sents.append((k, snt))
+        texts = [f[3] for f in found] + [x[1] for x in ab_sents if _fin75.FUTURE.search(x[1])]
+        four = [x for x in rsecs if _fin75._chapter(x) == 4]
+        four_text = "\n\n".join([x.get("text") or "" for x in four] + [b.get("p") or "" for x in four for b in (x.get("blocks") or []) if isinstance(b, dict)])
+        with _futures.ThreadPoolExecutor(max_workers=2) as pool:
+            t_job = pool.submit(_fin_tense, texts, deadline - 10, strong, house)
+            r_job = pool.submit(_fin_results_line, four_text, kind, deadline - 10, strong, house)
+            new = t_job.result(timeout=max(5, deadline - time.time()))
+            results_line = r_job.result(timeout=max(5, deadline - time.time()))
+        new_body, new_ab = new[:len(found)], new[len(found):]
+        early = _fin75.put_back(early, found, new_body)
+        for x in early:                                 # "Organisation of the study": written again for five chapters
+            if _fin75.is_organisation(x):
+                x["text"] = _fin75.organisation(kind)
+        it = iter(new_ab)
+        for k in ("aim", "methodology", "analysis"):
+            parts = re.split(r"(?<=[.!?])\s+(?=[A-Z])", ab[k]) if ab[k] else []
+            ab[k] = " ".join((next(it, None) or snt) if _fin75.FUTURE.search(snt) else snt for snt in parts)
+        if not results_line:                            # chapter four's own first sentences (code-written from the counts)
+            firsts = []
+            for x in four:
+                for b in (x.get("blocks") or [])[:1]:
+                    p0 = re.split(r"(?<=[.!?])\s+(?=[A-Z])", str((b or {}).get("p") or "").strip())[0] if isinstance(b, dict) else ""
+                    if p0 and x.get("number") and not str(x["number"]).endswith(".0"):
+                        firsts.append(p0)
+            if kind == "qual":
+                firsts = [str(x.get("text") or "") for x in four if re.search(r"summary of the findings", str(x.get("heading") or ""), re.I)][:1]
+            results_line = " ".join(firsts[:4])
+        concl = next((x for x in rsecs if _fin75._chapter(x) == 5 and re.search(r"\bconclusions?\b", str(x.get("heading") or ""), re.I)), None)
+        concl_line = " ".join(re.split(r"(?<=[.!?])\s+(?=[A-Z])", str((concl or {}).get("text") or "").strip())[:2]).strip()
+        abstract = {"introduction": ab["introduction"], "aim": ab["aim"], "methodology": (ab["methodology"] + " " + ab["analysis"]).strip(),
+                    "results": results_line, "conclusion": concl_line, "keywords": ab["keywords"]}
+        style = str(data.get("style") or "apa")[:20]
+        numbered = style in ("vancouver", "ieee")
+        refs = _fin75.merge_refs(_fin_refs(prop.get("references")), _fin_refs(res.get("references")), numbered)
+        notes = _fin75.consistency(plan, psecs, {"n": res.get("n") if isinstance(res.get("n"), int) else None, "kind": kind,
+                                                 "objectives": res.get("objectives") if isinstance(res.get("objectives"), list) else [],
+                                                 "title": str(res.get("title") or "")[:300]})
+        if numbered and not res.get("continued"):
+            notes.append("Your style numbers its references and chapter five was not written as the proposal's continuation: check "
+                         "that every number in the text points to the right entry of the list.")
+        changed = sum(1 for w in new_body if w)
+        left = [f[3] for f, w in zip(found, new_body) if not w]
+        logger.info(f"Finish my research: {len(found)} sentence(s) in the future, {changed} put in the past, {len(left)} left; "
+                    f"{len(refs)} references, {len(notes)} note(s), {time.time() - started:.0f}s")
+        # appendices: the questionnaire (or guide) and the consent form stay; a budget and a work plan belong to a proposal
+        ex = prop.get("extras") if isinstance(prop.get("extras"), dict) else {}
+        keep_ex = {k: ex[k] for k in ("instrument", "consent") if k in ex}
+        dropped = [w for k, w in (("budget", "the budget"), ("workplan", "the work plan")) if ex.get(k)]
+        note = ("Ramz put %d sentence%s of your proposal in the past tense, as a completed study reports them; only their verbs changed "
+                "(each was checked). " % (changed, "" if changed == 1 else "s")) + \
+               ("%d sentence%s stayed as you wrote %s: check %s tense. " % (len(left), "" if len(left) == 1 else "s", "it" if len(left) == 1 else "them",
+                                                                              "its" if len(left) == 1 else "their") if left else "") + \
+               ("A final report has no %s: %s left out. " % (" or ".join(dropped), "it is" if len(dropped) == 1 else "they are") if dropped else "")
+        return jsonify({"sections": early + rsecs, "abstract": abstract, "references": refs, "references_title": str(prop.get("references_title") or "References")[:40],
+                        "notes": notes, "changed": changed, "left": left[:40], "extras": keep_ex, "dropped": dropped, "note": note.strip(), "style": style,
+                        "title": plan.get("title") or str(res.get("title") or "")[:300]})
+    except Exception as e:
+        logger.warning(f"Finish my research failed: {_why(e)}")
+        _refund_sage_message(user, charged, POINTS_ASK_RESEARCH, research=True)
+        return jsonify({"error": "Ramz couldn’t put your final report together just now. Please try again. This didn’t use any points."}), 502
+
+
+# ---------------------------------------------------------------- 7.5: Correct my work
+# The owner, 3 Dec 2026 01:11: "the research tool should be able to accept external works for corrections and make more
+# features like that". A Word file written anywhere comes back as itself, corrected as a careful supervisor marks a work:
+# language (and, for a finished study, chapter three's future tense) as tracked changes, each the smallest that does it
+# and none that touches a figure, a year, a name, a citation, a "not" or the strength of a claim; numbering, the sample
+# planned and counted, and statistics that don't work out, as margin notes (server/correct75.py). 2 points, as research.
+POINTS_CORRECT = 2
+CORRECT_SECONDS = 170
+CORRECT_BATCH = 14
+CORRECT_MAX_BYTES = 12 * 1024 * 1024
+CORRECT_SYSTEM = (
+    "You are a careful editor of academic research writing (a student's proposal, thesis, dissertation or report). You "
+    "correct only what is wrong: spelling, grammar (agreement of subject and verb, tense within a sentence, articles, "
+    "prepositions, plurals), punctuation, and a word that is plainly not the one meant. You never: change a figure, a "
+    "year, a percentage, a name, a citation or anything in brackets with a year; change a technical term or a word the "
+    "writer chose correctly; add or take away \"not\", \"no\" or \"never\"; make a claim stronger or weaker; rewrite a sentence "
+    "for style or length; change British spelling to American or the other way (keep the writer's). Each fix is as small as "
+    "possible: the few words that are wrong, with just enough words around them to be found once in the paragraph.\n\n"
+    "Answer with JSON only: {\"fixes\": [{\"p\": <the paragraph's number>, \"from\": \"<the exact words of that paragraph, "
+    "copied character for character>\", \"to\": \"<the same words, corrected>\", \"why\": \"spelling\" or \"grammar\" or "
+    "\"punctuation\" or \"word\"}]}. A paragraph with nothing wrong gets nothing.")
+_CW_CITE = re.compile(r"\([^()]*\b(?:1[5-9]|20)\d{2}[a-z]?\b[^()]*\)|\[[\d,\s–-]+\]")
+
+
+def _cw_names(t, para, at):
+    """the capitalised words of t that are not the first word of a sentence (a name stays a name)"""
+    out = Counter()
+    for m in re.finditer(r"\b[A-Z][a-zA-Z’'-]+", t):
+        before = (para[:at] + t[:m.start()]).rstrip()
+        if not before or before[-1] in ".!?:\n\"“":
+            continue
+        out[m.group(0)] += 1
+    return out
+
+
+def _cw_fix_ok(para, frm, to, why):
+    """'' when a fix may be made, else why not"""
+    if not frm or not to or frm == to or len(frm) > 220 or len(to) > len(frm) * 2 + 24:
+        return "size"
+    if para.count(frm) != 1:
+        return "not found once"
+    at = para.index(frm)
+    if sorted(_CW_CITE.findall(frm)) != sorted(_CW_CITE.findall(to)):
+        return "a citation"
+    if _cw_names(frm, para, at) != _cw_names(to, para, at):
+        return "a name"
+    p_ = _wf_issue_problem(frm, to, "spelling" if why == "spelling" else "")
+    if p_:
+        return p_
+    changed = sum(1 for _a, _b, new in _cw75.smallest(frm, to)) if frm != to else 0
+    if changed > 4:
+        return "too much"
+    return ""
+
+
+def _cw_language(items, deadline, strong, house):
+    """{paragraph index: [(from, to, why)]} from the writer, for [(index, text)]"""
+    batches = [items[i:i + CORRECT_BATCH] for i in range(0, len(items), CORRECT_BATCH)]
+    got, missed = {}, 0
+
+    def one(batch):
+        room = deadline - time.time()
+        if room < 15:
+            return batch, None
+        msg = "\n\n".join(f"[{k + 1}] {t}" for k, (_i, t) in enumerate(batch))
+        try:
+            raw = call_claude(system_prompt=CORRECT_SYSTEM + house, user_message=msg, max_tokens=min(6000, 160 * len(batch) + 700), use_search=False,
+                              timeout=min(80, max(10, room - 5)), feature="correct-language", model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong)
+        except Exception as e:
+            logger.warning(f"Correct my work: a batch didn't come ({_why(e)})")
+            return batch, None
+        return batch, _json_objects(raw, "p")
+    with _futures.ThreadPoolExecutor(max_workers=4) as pool:
+        for batch, fixes in pool.map(one, batches):
+            if fixes is None:
+                missed += len(batch)
+                continue
+            for f in fixes:
+                try:
+                    k = int(f.get("p")) - 1
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= k < len(batch):
+                    got.setdefault(batch[k][0], []).append((str(f.get("from") or ""), str(f.get("to") or ""), str(f.get("why") or "")[:20]))
+    return got, missed
+
+
+@app.route("/api/research/correct", methods=["POST", "OPTIONS"])
+@limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+@_once
+def research_correct_endpoint():
+    started = time.time()
+    deadline = started + CORRECT_SECONDS
+    f = request.files.get("file")
+    if f is None or not f.filename:
+        return jsonify({"error": "Choose the Word file of your work."}), 400
+    if not f.filename.lower().endswith(".docx"):
+        return jsonify({"error": "Correct my work takes a Word file (.docx). In Word: File, Save As, Word Document, then choose it again."}), 400
+    raw = f.read(CORRECT_MAX_BYTES + 1)
+    if len(raw) > CORRECT_MAX_BYTES:
+        return jsonify({"error": "That file is larger than 12 MB. Save a copy without its pictures, or correct it in parts."}), 413
+    if raw[:2] != b"PK":
+        return jsonify({"error": "That file isn’t a Word document. Save it as .docx in Word, then try again."}), 400
+    kind = request.form.get("kind") if request.form.get("kind") in ("proposal", "final", "other") else "other"
+    work_dir = tempfile.mkdtemp(prefix=f"mc_cw_{uuid.uuid4().hex[:8]}_")
+    user = request.current_user
+    charged = None
+    try:
+        src = os.path.join(work_dir, "work.docx")
+        with open(src, "wb") as fh:
+            fh.write(raw)
+        del raw
+        try:
+            doc, paras = _cw75.read(src)
+        except _cw75.CorrectError as e:
+            return jsonify({"error": str(e)}), 422
+        body = [x for x in paras if x["kind"] == "body" and len(x["text"].split()) >= 4 and len(x["text"]) <= 4000]
+        if len(body) < 2:
+            return jsonify({"error": "There is too little writing in that file to correct. Choose the Word file of your whole work."}), 422
+        gate = _scholar_gate(user, "Correct my work", research=True)
+        if gate:
+            return gate
+        try:
+            charged = _log_sage_message_and_consume(user, POINTS_CORRECT, research=True)
+        except ConversionError as e:
+            return _points_reply(e)
+        strong, house = _special(user), _house_style()
+        by_i = {x["i"]: x for x in paras}
+        # 1. what the writer finds wrong in the language, and (a finished study) chapter three's future tense
+        with _futures.ThreadPoolExecutor(max_workers=2) as pool:
+            l_job = pool.submit(_cw_language, [(x["i"], x["text"]) for x in body], deadline - 8, strong, house)
+            fut = _cw75.future_sentences(paras) if kind == "final" else []
+            t_job = pool.submit(_fin_tense, [s_ for _x, _at, s_ in fut], deadline - 8, strong, house) if fut else None
+            fixes, missed = l_job.result(timeout=max(5, deadline - time.time()))
+            tense = t_job.result(timeout=max(5, deadline - time.time())) if t_job else []
+        edits, why_n, refused = {}, Counter(), Counter()
+        for x, at, old in fut:
+            new = tense[fut.index((x, at, old))] if tense else None
+            if new and new != old:
+                for a, b, t_ in _cw75.smallest(old, new):
+                    edits.setdefault(x["i"], []).append((at + a, at + b, t_, "tense"))
+        for i, lst in fixes.items():
+            x = by_i.get(i)
+            if not x:
+                continue
+            for frm, to, why in lst[:12]:
+                bad = _cw_fix_ok(x["text"], frm, to, why)
+                if bad:
+                    refused[bad] += 1
+                    continue
+                at = x["text"].index(frm)
+                for a, b, t_ in _cw75.smallest(frm, to):
+                    edits.setdefault(i, []).append((at + a, at + b, t_, why if why in ("spelling", "grammar", "punctuation", "word") else "grammar"))
+        # 2. made as tracked changes (overlaps: the first one found stands)
+        M = _cw75.Marker(doc)
+        made_by = Counter()
+        for i, lst in edits.items():
+            keep, taken = [], []
+            for e in sorted(lst, key=lambda z: (z[0], z[1])):
+                if any(not (e[1] <= a or e[0] >= b) or (e[0] == e[1] == a) for a, b, _t, _w in taken):
+                    continue
+                taken.append(e)
+                keep.append(e)
+            n = M.change(by_i[i], [(a, b, t_) for a, b, t_, _w in keep])
+            if n:
+                for _a, _b, _t, w_ in keep[:n]:
+                    made_by[w_] += 1
+        # 3. margin notes: numbering, the sample planned and counted, statistics that don't work out
+        notes = []
+        for x, words in _cw75.numbering_notes(paras) + _cw75.sample_notes(paras):
+            if M.note(x, words):
+                notes.append({"where": x["text"].strip()[:80], "note": words, "kind": "numbering" if "missing" in words or "twice" in words or "backwards" in words or "stands in chapter" in words else "agree"})
+        try:
+            st_notes, _n_tests = _st66.check(_cw75.plain(doc, paras))
+        except Exception as e:
+            logger.warning(f"Correct my work: the statistics check failed ({_why(e)})")
+            st_notes = []
+        for n_ in st_notes[:20]:
+            s_ = str(n_.get("s") or "")
+            x = next((y for y in paras if s_ and s_[:80] in y["text"]), None) if s_ else None
+            if x is not None and M.note(x, n_.get("note") or ""):
+                notes.append({"where": s_[:80], "note": n_.get("note") or "", "kind": "stats"})
+            elif s_:
+                notes.append({"where": s_[:80], "note": n_.get("note") or "", "kind": "stats", "table": True})
+        first = next((x for x in paras if x["kind"] in ("head", "body") and x["text"].strip()), None)
+        total = M.made
+        if first is not None:
+            M.note(first, f"Corrected with Academic-Home: {total} change{'' if total == 1 else 's'} {'is' if total == 1 else 'are'} tracked (Review: accept or reject "
+                          f"each), and {len(notes)} note{'' if len(notes) == 1 else 's'} {'is' if len(notes) == 1 else 'are'} in the margin. Nothing else in your file was changed. "
+                          "When you are done, Review > Delete > Delete All Comments takes these notes away.")
+        out = os.path.join(work_dir, "corrected.docx")
+        doc.save(out)
+        with open(out, "rb") as fh:
+            data_ = fh.read()
+        name = safe_download_name(re.sub(r"\.docx$", "", f.filename, flags=re.I)[:80] + " (corrected).docx")
+        logger.info(f"Correct my work: {len(body)} paragraphs, {total} change(s) {dict(made_by)}, {len(notes)} note(s), refused {dict(refused)}, "
+                    f"{missed} not read in time, {time.time() - started:.0f}s")
+        return jsonify({"file": base64.b64encode(data_).decode("ascii"), "name": name, "changes": total, "by": dict(made_by), "notes": notes,
+                        "missed": missed, "paragraphs": len(body), "kind": kind,
+                        "text": _cw75.plain(doc, paras, now=True)[:_cc66.TEXT_MAX]})
+    except Exception as e:
+        logger.warning(f"Correct my work failed: {_why(e)}")
+        if charged is not None:
+            _refund_sage_message(user, charged, POINTS_CORRECT, research=True)
+        return jsonify({"error": "Your work couldn’t be corrected just now. Please try again. This didn’t use any points."}), 502
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 if "fake" not in os.environ.get("DATABASE_URL", "fake"):

@@ -63,9 +63,25 @@ def results_to_docx(payload, out_dir):
 def _build(payload, pages):
     spec = payload["spec"]
     plan = spec["plan"]
-    ch = R.chapter(spec)
+    qual = spec.get("kind") == "qual"
+    if qual:
+        # 7.5: a qualitative study: chapter four is its themes (checked again here against the transcripts), set out from the
+        # sections the app was given, every quotation in them its participant's own words
+        import qual75 as Q
+        q_themes, _rep = Q.recheck(spec.get("themes"), spec.get("people") or [], len(plan.get("objectives") or []))
+        q_texts = {p_["code"]: Q.own_text(p_) for p_ in spec.get("people") or []}
+        ch = {"chapter": plan.get("chapter") or 4, "sections": [], "n": len(spec.get("people") or []), "valid_note": ""}
+    else:
+        ch = R.chapter(spec)
     texts = payload.get("texts") if isinstance(payload.get("texts"), dict) else {}
+    fin = payload.get("finish") if isinstance(payload.get("finish"), dict) else None
     five = [s for s in (payload.get("sections") or []) if isinstance(s, dict)]
+    four = []
+    if qual:                       # (chapter four's sections and chapter five's come together from the app)
+        _n4 = ch["chapter"]
+        four = [s_ for s_ in five if str(s_.get("number") or "").split(".")[0] == str(_n4)
+                or str(s_.get("heading") or "").upper().startswith("CHAPTER %s:" % _WORDS.get(_n4, str(_n4)))]
+        five = [s_ for s_ in five if s_ not in four]
     doc = Document()
     lk = cv._look()
     sec = doc.sections[0]
@@ -170,9 +186,12 @@ def _build(payload, pages):
             has_logo = False
     cover_line(title.upper(), size=14, before=(54 if has_logo else 110) if (inst or has_logo) else 170, after_pt=20)
     n4 = ch["chapter"]
-    cover_line("CHAPTER %s: RESULTS" % _WORDS.get(n4, str(n4)), size=12, spacing=1.3)
-    if five:
-        cover_line("CHAPTER %s: DISCUSSION, CONCLUSION AND RECOMMENDATIONS" % _WORDS.get(n4 + 1, str(n4 + 1)), size=12, spacing=1.3)
+    if fin:                                    # 7.5: Finish my research: the whole work, chapters one to five
+        cover_line("RESEARCH REPORT", size=12, spacing=1.3)
+    else:
+        cover_line("CHAPTER %s: RESULTS" % _WORDS.get(n4, str(n4)), size=12, spacing=1.3)
+        if five:
+            cover_line("CHAPTER %s: DISCUSSION, CONCLUSION AND RECOMMENDATIONS" % _WORDS.get(n4 + 1, str(n4 + 1)), size=12, spacing=1.3)
     if authors:
         cover_line("BY", before=48, after_pt=10)
         for a in authors:
@@ -189,17 +208,108 @@ def _build(payload, pages):
         p.paragraph_format.page_break_before = True
         p._p.append(cv._xrun(text, bold=True))
         return p
+    if fin and isinstance(fin.get("abstract"), dict):
+        ab = fin["abstract"]
+        heading("ABSTRACT", 1, new_page=True, after_pt=10)
+        for key, label in (("introduction", "Introduction"), ("aim", "Aim"), ("methodology", "Methodology"), ("results", "Results"),
+                           ("conclusion", "Conclusion")):
+            words = re.sub(r"\s+", " ", str(ab.get(key) or "")).strip()[:3000]
+            if words:
+                p = para(just)
+                p.paragraph_format.space_after = DocxPt(6)
+                p._p.append(cv._xrun(label + ": ", bold=True))
+                cv._write_rich(p, words, None)
+        kw = re.sub(r"\s+", " ", str(ab.get("keywords") or "")).strip()[:400]
+        if kw:
+            p = para(just)
+            p._p.append(cv._xrun("Keywords: ", bold=True))
+            p._p.append(cv._xrun(cv._sanitize_xml_text(kw), italic=True))
     toc_anchor = front("TABLE OF CONTENTS")
     lot_anchor = front("LIST OF TABLES")
-    lof_anchor = front("LIST OF FIGURES") if plan.get("charts") else None
+    lof_anchor = front("LIST OF FIGURES") if plan.get("charts") and not qual else None
+
+    # ---------------------------------------------------------------- chapters as they were written and checked
+    def write_generic(secs, cited_kinds=("discussion",)):
+        for s in secs:
+            kind, head, num, text = s.get("kind"), re.sub(r"\s+", " ", str(s.get("heading") or "")).strip()[:200], str(s.get("number") or "").strip()[:12], str(s.get("text") or "")
+            try:
+                lvl = max(1, min(int(s.get("level") or 2), 3))
+            except (TypeError, ValueError):
+                lvl = 2
+            if lvl == 1:
+                a, _, b = head.partition(":")
+                heading(a.strip().upper(), 1, toc_text=head.upper(), new_page=True)
+                if b.strip():
+                    sb = para(WD_ALIGN_PARAGRAPH.CENTER, spacing=1.5, after_pt=10, keep=True)
+                    sb._p.append(cv._xrun(b.strip().upper(), bold=True))
+                continue
+            heading((num + " " + head).strip(), lvl)
+            if kind == "list" and isinstance(s.get("list"), list):
+                for i, item in enumerate([re.sub(r"\s+", " ", str(x)).strip() for x in s["list"] if str(x).strip()][:40]):
+                    p = para(just)
+                    p.paragraph_format.left_indent = DocxInches(0.5)
+                    p.paragraph_format.first_line_indent = DocxInches(-0.25)
+                    p.paragraph_format.tab_stops.add_tab_stop(DocxInches(0.5))
+                    p._p.append(cv._xrun("%d." % (i + 1)))
+                    tab = OxmlElement("w:r")
+                    tab.append(OxmlElement("w:tab"))
+                    p._p.append(tab)
+                    cv._write_rich(p, item, None)
+            else:
+                for block in [b for b in re.split(r"\n\s*\n|\n", text.strip()) if b.strip()]:
+                    body(re.sub(r"\s+", " ", block).strip(), cited=(kind in cited_kinds))
+
+    if fin and isinstance(fin.get("early"), list):
+        write_generic([x for x in fin["early"] if isinstance(x, dict)][:160], cited_kinds=("cited", "discussion"))
 
     # ---------------------------------------------------------------- chapter four
-    heading("CHAPTER %s" % _WORDS.get(n4, str(n4)), 1, toc_text="CHAPTER %s: RESULTS" % _WORDS.get(n4, str(n4)), new_page=True)
-    sub = para(WD_ALIGN_PARAGRAPH.CENTER, spacing=1.5, after_pt=10, keep=True)
-    sub._p.append(cv._xrun("RESULTS", bold=True))
-    heading("%d.0 Introduction" % n4, 2)
-    body(A.intro_line(ch["n"], plan.get("who"), plan.get("place"), ch["valid_note"]))
     year = plan.get("year")
+    if qual:
+        # its sections as the app holds them (the introduction, a section for each theme and sub-theme, the summary); the table of
+        # themes is made here from the themes that still stand; a sentence whose quotation isn't its participant's words goes
+        _quoted = re.compile(r"“([^”]{3,600})” \((P\d{1,3})\)")
+
+        def own_only(text):
+            keep = []
+            for sent in re.split(r"(?<=[.!?])\s+(?=[A-Z“])", str(text or "").strip()):
+                if all(Q.find(q, q_texts.get(code, "")) for q, code in _quoted.findall(sent)):
+                    keep.append(sent)
+            return " ".join(keep)
+        heading("CHAPTER %s" % _WORDS.get(n4, str(n4)), 1, toc_text="CHAPTER %s: RESULTS" % _WORDS.get(n4, str(n4)), new_page=True)
+        sub = para(WD_ALIGN_PARAGRAPH.CENTER, spacing=1.5, after_pt=10, keep=True)
+        sub._p.append(cv._xrun("RESULTS", bold=True))
+        for s_ in four:
+            try:
+                lvl = max(2, min(int(s_.get("level") or 2), 3))
+            except (TypeError, ValueError):
+                lvl = 2
+            if str(s_.get("heading") or "").upper().startswith("CHAPTER"):
+                continue
+            heading(re.sub(r"\s+", " ", (str(s_.get("number") or "") + " " + str(s_.get("heading") or "")).strip())[:220], lvl)
+            for block in [b for b in re.split(r"\n\s*\n", str(s_.get("text") or "").strip()) if b.strip()]:
+                words = own_only(re.sub(r"\s+", " ", block).strip())
+                if words:
+                    body(words)
+            if s_.get("kind") == "results" and q_themes:
+                cap = "Themes and sub-themes of the study (N=%d)" % ch["n"]
+                caption("Table %d.1" % n4, cap, into=lot)
+                rows = Q.table(q_themes, plan.get("objectives") or [])
+                widths = [text_w * 0.30, text_w * 0.22, text_w * 0.33, text_w * 0.15]
+                tb = cv._prop_table(doc, widths, len(rows) + 1, centre=True)
+                for j, h in enumerate(["Objective", "Theme", "Sub-themes", "Participants (n)"]):
+                    cv._prop_cell(tb.cell(0, j), h, bold=True, fill=cv._PROP_HEAD_FILL, width=widths[j], size=10, valign="center",
+                                  align=None if j < 3 else WD_ALIGN_PARAGRAPH.CENTER)
+                for i, r in enumerate(rows):
+                    for j, c in enumerate([r["objective"], r["theme"], r["subthemes"], str(r["n"])]):
+                        cv._prop_cell(tb.cell(i + 1, j), c, width=widths[j], size=10, valign="center", align=None if j < 3 else WD_ALIGN_PARAGRAPH.CENTER)
+                sp = para(WD_ALIGN_PARAGRAPH.LEFT, spacing=1.15, before=2, after_pt=12)
+                sp._p.append(cv._xrun("SOURCE: Field Data (%d)" % year if year else "SOURCE: Field Data", bold=True, italic=True))
+    else:
+        heading("CHAPTER %s" % _WORDS.get(n4, str(n4)), 1, toc_text="CHAPTER %s: RESULTS" % _WORDS.get(n4, str(n4)), new_page=True)
+        sub = para(WD_ALIGN_PARAGRAPH.CENTER, spacing=1.5, after_pt=10, keep=True)
+        sub._p.append(cv._xrun("RESULTS", bold=True))
+        heading("%d.0 Introduction" % n4, 2)
+        body(A.intro_line(ch["n"], plan.get("who"), plan.get("place"), ch["valid_note"]))
     for s in ch["sections"]:
         heading("%s %s" % (s["no"], s["title"]), 2)
         for t in s["tables"]:
@@ -234,34 +344,7 @@ def _build(payload, pages):
             sp._p.append(cv._xrun(src, bold=True, italic=True))
 
     # ---------------------------------------------------------------- chapter five (as it was written and checked)
-    for s in five:
-        kind, head, num, text = s.get("kind"), re.sub(r"\s+", " ", str(s.get("heading") or "")).strip()[:200], str(s.get("number") or "").strip()[:12], str(s.get("text") or "")
-        try:
-            lvl = max(1, min(int(s.get("level") or 2), 3))
-        except (TypeError, ValueError):
-            lvl = 2
-        if lvl == 1:
-            a, _, b = head.partition(":")
-            heading(a.strip().upper(), 1, toc_text=head.upper(), new_page=True)
-            if b.strip():
-                sb = para(WD_ALIGN_PARAGRAPH.CENTER, spacing=1.5, after_pt=10, keep=True)
-                sb._p.append(cv._xrun(b.strip().upper(), bold=True))
-            continue
-        heading((num + " " + head).strip(), lvl)
-        if kind == "list" and isinstance(s.get("list"), list):
-            for i, item in enumerate([re.sub(r"\s+", " ", str(x)).strip() for x in s["list"] if str(x).strip()][:8]):
-                p = para(just)
-                p.paragraph_format.left_indent = DocxInches(0.5)
-                p.paragraph_format.first_line_indent = DocxInches(-0.25)
-                p.paragraph_format.tab_stops.add_tab_stop(DocxInches(0.5))
-                p._p.append(cv._xrun("%d." % (i + 1)))
-                tab = OxmlElement("w:r")
-                tab.append(OxmlElement("w:tab"))
-                p._p.append(tab)
-                cv._write_rich(p, item, None)
-        else:
-            for block in [b for b in re.split(r"\n\s*\n", text.strip()) if b.strip()]:
-                body(re.sub(r"\s+", " ", block).strip(), cited=(kind == "discussion"))
+    write_generic(five)
 
     # ---------------------------------------------------------------- the references
     if references:
@@ -282,6 +365,9 @@ def _build(payload, pages):
             if tail:
                 p._p.append(cv._xrun(" " + tail))
             cv._xbookmark(p._p, f"ref_{i + 1}", next_id())
+
+    if fin and isinstance(fin.get("extras"), dict):
+        _appendices(fin["extras"], title, heading, para, just, text_w, doc)
 
     # ---------------------------------------------------------------- the contents and the lists, now that all is known
     if toc:
@@ -313,7 +399,7 @@ def _build(payload, pages):
     except Exception:
         pass
     cp = doc.core_properties
-    cp.title, cp.subject, cp.keywords, cp.comments, cp.category = title[:250], "Results and discussion", "", "", ""
+    cp.title, cp.subject, cp.keywords, cp.comments, cp.category = title[:250], "Research report" if fin else "Results and discussion", "", "", ""
     cp.author = ", ".join(re.sub(r"\s+", " ", str(a["name"])).strip() for a in authors)[:250]
     cp.last_modified_by = ""
     import datetime as _dt
@@ -366,3 +452,76 @@ def _table(doc, t, text_w):
     except Exception:
         pass
     return tb
+
+
+_ROMAN = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII"]
+
+
+def _appendices(extras, title, heading, para, just, text_w, doc):
+    """7.5: a final report's appendices: the questionnaire (or the interview guide) and the informed consent form, as the
+    proposal had them (a budget and a work plan belong to a proposal: the app doesn't send them)"""
+    n = [0]
+
+    def appendix(name):
+        heading("APPENDIX %s: %s" % (_ROMAN[n[0]], name), 1, new_page=True, after_pt=10)
+        n[0] += 1
+
+    def small(text, bold=False, italic=False, align=WD_ALIGN_PARAGRAPH.LEFT, before=0, after_pt=6, keep=False):
+        p = para(align, spacing=1.15, before=before, after_pt=after_pt, keep=keep)
+        if text:
+            p._p.append(cv._xrun(cv._sanitize_xml_text(str(text))[:2000], bold, italic))
+        return p
+    tool = extras.get("instrument") if isinstance(extras.get("instrument"), dict) else None
+    if tool and isinstance(tool.get("sections"), list) and tool["sections"]:
+        guide = tool.get("kind") == "guide"
+        appendix("INTERVIEW GUIDE" if guide else "QUESTIONNAIRE")
+        small(title.upper(), bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, after_pt=10)
+        if tool.get("intro"):
+            small(tool["intro"], align=just, after_pt=8)
+        if not guide:
+            for qi, q in enumerate([q for q in (tool.get("background") or []) if isinstance(q, dict)][:30]):
+                if qi == 0:
+                    small("Section A: Background", bold=True, before=6, keep=True)
+                qp = small("%d.  %s" % (qi + 1, q.get("q") or ""), after_pt=2, keep=bool(q.get("options")))
+                qp.paragraph_format.left_indent = DocxInches(0.3)
+                qp.paragraph_format.first_line_indent = DocxInches(-0.3)
+                if isinstance(q.get("options"), list) and q["options"]:
+                    op = small("     ".join("☐ " + str(o) for o in q["options"][:12]), after_pt=7)
+                    op.paragraph_format.left_indent = DocxInches(0.3)
+        for sct in [x for x in tool["sections"] if isinstance(x, dict)][:12]:
+            small(sct.get("title") or "", bold=True, before=10, after_pt=3, keep=True)
+            items = sct.get("questions") if guide else sct.get("items")
+            if not guide:
+                scale = cv._PROP_SCALES["frequency" if sct.get("scale") == "frequency" else "agreement"]
+                small("Tick one box for each statement: " + ", ".join("%d = %s" % (i + 1, name) for i, (_a, name) in enumerate(scale)) + ".", italic=True, after_pt=5, keep=True)
+                ws = 0.52
+                wq = text_w - 0.42 - ws * len(scale)
+                rows = [str(i) for i in (items or [])][:40]
+                t = cv._prop_table(doc, [0.42, wq] + [ws] * len(scale), len(rows) + 1, centre=True)
+                cv._prop_cell(t.cell(0, 0), "No.", bold=True, fill=cv._PROP_HEAD_FILL, width=0.42, align=WD_ALIGN_PARAGRAPH.CENTER, size=10.5, valign="center")
+                cv._prop_cell(t.cell(0, 1), "Statement", bold=True, fill=cv._PROP_HEAD_FILL, width=wq, size=10.5, valign="center")
+                for ci, (abbr, _n) in enumerate(scale):
+                    cv._prop_cell(t.cell(0, 2 + ci), abbr, bold=True, fill=cv._PROP_HEAD_FILL, width=ws, align=WD_ALIGN_PARAGRAPH.CENTER, size=10.5, valign="center")
+                for ri, it in enumerate(rows):
+                    cv._prop_cell(t.cell(ri + 1, 0), str(ri + 1), width=0.42, align=WD_ALIGN_PARAGRAPH.CENTER, size=10.5, valign="center")
+                    cv._prop_cell(t.cell(ri + 1, 1), it, width=wq, size=10.5, valign="center")
+                    for ci in range(len(scale)):
+                        cv._prop_cell(t.cell(ri + 1, 2 + ci), str(ci + 1), width=ws, align=WD_ALIGN_PARAGRAPH.CENTER, size=10.5, valign="center")
+                try:
+                    cv._prop_keep(t)
+                except Exception:
+                    pass
+                small("", after_pt=2)
+            else:
+                for qi, q in enumerate([str(x) for x in (items or [])][:30]):
+                    p = small("%d.  %s" % (qi + 1, q), after_pt=5)
+                    p.paragraph_format.left_indent = DocxInches(0.4)
+                    p.paragraph_format.first_line_indent = DocxInches(-0.3)
+    consent = [c for c in (extras.get("consent") or []) if isinstance(c, dict) and c.get("p")]
+    if consent:
+        appendix("INFORMED CONSENT FORM")
+        small(title.upper(), bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, after_pt=8)
+        for c in consent[:20]:
+            if c.get("h"):
+                small(c["h"], bold=True, before=3, after_pt=1, keep=True)
+            small(c["p"], align=just, after_pt=5)

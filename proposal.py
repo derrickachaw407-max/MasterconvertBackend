@@ -871,53 +871,179 @@ def ch1_plan_prompt(plan):
             "THE PLAN\n" + plan_block(plan))
 
 
-CH3_HEADS = (("intro", "3.0", "Introduction"), ("design", "3.1", "Study Design"), ("setting", "3.2", "Study Setting"),
-             ("population", "3.3", "Study Population"), ("sample", "3.4", "Sample Size"), ("sampling", "3.5", "Sampling Technique"),
-             ("criteria", "3.6", "Inclusion and Exclusion Criteria"), ("instrument", "3.7", "Research Instrument"),
-             ("procedure", "3.8", "Data Collection Procedure"), ("analysis", "3.9", "Data Analysis Method"),
-             ("ethics", "3.10", "Ethical Considerations"))
+# 7.5 (the owner, 2 Dec 2026: "Both quantitative and qualitative … reliable, relevant and standardized"): chapter three has
+# the sections its kind of study is judged by. Every study: the design, the setting, the population, the sample size, the
+# sampling, the criteria, the instrument, the data collection, the analysis and the ethics. A quantitative study adds the
+# VALIDITY AND RELIABILITY of its instrument (content and face validity, a pre-test, Cronbach's alpha), before the data are
+# collected; a qualitative one the TRUSTWORTHINESS of its findings (Lincoln and Guba's credibility, transferability,
+# dependability and confirmability, with the researcher's reflexivity), after its analysis, as qualitative proposals set
+# them out; a mixed-methods study both, for each strand.
+_CH3_FIRST = (("intro", "3.0", "Introduction"), ("design", "3.1", "Study Design"), ("setting", "3.2", "Study Setting"),
+              ("population", "3.3", "Study Population"), ("sample", "3.4", "Sample Size"), ("sampling", "3.5", "Sampling Technique"),
+              ("criteria", "3.6", "Inclusion and Exclusion Criteria"), ("instrument", "3.7", "Research Instrument"))
+RIGOUR_HEADS = {"quant": "Validity and Reliability of the Instrument", "qual": "Trustworthiness of the Study",
+                "mixed": "Validity, Reliability and Trustworthiness"}
+
+
+def design_kind(plan):
+    """"qual", "mixed" or "quant" (a design not given is taken as quantitative, as the plan's method defaults are)."""
+    d = (plan or {}).get("design")
+    return "qual" if d in QUALITATIVE else "mixed" if d == "mixed" else "quant"
+
+
+def ch3_heads(plan):
+    """Chapter three's sections for this study: (key, number, heading), in order."""
+    kind = design_kind(plan)
+    if kind == "qual":
+        rest = (("procedure", "Data Collection Procedure"), ("analysis", "Data Analysis Method"), ("rigour", RIGOUR_HEADS["qual"]),
+                ("ethics", "Ethical Considerations"))
+    else:
+        rest = (("rigour", RIGOUR_HEADS[kind]), ("procedure", "Data Collection Procedure"), ("analysis", "Data Analysis Method"),
+                ("ethics", "Ethical Considerations"))
+    return _CH3_FIRST + tuple((k, "3.%d" % (8 + i), h) for i, (k, h) in enumerate(rest))
+
+
+CH3_HEADS = ch3_heads({"design": "quant_cross"})     # (a quantitative proposal's, the usual one)
+
+
+RIGOUR_RULE = {
+    "quant": ("⟦rigour⟧ Validity and Reliability of the Instrument (two paragraphs, 120 to 170 words): validity first: content and "
+              "face validity (the instrument checked against each specific objective by the supervisor and people who know the subject, "
+              "unclear or doubled items reworded or removed); then the pre-test with a small group like the participants who will not "
+              "be in the main study, and what will be changed after it; then reliability: internal consistency with Cronbach's alpha, "
+              "a value of 0.70 or more being taken as acceptable. Say how the data collection will keep answers honest and complete "
+              "(clear instructions, anonymous answers, each questionnaire checked when it is returned)."),
+    "qual": ("⟦rigour⟧ Trustworthiness of the Study (two paragraphs, 130 to 180 words): how Lincoln and Guba's four criteria will be "
+             "met, each with its strategy: credibility (member checking, participants invited to confirm a summary of their own "
+             "interview; peer debriefing with the supervisor; enough time with the participants), transferability (a thick "
+             "description of the setting and the participants, so that readers can judge where the findings may apply), "
+             "dependability (an audit trail of the guide, the recordings, the codes and every decision in the analysis), and "
+             "confirmability (quotations that let a reader see how each theme came from the data, and a reflexive journal). Then "
+             "reflexivity: how the researcher's own background and assumptions will be noted and kept from shaping the findings."),
+    "mixed": ("⟦rigour⟧ Validity, Reliability and Trustworthiness (two paragraphs, 140 to 190 words): for the questionnaire, content "
+              "and face validity, a pre-test with a small group outside the main sample, and Cronbach's alpha (0.70 or more taken as "
+              "acceptable); for the interviews, Lincoln and Guba's credibility (member checking, peer debriefing), transferability "
+              "(a thick description), dependability (an audit trail) and confirmability (quotations, a reflexive journal); and how "
+              "the two strands will be compared where they meet."),
+}
+_KIND_RULES = {
+    "qual": {"design": "the design in THE PLAN and why a qualitative design suits these objectives: they ask about experiences, views "
+                       "and meanings, in the participants' own words",
+             "sampling": "the purposive way participants will be chosen (who, and why they can speak to the objectives), how they "
+                         "will be identified and approached (through the head of the setting or another person who can introduce "
+                         "the researcher), how a range of experiences will be sought, and that the number is set by data saturation. "
+                         "Never a sampling frame, a random draw or a formula",
+             "instrument": "the guide in THE PLAN (semi-structured: open questions, each with probes), its sections (the participants' "
+                           "background, then one section for each specific objective), and how it will be reviewed by the supervisor and "
+                           "tried out in one or two interviews with people like the participants who will not take part. Never a "
+                           "scale, a score or Cronbach's alpha",
+             "procedure": "approvals and permission first; then how participants will be contacted and given the information sheet; "
+                          "written informed consent, including consent to audio recording; one-to-one interviews (or the focus group "
+                          "discussions in THE PLAN) in a quiet, private place the participant chooses, in the language they prefer, "
+                          "each lasting under an hour; field notes during and after each one; each recording transcribed word for "
+                          "word soon after, and translated and checked where needed; interviews continue until no new themes emerge",
+             "analysis": "Braun and Clarke's six phases of thematic analysis, one after another: becoming familiar with the data "
+                         "(reading each transcript several times), generating initial codes, searching for themes, reviewing them, "
+                         "defining and naming them, and writing them up. For EACH specific objective, the themes and sub-themes that "
+                         "answer it, supported by quotations in the participants' own words, each identified by a code (P1, P2…) and "
+                         "never a name. Name the software only if THE PLAN names it; otherwise the coding is done by hand. No "
+                         "statistics",
+             "ethics": "ethical approval (from the body THE PLAN names, or 'the relevant ethics review committee'), permission from the "
+                       "setting, voluntary participation, written informed consent (including to recording), the right to withdraw "
+                       "at any time without penalty, participants identified only by codes, recordings and transcripts kept "
+                       "password-protected and destroyed after an agreed period, and what will be done if a participant becomes "
+                       "distressed (the interview paused or stopped, and support offered)"},
+}
 
 
 def ch3_prompt(plan, sample):
-    qual = plan.get("design") in QUALITATIVE
+    kind = design_kind(plan)
+    qual = kind == "qual"
+    K = _KIND_RULES.get(kind, {})
+    marks = "".join("⟦%s⟧" % k for k, _n, _h in ch3_heads(plan) if k != "sample")
     return ("You are writing CHAPTER THREE (METHODOLOGY) of a research proposal. " + PLAN_RULES + "\n\nWrite these sections, each after "
-            "its marker on a line of its own, in this order (write the marker only, never the section's number or heading: they are "
-            "added for you; the Sample Size section is written separately: do not write it):\n"
+            "its marker on a line of its own, in this order: " + marks + " (write the marker only, never the section's number or heading: "
+            "they are added for you; the Sample Size section is written separately: do not write it):\n"
             "⟦intro⟧ Introduction (one paragraph, 70 to 100 words): what the chapter presents, in the order of its sections.\n"
-            "⟦design⟧ Study Design (one paragraph, 90 to 130 words): the design in THE PLAN and why it suits these objectives.\n"
+            "⟦design⟧ Study Design (one paragraph, 90 to 130 words): " + K.get("design", "the design in THE PLAN and why it suits these objectives") + ".\n"
             "⟦setting⟧ Study Setting (one paragraph, 60 to 110 words): where the study will be done, only as THE PLAN names it; "
             "say why it is a suitable place for this study. Invent nothing about the place.\n"
             "⟦population⟧ Study Population (one paragraph, 70 to 110 words): who will be studied, as THE PLAN gives them, "
             "and why they are the right people for these objectives.\n"
-            "⟦sampling⟧ Sampling Technique (one or two paragraphs, 100 to 150 words): the technique in THE PLAN, how it will be "
-            "carried out step by step for this population, and why it fits. Use THE PLAN's SAMPLE SIZE exactly as it is: never "
-            "recalculate it, and add no allowance (for non-response or anything else) that THE PLAN doesn't give.\n"
-            "⟦criteria⟧ Inclusion and Exclusion Criteria: the line 'Inclusion criteria' then three or four bullet points "
+            + ("⟦sampling⟧ Sampling Technique (one or two paragraphs, 100 to 150 words): " + K["sampling"] + ".\n" if "sampling" in K else
+               "⟦sampling⟧ Sampling Technique (one or two paragraphs, 100 to 150 words): the technique in THE PLAN, how it will be "
+               "carried out step by step for this population, and why it fits. Use THE PLAN's SAMPLE SIZE exactly as it is: never "
+               "recalculate it, and add no allowance (for non-response or anything else) that THE PLAN doesn't give.\n")
+            + "⟦criteria⟧ Inclusion and Exclusion Criteria: the line 'Inclusion criteria' then three or four bullet points "
             "(each starting '- '), then the line 'Exclusion criteria' then three or four bullet points; each follows from "
             "THE PLAN's population and setting (who belongs to it, is present during data collection, gives informed consent). "
             "An exclusion criterion is a reason to leave out someone who meets every inclusion criterion (for example too ill to "
             "take part, away during data collection, took part in the pre-test), never an inclusion criterion turned round "
             "('students who do not consent' only repeats 'students who consent').\n"
-            "⟦instrument⟧ Research Instrument (two paragraphs, 150 to 200 words): the instrument in THE PLAN; its sections "
-            "(the participants' background, then one section for each specific objective) and how each will be answered"
-            + ("" if qual else " (for example a four- or five-point scale of agreement or frequency)") + "; "
-            + ("how the guide will be reviewed and tried out before use. " if qual else
-               "how it will be pre-tested with a small group like the participants, and that its internal consistency will be "
-               "checked with Cronbach's alpha, a value of 0.70 or more being taken as acceptable. ")
+            "⟦instrument⟧ Research Instrument (two paragraphs, 150 to 200 words): "
+            + (K["instrument"] + ". " if "instrument" in K else
+               "the instrument in THE PLAN; its sections (the participants' background, then one section for each specific objective) "
+               "and how each will be answered (for example a four- or five-point scale of agreement or frequency); that it will be "
+               "pre-tested (its validity and reliability have their own section: do not repeat them here). ")
             + "If THE PLAN says what the instrument is adapted from, say so in those words; otherwise say it will be developed "
             "by the researcher from the study's objectives and the reviewed literature.\n"
-            "⟦procedure⟧ Data Collection Procedure (two paragraphs, 130 to 180 words): approvals and permission first, then "
-            "explaining the study and obtaining informed consent, then how and where the data will be collected and by whom, "
-            "and how the completed tools will be checked and kept.\n"
-            "⟦analysis⟧ Data Analysis Method (two paragraphs, 120 to 170 words): how the data will be prepared and analysed, "
-            "naming for EACH specific objective the analysis that answers it"
-            + (" (themes developed from the transcripts)" if qual else " (frequencies, percentages and means for a description; a test of "
-               "relationship or of difference where an objective asks for one, at the 0.05 level of significance)")
-            + ". Name the software only if THE PLAN names it.\n"
-            "⟦ethics⟧ Ethical Considerations (two paragraphs, 120 to 170 words): ethical approval (from the body THE PLAN names, "
-            "or 'the relevant ethics review committee'), permission from the setting, voluntary participation, informed consent, "
-            "the right to withdraw, confidentiality and anonymity, and safe keeping of the data.\n\n"
-            "THE PLAN\n" + plan_block(plan, sample))
+            + (RIGOUR_RULE[kind] + "\n" if kind != "qual" else "")
+            + "⟦procedure⟧ Data Collection Procedure (two paragraphs, 130 to 180 words): "
+            + (K["procedure"] + ".\n" if "procedure" in K else
+               "approvals and permission first, then explaining the study and obtaining informed consent, then how and where the "
+               "data will be collected and by whom, and how the completed tools will be checked and kept.\n")
+            + "⟦analysis⟧ Data Analysis Method (two paragraphs, 120 to 170 words): "
+            + (K["analysis"] + ".\n" if "analysis" in K else
+               "how the data will be prepared and analysed, naming for EACH specific objective the analysis that answers it"
+               + (" (frequencies, percentages and means for the questionnaire, with a test of relationship or of difference where an "
+                  "objective asks for one, at the 0.05 level of significance; Braun and Clarke's six phases of thematic analysis for the "
+                  "interviews, with quotations identified by participant codes)" if kind == "mixed" else
+                  " (frequencies, percentages and means for a description; a test of relationship or of difference where an objective "
+                  "asks for one, at the 0.05 level of significance)")
+               + ". Name the software only if THE PLAN names it.\n")
+            + (RIGOUR_RULE["qual"] + "\n" if kind == "qual" else "")
+            + "⟦ethics⟧ Ethical Considerations (two paragraphs, 120 to 170 words): "
+            + (K["ethics"] + ".\n\n" if "ethics" in K else
+               "ethical approval (from the body THE PLAN names, or 'the relevant ethics review committee'), permission from the setting, "
+               "voluntary participation, informed consent, the right to withdraw, confidentiality and anonymity, and safe keeping of "
+               "the data.\n\n")
+            + "THE PLAN\n" + plan_block(plan, sample))
+
+
+# 7.5: a sentence of chapter three that belongs to the other kind of study (a qualitative chapter that speaks of Cronbach's
+# alpha or a t-test; a quantitative one that speaks of saturation or member checking) is taken out; a mixed-methods study has
+# both. Returns (sections, how many sentences went).
+_QUANT_ONLY = re.compile(r"\b(?:cronbach|alpha\b|SPSS|Stata|chi[\s-]?square|t-test|regression|ANOVA|correlation\s+coefficient|"
+                         r"statistic(?:s|al)?|significan(?:ce|t)\s+(?:level|at)|p\s*[<=>]|yamane|cochran|sampling\s+frame|"
+                         r"random(?:ly)?\s+(?:sampl|select|draw|chos)|likert|questionnaires?\b|scor(?:e|es|ing)\b|inferential)", re.I)
+_QUAL_ONLY = re.compile(r"\b(?:saturation|member[\s-]check\w*|thematic\s+analysis|braun\s+and\s+clarke|transcri\w*|"
+                        r"trustworthiness|reflexiv\w*|lincoln\s+and\s+guba|audit\s+trail|thick\s+description|verbatim|"
+                        r"interview\s+guide|focus\s+group\s+discussion\s+guide|lived\s+experience)", re.I)
+
+
+def keep_kind(plan, sections):
+    """Chapter three's sections without the sentences that speak another kind of study's methods (see above)."""
+    kind = design_kind(plan)
+    if kind == "mixed":
+        return sections, 0
+    bad = _QUANT_ONLY if kind == "qual" else _QUAL_ONLY
+    out, gone = {}, 0
+    for k, text in (sections or {}).items():
+        if k in ("criteria",) or not text:
+            out[k] = text
+            continue
+        paras, here = [], 0
+        for para in str(text).split("\n\n"):
+            sents = [x for x in _SENT_END.split(para) if x.strip()]
+            keep = [x for x in sents if not bad.search(x)]
+            here += len(sents) - len(keep)
+            if keep:
+                paras.append(" ".join(keep))
+        if paras:
+            out[k], gone = "\n\n".join(paras), gone + here
+        else:
+            out[k] = text                                      # a section that would be left empty stays as written
+    return out, gone
 
 
 def outline_prompt(plan):
@@ -948,6 +1074,18 @@ def abstract_prompt(plan, sample):
 
 def instrument_prompt(plan):
     qual = plan.get("design") in QUALITATIVE or plan.get("instrument") in ("interview", "focus_group")
+    if qual and plan.get("instrument") == "focus_group":
+        # 7.5: a focus group's guide is written for a group (its own opening rules, questions that invite several views)
+        return ("You draft the FOCUS GROUP DISCUSSION GUIDE for a research proposal, from THE PLAN. Reply with JSON only:\n"
+                "{\"kind\": \"guide\", \"intro\": \"three sentences: thanks, what the discussion is about, and the ground rules (one person speaks at "
+                "a time, there are no right or wrong answers, what is said in the group stays in the group)\", "
+                "\"sections\": [{\"title\": \"Section A: Opening\", \"questions\": [\"...\"]}, {\"title\": \"Section B: <objective 1 in a few words>\", "
+                "\"questions\": [\"...\"]}]}\n"
+                "Section A: two easy opening questions everyone can answer. Then ONE section for EACH specific objective, in order, each "
+                "with three to five open questions addressed to the group ('What do people here think about…?', 'How do students in "
+                "your class usually…?'), each with a short follow-up probe in brackets where it helps. Plain words, one thing in each "
+                "question, nothing leading, nothing that asks anyone to say something personal in front of the group or that "
+                "identifies a person.\n\nTHE PLAN\n" + plan_block(plan))
     if qual:
         return ("You draft the INTERVIEW GUIDE for a research proposal, from THE PLAN. Reply with JSON only:\n"
                 "{\"kind\": \"guide\", \"intro\": \"two sentences that thank the participant and say what the interview is about\", "
@@ -1474,6 +1612,7 @@ KEY_HEADS = {"background": ["Background of the Study", "Background to the Study"
              "introduction": ["Introduction"], "aim": ["Aim and Objectives", "Aims and Objectives", "Aim/Objectives", "Aim", "Aims", "Objectives", "Purpose"],
              "methodology": ["Methodology", "Methods", "Method"], "analysis": ["Data Analysis", "Analysis"], "keywords": ["Keywords", "Key words"]}
 KEY_HEADS.update({k: [h] for k, _n, h in CH3_HEADS if k not in KEY_HEADS})
+KEY_HEADS["rigour"] = list(RIGOUR_HEADS.values()) + ["Validity and Reliability", "Trustworthiness", "Rigour of the Study"]
 _UH_CHAPTER = re.compile(r"^(?:chapter\s+(?:one|two|three|four|five|[1-5])\b.*|introduction|literature\s+review|"
                          r"review\s+of\s+(?:the\s+)?(?:related\s+)?literature|(?:research\s+)?methodology|research\s+proposal)$", re.I)
 

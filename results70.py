@@ -499,7 +499,14 @@ def clean_spec(raw):
                     if isinstance(x, (list, tuple)) and len(x) == 2 and str(x[0]) in ids and str(x[1]) in ids][:8],
     }
     part = str(raw.get("part") or "ch4")
-    return {"plan": plan, "vars": vars_, "cross": A.clean_cross(raw.get("cross"), vars_), "part": part if part in ("ch4", "ch5") else "ch4"}
+    out = {"plan": plan, "vars": vars_, "cross": A.clean_cross(raw.get("cross"), vars_), "part": part if part in ("ch4", "ch5") else "ch4"}
+    if raw.get("kind") == "qual":
+        # 7.5: a qualitative study's results: its transcripts (participants coded P1, P2…; never their names) and, for chapter
+        # five, the themes chapter four found (checked again against the transcripts before anything stands on them)
+        import qual75 as Q
+        out.update({"kind": "qual", "vars": [], "cross": {}, "people": Q.clean(raw.get("people")),
+                    "themes": raw.get("themes") if isinstance(raw.get("themes"), list) else []})
+    return out
 
 
 def missing(spec):
@@ -509,6 +516,12 @@ def missing(spec):
         need.append(("title", "the title of your study"))
     if not spec["plan"]["objectives"]:
         need.append(("objectives", "your study’s objectives (at least one)"))
+    if spec.get("kind") == "qual":
+        if not spec.get("people"):
+            need.append(("data", "your transcripts: the participants’ own words"))
+        elif spec["part"] == "ch5" and not spec.get("themes"):
+            need.append(("ch4", "chapter four first: the themes are found there"))
+        return need
     live = [v for v in spec["vars"] if v["id"] not in set(spec["plan"]["skip"])]
     if not live:
         need.append(("data", "your data: a file of the answers, or the counts typed in"))
