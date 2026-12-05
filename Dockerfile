@@ -41,6 +41,11 @@ COPY *.py *.json ./
 RUN python -m compileall -q /app \
     && useradd --uid 10001 --create-home --home-dir /home/app --shell /usr/sbin/nologin app
 ENV HOME=/home/app
+# 7.9 (a crowd must not bring it down): glibc's memory allocator, told to give memory back. With 32 threads each keeping
+# its own pool, the big blocks that hashing a password needs (32 MB each, scrypt) stayed with the process after use: a crowd
+# of sign-ins grew each server process from 180 MB to 600 MB and the 512 MB instance was stopped for memory (measured
+# 5 Dec 2026 with made-up people; with these three settings the processes stayed at 180 MB).
+ENV MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072
 USER app
 
 EXPOSE 8000
@@ -56,4 +61,10 @@ EXPOSE 8000
 # 3.4: 6 threads per worker (12 requests in flight): meetings add many quick requests (joining, the waiting room),
 # which shouldn't wait behind Remy's longer answers. LibreOffice itself runs one conversion at a time
 # (SOFFICE_AT_ONCE, in converters.py), so more threads don't mean more memory for conversions.
-CMD gunicorn --bind 0.0.0.0:${PORT:-8000} --timeout 240 --workers 2 --worker-class gthread --threads 6 app:app
+# 7.9 (a crowd must not bring it down): more threads, since most requests wait on the AI or on another service rather
+# than work (the long ones take turns in app.py, so threads are always left for signing in and quick requests); each
+# process is renewed now and then (memory), letting its last answers finish first: rarely (after 20,000 or so requests), since
+# a process starting again takes the half processor for some seconds, and a crowd felt every renewal as a pause.
+CMD gunicorn --bind 0.0.0.0:${PORT:-8000} --timeout 240 --graceful-timeout 240 --workers ${GUNICORN_WORKERS:-2} \
+    --worker-class gthread --threads ${GUNICORN_THREADS:-16} --max-requests 20000 --max-requests-jitter 5000 \
+    --worker-tmp-dir /dev/shm app:app

@@ -105,8 +105,15 @@ _LO_ITEMS = (
 _LO_MARK = "locked70"
 
 
+class LoProfileError(RuntimeError):
+    """7.9: the locked settings couldn't be written (a full disk, no memory left for /tmp): LibreOffice is NOT started then.
+    (Before 7.9 the failure was passed over and LibreOffice ran with its ordinary settings: found 5 Dec 2026, a profile made
+    while a crowd of made-up people filled the memory had LibreOffice's own settings and no lock.)"""
+
+
 def lo_seed(profile_dir):
-    """Makes profile_dir a LibreOffice profile with the settings above (once; LibreOffice keeps them from then on)."""
+    """Makes profile_dir a LibreOffice profile with the settings above (once; LibreOffice keeps them from then on). Raises
+    LoProfileError when they can't be written: LibreOffice must never run with a profile that isn't locked."""
     try:
         user = os.path.join(profile_dir, "user")
         mark = os.path.join(profile_dir, "." + _LO_MARK)
@@ -123,8 +130,8 @@ def lo_seed(profile_dir):
         os.replace(tmp, os.path.join(user, "registrymodifications.xcu"))
         with open(mark, "w") as fh:
             fh.write("1")
-    except OSError:
-        pass
+    except OSError as e:
+        raise LoProfileError("LibreOffice's locked settings couldn't be written") from e
     return profile_dir
 
 

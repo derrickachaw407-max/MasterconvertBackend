@@ -4511,7 +4511,7 @@ def _o_theme(prs):
     master = prs.slide_masters[0]
     th = {"cols": {}, "major": "Calibri", "minor": "Calibri", "map": {"bg1": "lt1", "tx1": "dk1", "bg2": "lt2", "tx2": "dk2"}}
     try:
-        theme = etree.fromstring(master.part.part_related_by(RT.THEME).blob)
+        theme = etree.fromstring(master.part.part_related_by(RT.THEME).blob, etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False))   # 7.9
         scheme = theme.find(".//" + qn("a:clrScheme"))
         for el in (scheme if scheme is not None else []):
             name = etree.QName(el).localname

@@ -49,8 +49,37 @@ import openpyxl
 from openpyxl.utils import get_column_letter
 from openpyxl.styles import Font as XlsxFont, PatternFill as XlsxPatternFill
 from lxml import etree
+
 import pypdf
 import pdfplumber
+
+
+# 7.9: PDFium (pypdfium2) is not safe to use from two threads at once: two people drawing PDF pages at the same moment in
+# one server process stopped the whole process (SIGABRT, "bad_variant_access", found with a crowd of made-up people on
+# 5 Dec 2026), and every request that process was answering failed with it. One document at a time, in each process.
+import threading as _threading
+_PDFIUM_LOCK = _threading.RLock()
+
+
+def _pdfium_picture(page, dpi, forms=False):
+    """(under _PDFIUM_LOCK) a page drawn as an RGB picture of our own; the page's drawing is closed here, under the lock,
+    not left to the garbage collector (which would close it later, in any thread, after its document was closed)"""
+    bitmap = page.render(scale=dpi / 72.0, may_draw_forms=forms)
+    try:
+        pil = bitmap.to_pil()
+        try:
+            return pil.convert("RGB")
+        finally:
+            pil.close()
+    finally:
+        bitmap.close()
+
+
+def _safe_xml(blob):
+    """7.9 (the owner's reel on security holes, 5 Dec 2026): a part of a person's own file read as XML with no entities
+    from outside it, no network and no DTD, whatever lxml's defaults are where the server is built (one reader a call:
+    lxml's readers aren't shared between threads)."""
+    return etree.fromstring(blob, etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, huge_tree=False))
 
 
 def _why_c(e):
@@ -749,7 +778,7 @@ def _extract_template_style(prs, content_layout):
         tag = "majorFont" if major else "minorFont"
         try:
             theme_part = master.part.part_related_by(_PPTX_RT.THEME)
-            theme_root = etree.fromstring(theme_part.blob)
+            theme_root = _safe_xml(theme_part.blob)
             font_el = theme_root.find(".//" + qn("a:fontScheme") + "/" + qn(f"a:{tag}") + "/" + qn("a:latin"))
             if font_el is not None and font_el.get("typeface"):
                 return font_el.get("typeface")
@@ -1003,12 +1032,40 @@ def _lo_profile_dir():
 _SOFFICE_SLOTS = max(1, min(8, int(os.environ.get("SOFFICE_AT_ONCE", "1") or 1)))
 
 
+# 7.9 (the owner, 5 Dec 2026: "it will not crush when a mass population starts using it"): a request waiting for its turn
+# holds one of its process's threads, so only a few may wait in each process; one more is answered "busy" at once (the app
+# tries again by itself) instead of tying up a thread that signing in or a quick request needs.
+CONVERT_BUSY = "Your file couldn't be started just now. Please try again in a moment."
+SOFFICE_BUSY = "The converter is busy right now. Please try again in a minute."
+_SLOT_WAITERS = {"soffice": 0, "p2w": 0}
+_SLOT_WAITERS_LOCK = threading.Lock()
+
+
+def _slot_waiters_max(kind):
+    try:
+        return max(0, min(20, int(os.environ.get({"soffice": "SOFFICE_WAITERS", "p2w": "P2W_WAITERS"}[kind], {"soffice": 2, "p2w": 1}[kind]))))
+    except (TypeError, ValueError):
+        return {"soffice": 2, "p2w": 1}[kind]
+
+
+def _slot_wait_begin(kind):
+    with _SLOT_WAITERS_LOCK:
+        if _SLOT_WAITERS[kind] >= _slot_waiters_max(kind):
+            raise ConversionError(CONVERT_BUSY)
+        _SLOT_WAITERS[kind] += 1
+
+
+def _slot_wait_end(kind):
+    with _SLOT_WAITERS_LOCK:
+        _SLOT_WAITERS[kind] = max(0, _SLOT_WAITERS[kind] - 1)
+
+
 def _soffice_slot(wait=150):
     """Waits for a free LibreOffice slot and returns its open lock file (closing it frees the slot)."""
     import fcntl
     import time as _time
-    deadline = _time.time() + wait
-    while True:
+
+    def try_once():
         for i in range(_SOFFICE_SLOTS):
             fh = open(os.path.join(tempfile.gettempdir(), f"docente-soffice-{i}.lock"), "w")
             try:
@@ -1016,9 +1073,22 @@ def _soffice_slot(wait=150):
                 return fh
             except OSError:
                 fh.close()
-        if _time.time() > deadline:
-            raise ConversionError("The converter is busy right now. Please try again in a minute.")
-        _time.sleep(0.25)
+        return None
+    fh = try_once()
+    if fh:
+        return fh
+    _slot_wait_begin("soffice")
+    try:
+        deadline = _time.time() + wait
+        while True:
+            fh = try_once()
+            if fh:
+                return fh
+            if _time.time() > deadline:
+                raise ConversionError(SOFFICE_BUSY)
+            _time.sleep(0.25)
+    finally:
+        _slot_wait_end("soffice")
 
 
 def _soffice_convert(src_path, target_format, out_dir):
@@ -1054,8 +1124,12 @@ def _soffice_convert_now(src_path, target_format, out_dir):
                 _note(_safe70.left_out_note(lost))      # (beside the file, never in it)
             except Exception:
                 pass
+        try:
+            lo = _safe70.lo_args(profile_dir)
+        except _safe70.LoProfileError:
+            raise ConversionError(SOFFICE_BUSY)         # 7.9: never LibreOffice without its locked settings (busy: try again)
         proc = subprocess.Popen(
-            _safe70.below(_safe70.lo_args(profile_dir) + ([f"--infilter={infilter}"] if infilter else [])
+            _safe70.below(lo + ([f"--infilter={infilter}"] if infilter else [])
                           + ["--convert-to", target_format, "--outdir", out_dir, open_path]),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True,
@@ -1442,7 +1516,7 @@ def _get_docx_comments(doc):
     for part in pkg.iter_parts():
         if part.partname == "/word/comments.xml":
             try:
-                root = etree.fromstring(part.blob)
+                root = _safe_xml(part.blob)
             except Exception:
                 return []
             comments = []
@@ -1499,7 +1573,7 @@ def _get_docx_notes(doc, part_name, note_tag):
     for part in pkg.iter_parts():
         if part.partname == part_name:
             try:
-                root = etree.fromstring(part.blob)
+                root = _safe_xml(part.blob)
             except Exception:
                 return []
             notes = []
@@ -1532,7 +1606,7 @@ def _iter_docx_charts(paragraph, doc):
                 continue
             try:
                 chart_part = doc.part.rels[r_id].target_part
-                root = etree.fromstring(chart_part.blob)
+                root = _safe_xml(chart_part.blob)
             except Exception:
                 continue
             title = None
@@ -1842,7 +1916,7 @@ def _get_docx_numbering_formats(doc):
     for part in pkg.iter_parts():
         if part.partname == "/word/numbering.xml":
             try:
-                numbering_root = etree.fromstring(part.blob)
+                numbering_root = _safe_xml(part.blob)
             except Exception:
                 return {}
             break
@@ -5311,17 +5385,30 @@ def _p2w_slot(wait=75):
     at once would not fit the server's memory. Returns the open lock file; closing it frees the slot."""
     import fcntl
     import time as _time
-    deadline = _time.time() + wait
-    while True:
+
+    def try_once():
         fh = open(os.path.join(tempfile.gettempdir(), "academic-home-p2w.lock"), "w")
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return fh
         except OSError:
             fh.close()
-        if _time.time() > deadline:
-            raise ConversionError(P2W_BUSY)
-        _time.sleep(0.25)
+            return None
+    fh = try_once()
+    if fh:
+        return fh
+    _slot_wait_begin("p2w")                       # 7.9: only a few wait in each process; one more is "busy" at once
+    try:
+        deadline = _time.time() + wait
+        while True:
+            fh = try_once()
+            if fh:
+                return fh
+            if _time.time() > deadline:
+                raise ConversionError(P2W_BUSY)
+            _time.sleep(0.25)
+    finally:
+        _slot_wait_end("p2w")
 
 
 _TOOL_NAMES = ("python-docx", "python-pptx", "steve canny", "openpyxl")
@@ -5934,7 +6021,7 @@ def _docx_comment_map(doc):
     try:
         for part in doc.part.package.iter_parts():
             if part.partname == "/word/comments.xml":
-                root = etree.fromstring(part.blob)
+                root = _safe_xml(part.blob)
                 for c in root.findall(qn("w:comment")):
                     text = _all_text_including_deletions(c).strip()
                     if text:
@@ -6919,16 +7006,20 @@ def _pdfed_fill_form(writer, answers, flatten=False):
 def _pdfed_render(pdf_path, k, dpi, unrotated=True):
     """Page k as a PIL picture (RGB) of its visible area; with unrotated=True as stored, not as turned."""
     import pypdfium2 as pdfium
-    doc = pdfium.PdfDocument(pdf_path)
-    try:
-        page = doc[k]
-        rot = page.get_rotation()
-        if unrotated and rot:
-            page.set_rotation(0)
-        img = page.render(scale=dpi / 72.0, may_draw_forms=True).to_pil().convert("RGB")
-        return img, rot
-    finally:
-        doc.close()
+    with _PDFIUM_LOCK:                                  # 7.9: one PDFium document at a time in this process
+        doc = pdfium.PdfDocument(pdf_path)
+        try:
+            page = doc[k]
+            try:
+                rot = page.get_rotation()
+                if unrotated and rot:
+                    page.set_rotation(0)
+                img = _pdfium_picture(page, dpi, forms=True)
+            finally:
+                page.close()
+            return img, rot
+        finally:
+            doc.close()
 
 
 def _pdfed_ocr_layer(img, dpi, work_dir, tag):
@@ -7265,23 +7356,32 @@ def pdf_to_images(src_path, out_dir, dpi=150, max_pages=60, password=None):
     """Each page as a JPG picture (as it's shown, turned pages included). Returns the paths."""
     import pypdfium2 as pdfium
     os.makedirs(out_dir, exist_ok=True)
-    try:
-        doc = pdfium.PdfDocument(src_path, password=password or None)
-    except Exception:
-        raise PdfEditError("This PDF couldn't be opened — if it has a password, type it first.")
-    try:
-        n = len(doc)
-        if n > max_pages:
-            raise PdfEditError(f"That's more than {max_pages} pages — please split the PDF first.")
-        out = []
-        for k in range(n):
-            img = doc[k].render(scale=dpi / 72.0).to_pil().convert("RGB")
-            p = os.path.join(out_dir, "page-%03d.jpg" % (k + 1))
-            img.save(p, "JPEG", quality=88)
-            out.append(p)
-        return out
-    finally:
-        doc.close()
+    out = []
+    for k in range(max_pages + 1):
+        # 7.9: one page drawn at a time under PDFium's lock (it is not safe in two threads at once); the picture is saved
+        # outside it, so two people's PDFs take turns page by page instead of one waiting for the other's whole file
+        with _PDFIUM_LOCK:
+            try:
+                doc = pdfium.PdfDocument(src_path, password=password or None)
+            except Exception:
+                raise PdfEditError("This PDF couldn't be opened — if it has a password, type it first.")
+            try:
+                n = len(doc)
+                if n > max_pages:
+                    raise PdfEditError(f"That's more than {max_pages} pages — please split the PDF first.")
+                if k >= n:
+                    break
+                page = doc[k]
+                try:
+                    img = _pdfium_picture(page, dpi)
+                finally:
+                    page.close()
+            finally:
+                doc.close()
+        p = os.path.join(out_dir, "page-%03d.jpg" % (k + 1))
+        img.save(p, "JPEG", quality=88)
+        out.append(p)
+    return out
 
 
 # ======================= 3.1: the Word editor (R17) =======================
@@ -7724,7 +7824,7 @@ def _wd_sources_part(doc):
             continue
         part = rel.target_part
         try:
-            root = etree.fromstring(part.blob, parser=etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False))
+            root = _safe_xml(part.blob)
         except Exception:
             continue
         if root.tag == _wd_bq("Sources"):
@@ -7954,7 +8054,7 @@ class _WdNotes:
                 break
         if self.part is not None:
             el = getattr(self.part, "_element", None)
-            self.root = el if el is not None else etree.fromstring(self.part.blob)
+            self.root = el if el is not None else _safe_xml(self.part.blob)
 
     def notes(self):
         if self.root is None:
@@ -7980,7 +8080,7 @@ class _WdNotes:
         name = "/word/%ss.xml" % self.tag
         self.part = Part(PackURI(name), _WD_NOTE_CT[self.kind], xml.encode("utf-8"), self.doc.part.package)
         self.doc.part.relate_to(self.part, _WD_NOTE_RT[self.kind])
-        self.root = etree.fromstring(self.part.blob)
+        self.root = _safe_xml(self.part.blob)
         # Word's settings name the two separator notes
         try:
             st = self.doc.settings.element
@@ -10628,7 +10728,7 @@ def _sd_presentation(head_font=None, text_font=None):
     master = prs.slide_master
     # ---- the theme: two fonts, black on white, the chart's colours for anything drawn (a chart, a shape someone adds)
     part = master.part.part_related_by(_PPTX_RT.THEME)
-    theme = etree.fromstring(part.blob)
+    theme = _safe_xml(part.blob)
     ns = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
     theme.set("name", "Academic-Home Plain")
     scheme = theme.find(".//" + ns + "clrScheme")

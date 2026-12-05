@@ -118,6 +118,43 @@ def _client_ip():
 limiter = Limiter(_client_ip, app=app, storage_uri="memory://", default_limits=["20000 per hour"])
 
 
+# 7.9 (a crowd must not bring it down): the request counter's own clean-up timer (the `limits` library's in-memory store)
+# is restarted by whichever request comes first after it stopped, with no lock: two requests at the same moment both
+# restarted it, and the second failed with "threads can only be started once", a fault answered as a server error
+# (found 5 Dec 2026 with a crowd of made-up people). The check and the start are made one at a time. If a later version
+# of the library no longer has that step, nothing is changed (it says so in the log).
+def _limits_timer_in_turns():
+    try:
+        import limits.storage.memory as _lm
+        name = "_MemoryStorage__schedule_expiry"
+        orig = getattr(_lm.MemoryStorage, name, None)
+        if orig is None or getattr(orig, "_ah79", False):
+            if orig is None:
+                logger.info("Limits: the in-memory store has no expiry timer step to guard (a newer library)")
+            return
+        lock = _threading.Lock()
+
+        def guarded(self):
+            with lock:
+                return orig(self)
+        guarded._ah79 = True
+        setattr(_lm.MemoryStorage, name, guarded)
+        # its clean-up runs beside the requests that read and drop the same counts: a count dropped in between made it
+        # fail in its own thread (a traceback in the log, the clean-up skipped): it now passes over such a count
+        tidy_name = "_MemoryStorage__expire_events"
+        tidy = getattr(_lm.MemoryStorage, tidy_name, None)
+        if tidy is not None and not getattr(tidy, "_ah79", False):
+            def tidy_guarded(self):
+                try:
+                    return tidy(self)
+                except (KeyError, RuntimeError):
+                    return None
+            tidy_guarded._ah79 = True
+            setattr(_lm.MemoryStorage, tidy_name, tidy_guarded)
+    except Exception as e:
+        logger.warning(f"Limits: the expiry timer could not be guarded ({type(e).__name__})")
+
+
 def _account_or_ip_key():
     """Counts requests per signed-in account rather than per network, so a
     whole school computer lab sharing one internet connection isn't treated
@@ -161,6 +198,7 @@ def _exempt_cors_preflight():
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("academic-home")
+_limits_timer_in_turns()          # (7.9: above, beside the limiter; called once the log is there)
 
 
 # ---------------------------------------------------------------- 6.6, round 128: the log never holds what a person typed
@@ -793,6 +831,40 @@ def init_db():
                     hour_started TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
             """)
+            # 7.9 (signing in, safely): what happened at sign-in, counted per account and kept two days (wrong passwords,
+            # codes sent, reset emails); one sign-in code waiting per account (its code and its ticket kept as keyed
+            # hashes); the phones and computers a person chose to remember for two-step sign-in (a keyed hash of the
+            # app's own random device id). Two-step sign-in is off until the person turns it on.
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS auth_events (
+                    id BIGSERIAL PRIMARY KEY,
+                    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS auth_events_user_kind ON auth_events (user_id, kind, at)")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS login_codes (
+                    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    code_hash TEXT NOT NULL,
+                    ticket_hash TEXT NOT NULL UNIQUE,
+                    why TEXT NOT NULL,
+                    device_hash TEXT,
+                    expires_at TIMESTAMPTZ NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    sent_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS trusted_devices (
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    device_hash TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    PRIMARY KEY (user_id, device_hash)
+                )
+            """)
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS two_step BOOLEAN NOT NULL DEFAULT FALSE")
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS paystack_payments (
                     reference TEXT PRIMARY KEY,
@@ -1545,6 +1617,269 @@ def _verify_info(row, sent=None):
     return info
 
 
+# ---------- 7.9: signing in, safely ----------
+# The owner, 5 Dec 2026 13:23 (with a reel on "7 security holes"): "Use this information to enforce the app's security".
+# Of the seven, this server still had one open: broken authentication. So: wrong passwords are counted per ACCOUNT in the
+# database (across every worker and every restart, from every network); after LOGIN_THROTTLE_AT of them in
+# LOGIN_THROTTLE_MIN minutes the right password alone no longer signs in: a 6-digit code goes to the account's email
+# first, so the owner still gets in and someone holding a guessed or stolen password does not. Two-step sign-in (a switch
+# the person turns on) asks for the same code on a phone or computer the account hasn't been signed in on before (it can
+# be remembered). The password can be changed while signed in (the current one first) and every other device signed out.
+# A new email address needs the password, and the old address is told. Reset emails: at most RESET_PER_HOUR an hour for
+# one account, from anywhere. Passwords that lists of stolen passwords try first are refused. Codes, tickets and device ids
+# are kept only as keyed hashes; what happened at sign-in is kept AUTH_EVENTS_KEEP_DAYS days (the privacy notice says so).
+LOGIN_THROTTLE_AT = 5
+LOGIN_THROTTLE_MIN = 15
+LOGIN_CODE_MINUTES = 10
+LOGIN_CODE_TRIES = 5
+LOGIN_CODES_PER_HOUR = 6
+LOGIN_CODE_RESEND_S = 45
+RESET_PER_HOUR = 3
+TRUSTED_DEVICE_DAYS = 180
+AUTH_EVENTS_KEEP_DAYS = 2
+SUPPORT_ADDRESS = "support.docente@gmail.com"
+WEAK_PASSWORD_SAY = "That password is too easy to guess. Try a few words together, or a longer mix that isn't your name or email."
+
+_COMMON_PASSWORDS = frozenset("""
+password passw0rd p@ssword p@ssw0rd password1 password12 password123 passwords qwerty qwerty1 qwerty123 qwertyuiop
+qwertyui asdfghjkl asdfghjk zxcvbnm zxcvbnm1 1q2w3e4r 1q2w3e4r5t 1qaz2wsx 1qazxsw2 zaq12wsx iloveyou iloveyou1 iloveu
+letmein letmein1 welcome welcome1 welcome123 admin admin123 administrator abc12345 abcd1234 abcdefgh 12345678 123456789
+1234567890 11111111 00000000 88888888 87654321 98765432 trustno1 sunshine princess football baseball basketball superman
+batman dragon monkey master shadow michael jennifer jordan23 starwars whatever freedom computer internet secret secret123
+changeme default student students teacher school college university education academic academichome docente ramz
+remy ghana accra kumasi nigeria lagos africa jesus jesus123 godisgood blessed blessing chelsea arsenal liverpool
+barcelona realmadrid manchester google facebook samsung iphone android
+""".split())
+_PW_RUNS = ("01234567890123456789", "98765432109876543210", "abcdefghijklmnopqrstuvwxyz", "zyxwvutsrqponmlkjihgfedcba",
+            "qwertyuiopasdfghjklzxcvbnm", "mnbvcxzlkjhgfdsapoiuytrewq", "1qaz2wsx3edc4rfv5tgb6yhn7ujm8ik9ol0p",
+            "1q2w3e4r5t6y7u8i9o0p")
+
+
+def _weak_password(pw, email="", name=""):
+    """None for a password that's hard to guess; else why not (a run of keys, a very common one, the person's own name or
+    email with a little added). Length is checked where it always was (8 to 200)."""
+    p = str(pw or "").lower()
+    if len(set(p)) <= 2:
+        return "repeat"
+    core = re.sub(r"^[\d\W_]+|[\d\W_]+$", "", p)          # "Password123!" -> "password"
+    if p in _COMMON_PASSWORDS or (len(core) >= 4 and core in _COMMON_PASSWORDS):
+        return "common"
+    if any(p in run for run in _PW_RUNS) or (len(core) >= 6 and any(core in run for run in _PW_RUNS)):
+        return "run"
+    letters = re.sub(r"[^a-z]", "", p)
+    mine = [re.sub(r"[^a-z]", "", (email or "").split("@")[0].lower())] + re.findall(r"[a-z]{4,}", str(name or "").lower())
+    for part in mine:
+        if len(part) >= 4 and part in letters and len(p) - len(part) < 6:
+            return "yours"
+    return None
+
+
+def _mask_email(email):
+    local, _, dom = str(email or "").partition("@")
+    if not dom:
+        return "your email"
+    return (local[:2] if len(local) > 3 else local[:1]) + "•••@" + dom
+
+
+def _device_hash(device_id):
+    d = str(device_id or "")
+    if not _DEVICE_RE.match(d):
+        return None
+    return hmac.new((SECRET_KEY or "docente").encode(), f"device:{d}".encode(), hashlib.sha256).hexdigest()
+
+
+def _login_code_hash(user_id, code, ticket_hash):
+    return hmac.new((SECRET_KEY or "docente").encode(), f"login:{user_id}:{ticket_hash}:{code}".encode(), hashlib.sha256).hexdigest()
+
+
+def _auth_event(cur, user_id, kind):
+    cur.execute("INSERT INTO auth_events (user_id, kind) VALUES (%s, %s)", (user_id, kind))
+
+
+def _auth_count(cur, user_id, kind, minutes):
+    if user_id is None:
+        cur.execute("SELECT count(*) AS n FROM auth_events WHERE user_id IS NULL AND kind = %s AND at > now() - make_interval(mins => %s)",
+                    (kind, int(minutes)))
+    else:
+        cur.execute("SELECT count(*) AS n FROM auth_events WHERE user_id = %s AND kind = %s AND at > now() - make_interval(mins => %s)",
+                    (user_id, kind, int(minutes)))
+    return int((cur.fetchone() or {}).get("n") or 0)
+
+
+def _auth_tidy(cur, every=40):
+    """now and then (1 call in EVERY): what is older than its keeping time goes"""
+    if secrets.randbelow(every) == 0:
+        cur.execute("DELETE FROM auth_events WHERE at < now() - make_interval(days => %s)", (AUTH_EVENTS_KEEP_DAYS,))
+        cur.execute("DELETE FROM login_codes WHERE expires_at < now() - interval '1 day'")
+        cur.execute("DELETE FROM trusted_devices WHERE created_at < now() - make_interval(days => %s)", (TRUSTED_DEVICE_DAYS,))
+
+
+def _mail_later(to, subject, body):
+    """a short email about the account's safety, sent beside the request (it never holds the answer up)"""
+    if not to or not _email_ready():
+        return
+
+    def go():
+        try:
+            send_email(to, subject, body)
+        except Exception as e:
+            logger.warning(f"Couldn't send a security email: {e.__class__.__name__}")
+    _threading.Thread(target=go, daemon=True).start()
+
+
+def _security_mail(row, kind, to=None, extra=""):
+    first = (str(row.get("name") or "").strip().split() or ["there"])[0]
+    say = {
+        "throttle": ("Someone tried to sign in to your Academic-Home account",
+                     "Someone typed a wrong password for your account several times. For a while, signing in also needs a "
+                     "code we send to this email, so a password alone won't open your account.\n\nIf it was you, there is "
+                     "nothing to do. If it wasn't, change your password in Academic-Home (Your account, Sign-in and security)."),
+        "password": ("Your Academic-Home password was changed",
+                     "Your password was just changed, and every other phone or computer was signed out.\n\nIf you didn't "
+                     f"do this, reset your password now (“Forgot password?” on the sign-in screen) and write to {SUPPORT_ADDRESS}."),
+        "two_step_on": ("Two-step sign-in is on",
+                        "Two-step sign-in is now on for your account: signing in with your password on a new phone or "
+                        "computer also needs a code we send to this email.\n\nIf you didn't turn it on, change your password."),
+        "two_step_off": ("Two-step sign-in is off",
+                         "Two-step sign-in was turned off for your account.\n\nIf you didn't do this, change your password "
+                         "now and turn it back on (Your account, Sign-in and security)."),
+        "email_changed": ("Your Academic-Home email was changed",
+                          f"Your account's email address was changed to {extra}, so this address won't be used for it any "
+                          f"more.\n\nIf you didn't do this, write to {SUPPORT_ADDRESS} straight away."),
+    }.get(kind)
+    if say:
+        _mail_later(to or row.get("email"), say[0], f"Hi {first},\n\n{say[1]}\n\n— Academic-Home")
+
+
+def _login_code_email(name, code, why):
+    first = (str(name or "").strip().split() or ["there"])[0]
+    reason = ("Someone typed a wrong password for your account several times, so signing in needs this code too."
+              if why == "throttle" else "Two-step sign-in is on for your account.")
+    text = (f"Hi {first},\n\nYour Academic-Home sign-in code is:\n\n    {code}\n\nIt expires in {LOGIN_CODE_MINUTES} minutes. "
+            f"{reason}\n\nIf you weren't signing in, don't share this code: someone may know your password. Change it in "
+            "Academic-Home (Your account, Sign-in and security).\n\n— Academic-Home")
+    spaced = " ".join(code)
+    page = (
+        '<div style="background:#f2f3f7;padding:32px 12px;font-family:Segoe UI,Helvetica,Arial,sans-serif;color:#14161c">'
+        '<div style="max-width:440px;margin:0 auto;background:#ffffff;border-radius:18px;padding:30px 26px;border:1px solid #e3e5ec">'
+        '<div style="font-size:20px;font-weight:800;letter-spacing:-.01em">Academic-Home</div>'
+        f'<p style="font-size:16px;line-height:1.5;margin:18px 0 6px">Hi {html.escape(first)},</p>'
+        '<p style="font-size:16px;line-height:1.5;margin:0 0 18px">Here is your sign-in code:</p>'
+        f'<div style="font-size:34px;font-weight:800;letter-spacing:.18em;text-align:center;background:#fff7e6;border:1px solid #f1d38a;'
+        f'border-radius:14px;padding:16px 8px;color:#14161c">{spaced}</div>'
+        f'<p style="font-size:14px;line-height:1.5;color:#4b5060;margin:18px 0 0">It expires in {LOGIN_CODE_MINUTES} minutes. '
+        f'{html.escape(reason)} If you weren\'t signing in, don\'t share this code: change your password.</p>'
+        '</div></div>')
+    return text, page
+
+
+def _send_login_code(row, why, device_hash=None, ticket_hash=None):
+    """A fresh sign-in code by email, replacing any earlier one. A new sign-in makes a new ticket; "send a new code" keeps
+    the ticket it was given (TICKET_HASH). Returns (ticket or None, None) or (None, (message, status, retry_after))."""
+    if not _email_ready():
+        return None, ("We can't send your sign-in code right now. Please try again in a few minutes.", 503, 0)
+    uid = row["id"]
+    ticket = None
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            if _auth_count(cur, uid, "login_code", 60) >= LOGIN_CODES_PER_HOUR:
+                return None, ("That's a lot of sign-in codes in an hour. Please wait a little, then try again.", 429, 600)
+            if ticket_hash is None:
+                ticket = secrets.token_urlsafe(24)
+                th = hashlib.sha256(ticket.encode()).hexdigest()
+            else:
+                th = ticket_hash
+            code = f"{secrets.randbelow(1000000):06d}"
+            cur.execute(
+                "INSERT INTO login_codes (user_id, code_hash, ticket_hash, why, device_hash, expires_at, attempts, sent_at) "
+                "VALUES (%s, %s, %s, %s, %s, now() + make_interval(mins => %s), 0, now()) ON CONFLICT (user_id) DO UPDATE SET "
+                "code_hash = EXCLUDED.code_hash, ticket_hash = EXCLUDED.ticket_hash, why = EXCLUDED.why, "
+                "device_hash = COALESCE(EXCLUDED.device_hash, login_codes.device_hash), expires_at = EXCLUDED.expires_at, "
+                "attempts = 0, sent_at = now()",
+                (uid, _login_code_hash(uid, code, th), th, why, device_hash, LOGIN_CODE_MINUTES))
+            _auth_event(cur, uid, "login_code")
+        conn.commit()
+    finally:
+        conn.close()
+    text, page = _login_code_email(row.get("name"), code, why)
+    try:
+        send_email(row["email"], f"{code} is your Academic-Home sign-in code", text, page)
+    except Exception as e:
+        logger.warning(f"Couldn't send a sign-in code to user {uid}: {e.__class__.__name__}")
+        _email_send_result(False, e, row["email"])
+        return None, ("We couldn't send your sign-in code just now. Please try again in a moment.", 503, 0)
+    _email_send_result(True)
+    return (ticket or ""), None
+
+
+def _login_wrong(row):
+    """A wrong password: counted for the account (or, for an address with no account, the same work done for nobody, so
+    the two take the same time). The account's owner is told once a day when the count reaches LOGIN_THROTTLE_AT."""
+    tell = False
+    try:
+        conn = get_db()
+        try:
+            with conn.cursor() as cur:
+                uid = row["id"] if row else None
+                _auth_event(cur, uid, "pw_wrong")
+                n = _auth_count(cur, uid, "pw_wrong", LOGIN_THROTTLE_MIN)
+                if uid and n == LOGIN_THROTTLE_AT and _auth_count(cur, uid, "throttle_mail", 24 * 60) == 0:
+                    _auth_event(cur, uid, "throttle_mail")
+                    tell = True
+                _auth_tidy(cur)
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"Couldn't count a wrong password: {_why(e)}")
+    if tell:
+        logger.warning(f"Sign-in: {LOGIN_THROTTLE_AT} wrong passwords in {LOGIN_THROTTLE_MIN} minutes for user {row['id']}: a code is asked now")
+        _security_mail(row, "throttle")
+
+
+def _login_step(row, device_id):
+    """the second step this sign-in needs: "throttle" (wrong passwords lately), "two_step" (a device not remembered) or None"""
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            if _auth_count(cur, row["id"], "pw_wrong", LOGIN_THROTTLE_MIN) >= LOGIN_THROTTLE_AT:
+                return "throttle"
+            if row.get("two_step"):
+                dh = _device_hash(device_id)
+                if not dh:
+                    return "two_step"
+                cur.execute("SELECT 1 FROM trusted_devices WHERE user_id = %s AND device_hash = %s "
+                            "AND created_at > now() - make_interval(days => %s)", (row["id"], dh, TRUSTED_DEVICE_DAYS))
+                if not cur.fetchone():
+                    return "two_step"
+    finally:
+        conn.close()
+    return None
+
+
+def _login_cleared(user_id):
+    """a sign-in that went through: the wrong passwords before it no longer count"""
+    try:
+        conn = get_db()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM auth_events WHERE user_id = %s AND kind = 'pw_wrong'", (user_id,))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"Couldn't clear the wrong passwords of user {user_id}: {_why(e)}")
+
+
+def _keep_only_this_device(cur, user_id, device_id):
+    dh = _device_hash(device_id)
+    if dh:
+        cur.execute("DELETE FROM trusted_devices WHERE user_id = %s AND device_hash <> %s", (user_id, dh))
+    else:
+        cur.execute("DELETE FROM trusted_devices WHERE user_id = %s", (user_id,))
+
+
 # ---------- free Pro for everyone (October 2026) ----------
 def _promo_until():
     if not PROMO_PRO_UNTIL or PROMO_PRO_UNTIL.strip().lower() in ("off", "no", "false", "0"):
@@ -1822,6 +2157,9 @@ def user_row_to_dict(row):
         "plan_expires_at": exp.isoformat() if exp and not _pass_expired(row) else None,
         "remy_credits": (row.get("remy_credits") or 0) if hasattr(row, "get") else 0,
         "memory_enabled": _memory_on(row),
+        # 7.9: Sign-in and security: whether the account has a password (else it signs in with Google), and two-step sign-in
+        "has_password": bool(row.get("password_hash")) if hasattr(row, "get") else False,
+        "two_step": bool(row.get("two_step")) if hasattr(row, "get") else False,
         # Where Pro came from — the app describes it truthfully: a store plan
         # renews, a Paystack pass or a bonus month runs to its date.
         "plan_source": (row.get("plan_source") if hasattr(row, "get") else None) if (row.get("plan") if hasattr(row, "get") else None) != "free" else None,
@@ -2065,6 +2403,235 @@ def _once(fn):
             raise
 
     return wrapper
+
+
+# ---------- 7.9: taking turns under a crowd ----------
+# The owner, 5 Dec 2026 13:37: "I want the app in such a way that, it will not crush when a mass population starts using
+# it." Every request is answered by one of a server process's threads (gunicorn: 2 processes x 16 threads on each
+# instance, the Dockerfile). A request that waits on the AI (up to three minutes for research writing) or for a turn at
+# LibreOffice holds its thread the whole time: with enough of them, signing in and every quick request queue behind and
+# the server looks down. So the work that waits long takes turns PER PROCESS: at most AT_ONCE of a kind run at once, at
+# most WAITING more wait (WAIT seconds at most) for a turn, and past that the answer is an immediate, polite "busy" (503
+# with Retry-After, nothing taken: the app tries again by itself). Of a process's 16 threads at most 12 hold long work,
+# so 4 are always left for signing in and the quick requests. A streamed answer keeps its turn until its last line has
+# gone. The numbers can be raised in Render's environment for a bigger instance (AI_AT_ONCE, FILES_AT_ONCE, …).
+def _env_int(name, default, lo=1, hi=200):
+    try:
+        return max(lo, min(hi, int(os.environ.get(name, default))))
+    except (TypeError, ValueError):
+        return default
+
+
+BUSY_RETRY_S = 20
+BUSY_SAY = "That couldn't start just now. Please try again in a moment."   # (true for every app: 7.9's tries again by itself and says so; no word of other people: the owner, 5 Dec 15:20)
+import converters as _converters_mod                 # (its busy words: a conversion turned away is a "busy" too)
+_CONVERT_BUSY_SAYS = {_converters_mod.CONVERT_BUSY, _converters_mod.SOFFICE_BUSY, _converters_mod.P2W_BUSY}
+_TURN_KINDS = {
+    # anything that waits on the AI (Ramz, research, slides, quizzes, notes…)
+    "ai": {"at_once": _env_int("AI_AT_ONCE", 6), "waiting": _env_int("AI_WAITING", 2, 0), "wait": 25},
+    # research writing and its checks: long, and heavy on the processor (the sentence checks), so fewer at once
+    "research": {"at_once": _env_int("RESEARCH_AT_ONCE", 2), "waiting": _env_int("RESEARCH_WAITING", 2, 0), "wait": 40},
+    # a person's file opened, turned into another, or drawn page by page: heavy on memory (512 MB on the instance today,
+    # about half of it the server itself), so two at a time in each process; LibreOffice and PDF to Word keep their own
+    # one-at-a-time turn on top of this
+    "files": {"at_once": _env_int("FILES_AT_ONCE", 2), "waiting": _env_int("FILES_WAITING", 2, 0), "wait": 30},
+}
+_TURNS = {}
+_TURNS_LOCK = _threading.Lock()
+TURN_MAX_S = 660          # a turn held longer than the longest request (research writing, about 5 minutes) was never given back:
+                          # it is taken back, so a fault can never shut a kind of work out for good
+
+
+def _turn_state(kind):
+    pid = os.getpid()
+    with _TURNS_LOCK:
+        st = _TURNS.get(kind)
+        if not st or st["pid"] != pid:
+            st = _TURNS[kind] = {"pid": pid, "cond": _threading.Condition(_threading.Lock()), "held": {}, "waiting": 0, "n": 0}
+        return st
+
+
+def _turn_expire(st, kind):
+    """(under st["cond"]) turns held past TURN_MAX_S are taken back, and said in the log (no person's data)"""
+    now = time.monotonic()
+    old = [t for t, t0 in st["held"].items() if now - t0 > TURN_MAX_S]
+    for t in old:
+        st["held"].pop(t, None)
+    if old:
+        logger.warning(f"Turns: {len(old)} {kind} turn(s) held past {TURN_MAX_S} s were taken back")
+
+
+def _turn_take(kind):
+    """a turn of KIND, or None (busy): at once if one is free, else a short wait in line if the line isn't full"""
+    spec, st = _TURN_KINDS[kind], _turn_state(kind)
+    deadline = time.monotonic() + spec["wait"]
+    with st["cond"]:
+        _turn_expire(st, kind)
+        if len(st["held"]) >= spec["at_once"]:
+            if st["waiting"] >= spec["waiting"]:
+                return None
+            st["waiting"] += 1
+            try:
+                while len(st["held"]) >= spec["at_once"]:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return None
+                    st["cond"].wait(min(left, 5.0))
+                    _turn_expire(st, kind)
+            finally:
+                st["waiting"] -= 1
+        st["n"] += 1
+        tid = st["n"]
+        st["held"][tid] = time.monotonic()
+        return tid
+
+
+def _turn_give(kind, tid):
+    st = _turn_state(kind)
+    with st["cond"]:
+        if st["held"].pop(tid, None) is not None:
+            st["cond"].notify()
+
+
+def _busy_reply(kind, retry_after=None):
+    wait = int(retry_after or BUSY_RETRY_S)
+    r = jsonify({"error": BUSY_SAY, "busy": True, "retry_after": wait})
+    r.status_code = 503
+    r.headers["Retry-After"] = str(wait)
+    logger.info(f"Busy: a {kind} request was asked to come back in {wait} s")
+    return r
+
+
+def _turns(kind):
+    """the route takes a turn of KIND (see _TURN_KINDS) before it runs"""
+    def deco(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            if request.method == "OPTIONS":
+                return fn(*args, **kwargs)
+            tid = _turn_take(kind)
+            if tid is None:
+                return _busy_reply(kind)
+            done = {"yes": False}
+
+            def give_back():
+                if not done["yes"]:
+                    done["yes"] = True
+                    _turn_give(kind, tid)
+            try:
+                resp = app.make_response(fn(*args, **kwargs))
+            except Exception:
+                give_back()
+                raise
+            # An answer written while it is sent (Ramz's words as they come) keeps its turn until its last line has gone:
+            # the work is still being done. A file (direct_passthrough: Werkzeug hands the file itself to the server, and the
+            # response's own close callbacks are then never called) is already made: its turn is given back now, and a slow
+            # phone downloading it holds no one else up.
+            if resp.is_streamed and not resp.direct_passthrough:
+                # given back when its last line has gone, or when the answer is closed (a phone that went away), whichever
+                # comes first (a client that reads to the end without closing still gives the turn back)
+                inner = resp.response
+
+                def lines():
+                    try:
+                        for piece in inner:
+                            yield piece
+                    finally:
+                        try:
+                            close = getattr(inner, "close", None)
+                            if close:
+                                close()
+                        finally:
+                            give_back()
+                resp.response = lines()
+                resp.call_on_close(give_back)
+            else:
+                give_back()
+            return resp
+        return wrapper
+    return deco
+
+
+# 7.9: a password is hashed in turns. Werkzeug's scrypt (the hash every password here has had since 3.x) needs about 32 MB of
+# memory and a few hundredths of a second for each sign-in, sign-up or new password. A class signing in at the start of a
+# lecture asks for dozens at once: with 32 threads on a 512 MB instance, that alone would be more memory than there is,
+# and the server would be stopped by the system. So at most PW_AT_ONCE hashes run at once in each process (the rest wait
+# their turn, a few hundredths of a second each), and past PW_WAIT seconds in line the answer is "busy" (503), nothing
+# changed. The fixed stand-in hash for an unknown address is made the same way as real ones, so an unknown address takes
+# the same time as a wrong password.
+PW_AT_ONCE = _env_int("PW_AT_ONCE", 2)
+PW_WAITING = _env_int("PW_WAITING", 4, 0)        # at most this many wait in line in each process (the threads left answer the rest)
+PW_WAIT = 10
+PW_BUSY_RETRY_S = 5
+_PW_TURN = {"pid": 0, "sem": None, "waiting": 0}
+_PW_LOCK = _threading.Lock()
+
+
+class _BusyError(Exception):
+    """raised where work can't be given a turn: answered as "busy" (503, Retry-After), nothing done"""
+    def __init__(self, kind, retry_after=None):
+        super().__init__(kind)
+        self.kind, self.retry_after = kind, retry_after
+
+
+def _pw_sem():
+    with _PW_LOCK:
+        if _PW_TURN["pid"] != os.getpid() or _PW_TURN["sem"] is None:
+            _PW_TURN.update(pid=os.getpid(), sem=_threading.BoundedSemaphore(PW_AT_ONCE), waiting=0)
+        return _PW_TURN["sem"]
+
+
+def _pw_turn():
+    """a turn to hash a password: at once if one is free, else a short wait in a short line, else busy"""
+    sem = _pw_sem()
+    if sem.acquire(blocking=False):
+        return sem
+    with _PW_LOCK:
+        if _PW_TURN["waiting"] >= PW_WAITING:
+            raise _BusyError("sign-in", PW_BUSY_RETRY_S)
+        _PW_TURN["waiting"] += 1
+    try:
+        got = sem.acquire(timeout=PW_WAIT)
+    finally:
+        with _PW_LOCK:
+            _PW_TURN["waiting"] -= 1
+    if not got:
+        raise _BusyError("sign-in", PW_BUSY_RETRY_S)
+    return sem
+
+
+def _pw_hash(password):
+    sem = _pw_turn()
+    try:
+        return generate_password_hash(password)
+    finally:
+        sem.release()
+
+
+def _pw_check(stored, password):
+    sem = _pw_turn()
+    try:
+        return check_password_hash(stored, password)
+    finally:
+        sem.release()
+
+
+_PW_DUMMY = generate_password_hash(secrets.token_hex(16))      # the stand-in for an unknown address: made as real ones are
+
+
+@app.errorhandler(_BusyError)
+def _busy_error(e):
+    return _busy_reply(e.kind, e.retry_after)
+
+
+def _turns_now():
+    """how busy this process is (for /api/health): {kind: [running, waiting]}"""
+    out = {}
+    for k in _TURN_KINDS:
+        st = _turn_state(k)
+        with st["cond"]:
+            out[k] = [len(st["held"]), st["waiting"]]
+    return out
 
 
 def _once_logged(cur, user_id):
@@ -5306,7 +5873,7 @@ def add_cors_headers(resp):
     # were refused by every browser before they reached the server, since 3.x: the tests' stand-in server allowed them.
     resp.headers["Access-Control-Allow-Methods"] = "POST, GET, PUT, PATCH, DELETE, OPTIONS"
     resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Device, X-Collect-Key"      # 4.9: X-Device (sent with /api/auth/me since 4.1) was refused by browsers; 7.5: a survey's collecting key
-    resp.headers["Access-Control-Expose-Headers"] = "X-Batch-Summary, X-Docente-Note, X-Size-Info"
+    resp.headers["Access-Control-Expose-Headers"] = "X-Batch-Summary, X-Docente-Note, X-Size-Info, Retry-After"   # 7.9: how long a "busy" asks the app to wait
     # 3.11: the browser may remember a preflight's answer for two hours (it asked before almost every request)
     if request.method == "OPTIONS":
         resp.headers["Access-Control-Max-Age"] = "7200"
@@ -5319,6 +5886,25 @@ def add_cors_headers(resp):
         resp.headers.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
     if request.headers.get("Authorization") and "Cache-Control" not in resp.headers:
         resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.after_request
+def _busy_is_503(resp):
+    """7.9: a conversion turned away because too many wait for LibreOffice or PDF to Word (converters' busy words) is
+    answered as every "busy" is: 503 with Retry-After and "busy": true, so the app tries again by itself and an answer kept
+    for a repeated request (_once) is not this one."""
+    try:
+        if resp.status_code in (402, 409, 422, 500, 502) and resp.mimetype == "application/json" and not resp.direct_passthrough \
+                and not resp.is_streamed and not resp.headers.get("Content-Encoding"):
+            j = resp.get_json(silent=True)
+            if isinstance(j, dict) and j.get("error") in _CONVERT_BUSY_SAYS:
+                j["busy"], j["retry_after"] = True, BUSY_RETRY_S
+                resp.set_data(json.dumps(j))
+                resp.status_code = 503
+                resp.headers["Retry-After"] = str(BUSY_RETRY_S)
+    except Exception:
+        pass
     return resp
 
 
@@ -5437,7 +6023,7 @@ def move_put():
         spare = 0
     if total + len(data) > MOVE_ALL_MAX or spare - len(data) < MOVE_DISK_SPARE:
         logger.warning(f"Move: no room for a part of {len(data) // 1024} KB ({total // (1024 * 1024)} MB waiting)")
-        return jsonify({"error": "Lots of people are moving right now. Please try again in a few minutes."}), 503
+        return jsonify({"error": "That couldn't move just now. Please try again in a few minutes."}), 503
     mid = secrets.token_urlsafe(24)
     tmp = os.path.join(MOVE_DIR, f"{mid}.{owner}.tmp")
     with open(tmp, "wb") as f:
@@ -5480,7 +6066,22 @@ def move_get(mid):
 
 @app.route("/api/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "email": _email_ready(),
+    # 7.9: also whether the database answers (Render's Health Check Path can be /api/health: an instance that stops
+    # answering is restarted, and a deploy switches over only once the new one answers). The answer is 200 whenever this
+    # process answers: a database that is away is said ("db": false), not a reason to restart the server again and again.
+    db = None
+    if DATABASE_URL:
+        try:
+            conn = get_db()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1 AS ok")
+                    db = bool(cur.fetchone())
+            finally:
+                conn.close()
+        except Exception:
+            db = False
+    return jsonify({"status": "ok", "db": db, "email": _email_ready(),
                     "promo_until": _promo_until().isoformat() if _promo_active() else None})
 
 
@@ -5590,7 +6191,7 @@ def music_about():
 
 
 @app.route("/api/auth/signup", methods=["POST", "OPTIONS"])
-@limiter.limit("10 per hour")
+@limiter.limit("10 per minute; 40 per hour")         # 7.9: a class signing up together on one network (was 10 an hour)
 def signup():
     if request.method == "OPTIONS":
         return "", 204
@@ -5614,6 +6215,8 @@ def signup():
         return jsonify({"error": "Password must be at least 8 characters"}), 400
     if len(password) > 200:
         return jsonify({"error": "That password is too long (200 characters max)"}), 400
+    if _weak_password(password, email, name):          # 7.9
+        return jsonify({"error": WEAK_PASSWORD_SAY, "weak": True, "field": "password"}), 400
     friend_code = _clean_code(data.get("referral_code"))
 
     conn = get_db()
@@ -5634,7 +6237,7 @@ def signup():
                     RETURNING *
                     """,
                     # Accounts made while email isn't set up count as confirmed, like the older ones.
-                    (name, email, generate_password_hash(password), referral_code, not _email_configured(), friend_code or None),
+                    (name, email, _pw_hash(password), referral_code, not _email_configured(), friend_code or None),
                 )
                 row = cur.fetchone()
             except psycopg2.errors.UniqueViolation:
@@ -5657,7 +6260,10 @@ def signup():
 
 
 @app.route("/api/auth/login", methods=["POST", "OPTIONS"])
-@limiter.limit("10 per minute; 30 per hour")
+# 7.9: a whole class on one school network, or thousands of phones behind one mobile network's address, sign in from the
+# same address: the limit per address is wide (it stops one machine hammering), and each account is guarded on its own
+# (a code by email after wrong passwords, _login_step), whichever address the tries come from.
+@limiter.limit("30 per minute; 300 per hour")
 def login():
     if request.method == "OPTIONS":
         return "", 204
@@ -5686,17 +6292,123 @@ def login():
     # measurably faster than a wrong-password case, which is exactly
     # the kind of timing gap that lets an attacker enumerate which
     # emails have accounts without ever seeing a password.
-    dummy_hash = "pbkdf2:sha256:600000$0000000000000000$0000000000000000000000000000000000000000000000000000000000000000"
-    stored_hash = (row["password_hash"] if row and row["password_hash"] else dummy_hash)
-    password_ok = check_password_hash(stored_hash, password)
+    stored_hash = (row["password_hash"] if row and row["password_hash"] else _PW_DUMMY)   # 7.9: made as real ones are (same time)
+    password_ok = _pw_check(stored_hash, password)
 
     if not row or not row["password_hash"] or not password_ok:
+        _login_wrong(row if row and row["password_hash"] else None)
         return jsonify({"error": "Incorrect email or password"}), 401
+
+    # 7.9: a second step when wrong passwords were typed for this account lately, or when two-step sign-in is on and this
+    # phone or computer isn't remembered: a code goes to the account's email first. (428 with words: an app from before
+    # 7.9 shows them; 7.9 shows its code screen.)
+    device = request.headers.get("X-Device", "")
+    step = _login_step(row, device)
+    if step:
+        ticket, err = _send_login_code(row, step, _device_hash(device))
+        if err:
+            msg, status, wait = err
+            if step == "throttle" and status == 503:
+                msg = f"Too many wrong passwords were typed for this account. Please try again in {LOGIN_THROTTLE_MIN} minutes."
+            return jsonify({"error": msg, "retry_after": wait}), status
+        return jsonify({"error": f"We sent a sign-in code to {_mask_email(row['email'])}. Close Academic-Home and open it again to enter it.",
+                        "code_needed": True, "why": step, "ticket": ticket, "email": _mask_email(row["email"]),
+                        "minutes": LOGIN_CODE_MINUTES, "retry_after": LOGIN_CODE_RESEND_S}), 428
+    _login_cleared(row["id"])
 
     sent = None
     if _needs_verification(row) and not _active_code(row["id"]):
         sent, _, _ = _send_verification_code(row)
     return jsonify({"token": _token_for(row), "user": user_row_to_dict(row), "verify": _verify_info(row, sent)})
+
+
+@app.route("/api/auth/login-code", methods=["POST", "OPTIONS"])
+@limiter.limit("20 per minute; 80 per hour")
+def login_code():
+    """7.9: the code from the email finishes the sign-in its ticket belongs to (5 tries a code). With "remember" a
+    two-step sign-in remembers this phone or computer (the device the sign-in came from)."""
+    if request.method == "OPTIONS":
+        return "", 204
+    if not DATABASE_URL or not SECRET_KEY:
+        return jsonify({"error": "Accounts aren't configured on the server yet"}), 500
+    data = _json_body()
+    ticket = _text(data.get("ticket"))[:80]
+    raw = data.get("code")
+    code = re.sub(r"\D", "", raw if isinstance(raw, str) else (str(raw) if isinstance(raw, int) and not isinstance(raw, bool) else ""))[:6]
+    if not ticket:
+        return jsonify({"error": "Please sign in again.", "expired": True}), 400
+    if len(code) != 6:
+        return jsonify({"error": "Enter the 6-digit code from the email."}), 400
+    th = hashlib.sha256(ticket.encode()).hexdigest()
+    row = None
+    conn = get_db()
+    conn.autocommit = False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM login_codes WHERE ticket_hash = %s FOR UPDATE", (th,))
+            lc = cur.fetchone()
+            if not lc or lc["expires_at"] <= datetime.now(timezone.utc):
+                conn.rollback()
+                return jsonify({"error": "That code has expired. Sign in again to get a new one.", "expired": True}), 400
+            if lc["attempts"] >= LOGIN_CODE_TRIES:
+                conn.rollback()
+                return jsonify({"error": "Too many tries with that code. Sign in again to get a new one.", "expired": True}), 429
+            if not hmac.compare_digest(lc["code_hash"], _login_code_hash(lc["user_id"], code, th)):
+                cur.execute("UPDATE login_codes SET attempts = attempts + 1 WHERE user_id = %s RETURNING attempts", (lc["user_id"],))
+                left = max(0, LOGIN_CODE_TRIES - cur.fetchone()["attempts"])
+                conn.commit()
+                more = f" {left} {'try' if left == 1 else 'tries'} left." if left else " Sign in again to get a new one."
+                return jsonify({"error": "That code isn't right. Check the email and try again." + more, "tries_left": left,
+                                "expired": not left}), 400
+            cur.execute("DELETE FROM login_codes WHERE user_id = %s", (lc["user_id"],))
+            cur.execute("DELETE FROM auth_events WHERE user_id = %s AND kind = 'pw_wrong'", (lc["user_id"],))
+            if lc["why"] == "two_step" and data.get("remember") is True and lc.get("device_hash"):
+                cur.execute("INSERT INTO trusted_devices (user_id, device_hash) VALUES (%s, %s) "
+                            "ON CONFLICT (user_id, device_hash) DO UPDATE SET created_at = now()", (lc["user_id"], lc["device_hash"]))
+            cur.execute("SELECT * FROM users WHERE id = %s", (lc["user_id"],))
+            row = cur.fetchone()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    if not row:
+        return jsonify({"error": "This account no longer exists."}), 404
+    sent = None
+    if _needs_verification(row) and not _active_code(row["id"]):
+        sent, _, _ = _send_verification_code(row)
+    return jsonify({"token": _token_for(row), "user": user_row_to_dict(row), "verify": _verify_info(row, sent)})
+
+
+@app.route("/api/auth/login-code/resend", methods=["POST", "OPTIONS"])
+@limiter.limit("10 per hour")
+def login_code_resend():
+    """7.9: a new code for the same sign-in (not sooner than LOGIN_CODE_RESEND_S after the last one)."""
+    if request.method == "OPTIONS":
+        return "", 204
+    ticket = _text(_json_body().get("ticket"))[:80]
+    if not ticket:
+        return jsonify({"error": "Please sign in again.", "expired": True}), 400
+    th = hashlib.sha256(ticket.encode()).hexdigest()
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT l.why, l.sent_at, l.expires_at, u.* FROM login_codes l JOIN users u ON u.id = l.user_id WHERE l.ticket_hash = %s", (th,))
+            row = cur.fetchone()
+    finally:
+        conn.close()
+    if not row or row["expires_at"] <= datetime.now(timezone.utc) - timedelta(minutes=30):
+        return jsonify({"error": "Please sign in again to get a new code.", "expired": True}), 400
+    since = (datetime.now(timezone.utc) - row["sent_at"]).total_seconds()
+    if since < LOGIN_CODE_RESEND_S:
+        wait = int(LOGIN_CODE_RESEND_S - since) + 1
+        return jsonify({"error": f"A code is on its way. You can ask for another in {wait} seconds.", "retry_after": wait}), 429
+    _, err = _send_login_code(row, row["why"], None, ticket_hash=th)
+    if err:
+        msg, status, wait = err
+        return jsonify({"error": msg, "retry_after": wait}), status
+    return jsonify({"sent": True, "email": _mask_email(row["email"]), "retry_after": LOGIN_CODE_RESEND_S})
 
 
 @app.route("/api/auth/forgot-password", methods=["POST", "OPTIONS"])
@@ -5722,26 +6434,43 @@ def forgot_password():
     finally:
         conn.close()
 
+    # 7.9: at most RESET_PER_HOUR reset emails an hour for one account, from any network (an inbox isn't flooded); the
+    # answer stays the same either way
+    many = False
+    if row:
+        conn = get_db()
+        try:
+            with conn.cursor() as cur:
+                many = _auth_count(cur, row["id"], "reset_sent", 60) >= RESET_PER_HOUR
+                if not many:
+                    _auth_event(cur, row["id"], "reset_sent")
+            conn.commit()
+        finally:
+            conn.close()
+        if many:
+            logger.info(f"Password reset: user {row['id']} had {RESET_PER_HOUR} links this hour already; no email sent")
+
     # Always the same response whether or not the email has an account —
     # never confirm or deny that in the response itself.
-    if row:
+    if row and not many:
         token = make_reset_token(row["id"], email, row.get("token_version") or 0)
         reset_link = f"{FRONTEND_URL}/?reset_token={token}"
-        try:
-            send_email(
-                email,
-                "Reset your Academic-Home password",
-                f"Hi {row['name'] or ''},\n\n"
+        body = (f"Hi {row['name'] or ''},\n\n"
                 "We received a request to reset your Academic-Home password. "
                 "This link expires in 1 hour:\n\n"
                 f"{reset_link}\n\n"
                 "If you didn't request this, you can safely ignore this email — "
-                "your password won't change unless you click the link above.",
-            )
-        except Exception as e:
-            # Never a 500, and never a hint about whether the address has an account.
-            logger.warning(f"Couldn't send a password reset email: {e.__class__.__name__}")
-            _email_send_result(False, e, email)
+                "your password won't change unless you click the link above.")
+
+        def go():
+            try:
+                send_email(email, "Reset your Academic-Home password", body)
+            except Exception as e:
+                # Never a 500, and never a hint about whether the address has an account.
+                logger.warning(f"Couldn't send a password reset email: {e.__class__.__name__}")
+                _email_send_result(False, e, email)
+        # 7.9: sent beside the answer, so an address with an account takes no longer to answer than one without
+        _threading.Thread(target=go, daemon=True).start()
 
     return jsonify({"message": "If that email has an account, a reset link has been sent."})
 
@@ -5766,6 +6495,10 @@ def reset_password():
         return jsonify({"error": "This reset link is invalid or has expired — request a new one"}), 400
     link_email = _reset_token_email(token)
     link_tv = _reset_token_version(token)
+    if len(new_password) > 200:
+        return jsonify({"error": "That password is too long (200 characters max)"}), 400
+    if _weak_password(new_password, link_email or ""):
+        return jsonify({"error": WEAK_PASSWORD_SAY, "weak": True}), 400
 
     conn = get_db()
     try:
@@ -5784,7 +6517,7 @@ def reset_password():
                        email_verified = email_verified OR lower(email) = %s,
                        email_proven = email_proven OR lower(email) = %s
                    WHERE id = %s AND (%s IS NULL OR token_version = %s)""",
-                (generate_password_hash(new_password), link_email or "", link_email or "", link_email or "", user_id, link_tv, link_tv),
+                (_pw_hash(new_password), link_email or "", link_email or "", link_email or "", user_id, link_tv, link_tv),
             )
             if cur.rowcount == 0 and link_tv is not None:
                 return jsonify({"error": "This reset link has already been used — request a new one"}), 400
@@ -5795,6 +6528,10 @@ def reset_password():
                 # password was updated when nothing was actually
                 # changed would be a false success.
                 return jsonify({"error": "This account no longer exists."}), 400
+            # 7.9: a fresh start: no remembered device, no waiting sign-in code, the wrong passwords before it forgotten
+            cur.execute("DELETE FROM trusted_devices WHERE user_id = %s", (user_id,))
+            cur.execute("DELETE FROM login_codes WHERE user_id = %s", (user_id,))
+            cur.execute("DELETE FROM auth_events WHERE user_id = %s AND kind = 'pw_wrong'", (user_id,))
     finally:
         conn.close()
 
@@ -5985,6 +6722,8 @@ def verify_email():
         raise
     finally:
         conn.close()
+    if changed and now_row.get("email") and now_row["email"].lower() != (user.get("email") or "").lower():
+        _security_mail(user, "email_changed", to=now_row["email"], extra=_mask_email(user.get("email")))      # 7.9: the old address is told
     return jsonify({"verified": True, "changed": changed, "user": user_row_to_dict(user)})
 
 
@@ -6063,6 +6802,96 @@ def change_email():
     return jsonify({"user": user_row_to_dict(new_row), "sent": sent, "error": err, "retry_after": wait})
 
 
+@app.route("/api/auth/two-step", methods=["PUT", "OPTIONS"])
+@limiter.limit("10 per hour", key_func=_account_or_ip_key)
+@auth_required
+def two_step_endpoint():
+    """7.9: two-step sign-in on or off ({"on", "password"}); the password first. Turned on: this phone or computer is
+    remembered (it isn't asked); turned off: every remembered one is forgotten. The account's email is told either way."""
+    data = _json_body()
+    row = request.current_user
+    if not row.get("password_hash"):
+        return jsonify({"error": "Your account signs in with Google, which keeps its own second step. Two-step sign-in here is for signing in with a password."}), 400
+    if not _pw_check(row["password_hash"], str(data.get("password") or "")):
+        return jsonify({"error": "That password isn't right." if data.get("password") else "Enter your password.", "field": "password"}), 403
+    on = data.get("on") is True
+    if on and not _email_ready():
+        return jsonify({"error": "We can't send emails right now, so two-step sign-in can't be turned on. Please try again later."}), 503
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE users SET two_step = %s WHERE id = %s RETURNING *", (on, row["id"]))
+            new_row = cur.fetchone()
+            if on:
+                dh = _device_hash(request.headers.get("X-Device", ""))
+                if dh:
+                    cur.execute("INSERT INTO trusted_devices (user_id, device_hash) VALUES (%s, %s) "
+                                "ON CONFLICT (user_id, device_hash) DO UPDATE SET created_at = now()", (row["id"], dh))
+            else:
+                cur.execute("DELETE FROM trusted_devices WHERE user_id = %s", (row["id"],))
+    finally:
+        conn.close()
+    if bool(row.get("two_step")) != on:
+        _security_mail(new_row, "two_step_on" if on else "two_step_off")
+    return jsonify({"user": user_row_to_dict(new_row)})
+
+
+@app.route("/api/auth/change-password", methods=["POST", "OPTIONS"])
+@limiter.limit("10 per hour", key_func=_account_or_ip_key)
+@auth_required
+def change_password_endpoint():
+    """7.9: a new password while signed in ({"current", "password"}): the current one first; every other phone or computer
+    is signed out (this one gets a new sign-in) and forgotten for two-step sign-in; the account's email is told."""
+    data = _json_body()
+    row = request.current_user
+    if not row.get("password_hash"):
+        return jsonify({"error": "Your account signs in with Google and has no password here. To add one, use “Forgot password?” on the sign-in screen."}), 400
+    if not _pw_check(row["password_hash"], str(data.get("current") or "")):
+        return jsonify({"error": "Your current password isn't right." if data.get("current") else "Enter your current password.", "field": "current"}), 403
+    new = _text(data.get("password"))
+    if len(new) < 8:
+        return jsonify({"error": "Password must be at least 8 characters", "field": "password"}), 400
+    if len(new) > 200:
+        return jsonify({"error": "That password is too long (200 characters max)", "field": "password"}), 400
+    if _pw_check(row["password_hash"], new):
+        return jsonify({"error": "That's your current password. Choose a new one.", "field": "password"}), 400
+    if _weak_password(new, row.get("email"), row.get("name")):
+        return jsonify({"error": WEAK_PASSWORD_SAY, "weak": True, "field": "password"}), 400
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE users SET password_hash = %s, token_version = token_version + 1 WHERE id = %s RETURNING *",
+                        (_pw_hash(new), row["id"]))
+            new_row = cur.fetchone()
+            _keep_only_this_device(cur, row["id"], request.headers.get("X-Device", ""))
+            cur.execute("DELETE FROM login_codes WHERE user_id = %s", (row["id"],))
+            cur.execute("DELETE FROM auth_events WHERE user_id = %s AND kind = 'pw_wrong'", (row["id"],))
+    finally:
+        conn.close()
+    logger.info(f"Account {row['id']}: password changed; every other device signed out")
+    _security_mail(new_row, "password")
+    return jsonify({"token": _token_for(new_row), "user": user_row_to_dict(new_row)})
+
+
+@app.route("/api/auth/sign-out-others", methods=["POST", "OPTIONS"])
+@limiter.limit("10 per hour", key_func=_account_or_ip_key)
+@auth_required
+def sign_out_others_endpoint():
+    """7.9: every other phone or computer signed in to this account is signed out (and forgotten for two-step sign-in);
+    this one carries on with a new sign-in."""
+    row = request.current_user
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE users SET token_version = token_version + 1 WHERE id = %s RETURNING *", (row["id"],))
+            new_row = cur.fetchone()
+            _keep_only_this_device(cur, row["id"], request.headers.get("X-Device", ""))
+    finally:
+        conn.close()
+    logger.info(f"Account {row['id']}: every other device signed out")
+    return jsonify({"token": _token_for(new_row), "user": user_row_to_dict(new_row)})
+
+
 _DEVICE_RE = re.compile(r"^[A-Za-z0-9_-]{16,80}$")
 
 
@@ -6123,6 +6952,12 @@ def update_profile():
     changed = email != current
     if not EMAIL_RE.match(email) or (changed and not _valid_new_email(email)):
         return jsonify({"error": "That doesn't look like a valid email"}), 400
+    # 7.9: a new email address needs the account's password (someone using a phone left signed in, or a stolen session,
+    # can't move the account to an address of theirs and then reset its password). An account that signs in with Google
+    # keeps its Google link whatever the address, and the old address is told either way.
+    if changed and me_row.get("password_hash") and not _pw_check(me_row["password_hash"], str(data.get("password") or "")):
+        return jsonify({"error": "That password isn't right, so your email wasn't changed." if data.get("password")
+                        else "Enter your password to change your email.", "password_needed": True}), 403
 
     unconfirmed = me_row.get("email_verified", True) is False
     # A confirmed account's new address waits in pending_email until its code is entered —
@@ -7507,6 +8342,7 @@ def _log_sage_message_and_consume(user_row, points=1, research=False, in_researc
 @app.route("/api/convert", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def convert_endpoint():
     if "file" not in request.files:
         return jsonify({"error": "No file uploaded"}), 400
@@ -7659,6 +8495,7 @@ def convert_formats_endpoint():
 @app.route("/api/preview-file", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def preview_file_endpoint():
     """Takes a file the frontend already has in hand — one it just
     produced via a conversion or an AI export — and returns a PDF of
@@ -7740,6 +8577,7 @@ def _pptx_fix_form(form):
 @app.route("/api/convert-batch", methods=["POST", "OPTIONS"])
 @limiter.limit(BATCH_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def convert_batch_endpoint():
     files = request.files.getlist("files")
     if not files:
@@ -7848,6 +8686,7 @@ def convert_batch_endpoint():
 @app.route("/api/pdf/edit", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def pdf_edit_endpoint():
     """Runs a chain of PDF edit operations (merge, reorder, delete/
     extract pages, rotate, page numbers, watermark, password protect/
@@ -7918,6 +8757,7 @@ def pdf_edit_endpoint():
 @app.route("/api/pdf/thumbnails", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def pdf_thumbnails_endpoint():
     """Returns a base64-encoded JPEG thumbnail per page, for a
     page-picker UI (select pages to delete/extract, drag to reorder)
@@ -7955,6 +8795,7 @@ def pdf_thumbnails_endpoint():
 @app.route("/api/pdf/split", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def pdf_split_endpoint():
     """Splits a PDF and returns the parts as a zip. With no 'ranges'
     field, splits into one file per page; with 'ranges' (a JSON list
@@ -8005,6 +8846,7 @@ def pdf_split_endpoint():
 @app.route("/api/pdf/images-to-pdf", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def images_to_pdf_endpoint():
     """Combines multiple uploaded images (in the order given) into one
     PDF, one image per page."""
@@ -8083,6 +8925,7 @@ SHRINK_TARGETS = {"1": 1024 * 1024, "2": 2 * 1024 * 1024, "5": 5 * 1024 * 1024, 
 @app.route("/api/pdf/shrink", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def pdf_shrink_endpoint():
     file = request.files.get("file")
     if not file or not file.filename:
@@ -8119,6 +8962,7 @@ def pdf_shrink_endpoint():
 @app.route("/api/pdf/apply", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def pdf_apply_endpoint():
     """3.1 — the PDF editor's Save: 'file' (the original PDF), 'plan' (JSON: pages, items, form,
     output — see pdf_apply_plan), 'assets' (pictures, signatures and added PDFs, each named by its
@@ -8181,6 +9025,7 @@ def pdf_apply_endpoint():
 @app.route("/api/pdf/to-images", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def pdf_to_images_endpoint():
     """3.1 — PDF → pictures: one JPG per page (a single page comes back as the JPG itself, more as a zip)."""
     if "file" not in request.files:
@@ -8216,6 +9061,7 @@ def pdf_to_images_endpoint():
 @app.route("/api/word/open", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def word_open_endpoint():
     """3.1 — the Word editor opens a file: 'file' (.docx; a .doc, .odt or .rtf is made into a .docx first,
     and that .docx comes back too, as 'docx', to be saved from). No file: a new, empty document."""
@@ -8696,6 +9542,7 @@ def _word_cited(ask, text, title, started):
 @app.route("/api/word/ai", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 @_once
 def word_ai_endpoint():
     """3.14 — Ramz in the Word editor. JSON: action (see WORD_AI_ACTIONS), text (the words chosen, or the document so
@@ -8809,6 +9656,7 @@ def _c45_word_citations(out, text):
 @app.route("/api/word/save", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def word_save_endpoint():
     """3.1 — the Word editor's Save: 'file' (the .docx that was opened; none for a new document), 'plan'
     (JSON, see word_save), 'assets' (pictures added, by their names in the plan) and, for a new
@@ -8859,6 +9707,7 @@ def word_save_endpoint():
 @app.route("/api/text-to-pptx", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def text_to_pptx_endpoint():
     data = request.get_json(silent=True) or {}
     text = (data.get("text") or "").strip()
@@ -8888,6 +9737,7 @@ def text_to_pptx_endpoint():
 @app.route("/api/extract-text", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)   # reading photos (OCR) is heavy work
 @auth_required
+@_turns("files")
 def extract_text_endpoint():
     if "file" not in request.files:
         return jsonify({"error": "No file uploaded"}), 400
@@ -11392,6 +12242,7 @@ def _c34_write_sections(outline, sources, style, request_text, note, started, bu
 @app.route("/api/sage", methods=["POST", "OPTIONS"])
 @limiter.limit(CHAT_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 @_once
 def sage_endpoint():
     started = time.time()
@@ -11918,6 +12769,7 @@ def _mat_refs(refs, material):
 @app.route("/api/summarize", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 @_once
 def summarize_endpoint():
     started = time.time()
@@ -12105,6 +12957,7 @@ def _notes_title(md, fallback):
 @app.route("/api/study-notes", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 def study_notes_endpoint():
     started = time.time()
     data = request.get_json(silent=True) or {}
@@ -12144,6 +12997,7 @@ def study_notes_endpoint():
 @app.route("/api/summary-to-pptx", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def summary_to_pptx_endpoint():
     """Builds the actual presentation from an already-generated slide
     plan (the response of /api/summarize above), rather than the
@@ -12512,6 +13366,7 @@ def _quiz_ground(questions, material):
 @app.route("/api/quiz/generate", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 @_once
 def quiz_generate_endpoint():
     started = time.time()
@@ -13006,6 +13861,7 @@ def open_word_get(token, name):
 @app.route("/api/quiz/export-docx", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def quiz_export_docx_endpoint():
     """Builds the actual .docx from an already-generated quiz (the
     response of /api/quiz/generate above) — the same split already
@@ -14728,6 +15584,8 @@ def _free_plan_split(text):
 @app.route("/api/write", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
+@_turns("research")
 @_once
 def write_endpoint():
     started = time.time()
@@ -15386,6 +16244,7 @@ def _guide_clip(v, n):
 @app.route("/api/guide/outline", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 @_once
 def guide_outline():
     """Subtopics a researcher could build a piece of writing from, for one main topic."""
@@ -15449,6 +16308,7 @@ def _c45_pick_papers(papers, known):
 @app.route("/api/guide/statements", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 @_once
 def guide_statements():
     """About ten statements for one topic or subtopic, each grounded in one real, downloadable paper, with
@@ -17783,6 +18643,7 @@ def _brief_reason_problem(why):
 @app.route("/api/brief/topics", methods=["POST", "OPTIONS"])
 @limiter.limit(BRIEF_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 def brief_topics():
     """Someone who isn't sure what to research: five topics to choose from, from what they study, do or care about."""
     data = request.get_json(silent=True) or {}
@@ -17847,6 +18708,7 @@ _BRIEF_VAGUE = re.compile(r"^(?:idk|i don'?t know|not sure|anything|something|an
 @app.route("/api/brief/check", methods=["POST", "OPTIONS"])
 @limiter.limit(BRIEF_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 def brief_check():
     """Is what the person typed clear enough to start from? If not: one short question to ask them, with a wide range
     of answers to tap (they can always answer in their own words instead). When the check itself can't run, the answer
@@ -17917,6 +18779,7 @@ BRIEF_REVIEW_ROUNDS = 6         # answers already given in this brief: after tha
 @app.route("/api/brief/review", methods=["POST", "OPTIONS"])
 @limiter.limit(BRIEF_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 def brief_review():
     """Before the person confirms: Ramz reads the whole brief the way a careful supervisor or editor would, and asks
     only for what is still vital (missing, unclear or at odds), each question with a wide range of answers to tap. Most
@@ -18012,6 +18875,7 @@ def _plan_pick(v, table):
 @app.route("/api/brief/plan", methods=["POST", "OPTIONS"])
 @limiter.limit(BRIEF_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 def brief_plan():
     """A research proposal's study plan, from the topic and what the person has said so far: a formal title, the main
     objective, the specific objectives (as many as they asked for) with a research question for each, the gap the study
@@ -18155,6 +19019,7 @@ def _brief_headings(text):
 @app.route("/api/brief/template", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 def brief_template():
     """The person's own template or guide (a Word file, a PDF, slides, plain text, a photo of a page…): its headings and
     its instructions, in words. The file is read and deleted at once; nothing of it is kept here."""
@@ -18197,6 +19062,8 @@ ANALYSIS_WHY = {"personal": "it names or identifies people", "not a question": "
 @app.route("/api/analysis/read", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
+@_turns("research")
 def analysis_read():
     objectives = []
     typed = ""
@@ -18624,6 +19491,7 @@ def survey_answer_endpoint(sid):
 @app.route("/api/analysis/transcripts", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 def analysis_transcripts():
     """7.5: a qualitative study's transcripts read into its participants' own words (each coded P1, P2…; a speaker's name
     in a transcript is never kept). Word or text files, or pasted text. Nothing is kept here and nothing is charged: the
@@ -18651,6 +19519,8 @@ _RS_DOWN = re.compile(r"HTTP (?:4(?:08|29)|5\d\d)|failed|timed? ?out|busy|Timeou
 @app.route("/api/research", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
+@_turns("research")
 def research_endpoint():
     started = time.time()
     data = request.get_json(silent=True) or {}
@@ -18939,6 +19809,7 @@ REMY_PLAN_SYSTEM = (
 @app.route("/api/remy/plan", methods=["POST", "OPTIONS"])
 @limiter.limit("90 per hour;400 per day", key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 def remy_plan():
     data = request.get_json(silent=True) or {}
     text = re.sub(r"\s+", " ", str(data.get("text") or "")).strip()[:1500]
@@ -18990,6 +19861,7 @@ def remy_plan():
 @app.route("/api/write/export-docx", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def write_export_docx_endpoint():
     data = request.get_json(silent=True) or {}
     # 7.7: no stand-in title ("Academic Response" until 7.7): a writing with no title of its own has none in its file
@@ -19100,6 +19972,7 @@ def slides_templates_endpoint():
 @app.route("/api/slides/import", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def slides_import_endpoint():
     f = request.files.get("file")
     if not f or not f.filename:
@@ -19144,6 +20017,7 @@ def slides_import_endpoint():
 @app.route("/api/slides/build", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("files")
 def slides_build_endpoint():
     original = request.files.get("original")
     if original is not None:          # a deck that keeps its own design: changes go into the original file
@@ -19328,6 +20202,7 @@ def _all_points(raw, limit=12):
 @app.route("/api/slides/assist-all", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 @_once
 def slides_assist_all_endpoint():
     if request.method == "OPTIONS":
@@ -19467,6 +20342,7 @@ def slides_assist_all_endpoint():
 @app.route("/api/slides/assist", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 def slides_assist_endpoint():
     data = request.get_json(silent=True) or {}
     action = str(data.get("action") or "")
@@ -20132,6 +21008,7 @@ def _parse_full_deck(raw, group, sources, style="apa", deck_max=None, topic="", 
 @app.route("/api/slides/draft", methods=["POST", "OPTIONS"])   # a whole deck: POINTS_DECK
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 @_once
 def slides_draft_endpoint():
     data = request.get_json(silent=True) or {}
@@ -20474,7 +21351,7 @@ def delete_account_endpoint():
     user = request.current_user
     stored = user.get("password_hash") if hasattr(user, "get") else None
     if stored:
-        if not check_password_hash(stored, str(data.get("password") or "")):
+        if not _pw_check(stored, str(data.get("password") or "")):
             return jsonify({"error": "That password isn't right — your account hasn't been deleted."}), 403
     elif str(data.get("confirm") or "").strip().upper() != "DELETE":
         return jsonify({"error": "Type DELETE to confirm."}), 400
@@ -21094,6 +21971,7 @@ def meet_invite(cur, code):
 @app.route("/api/meet/agenda", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
 @_once
 def meet_agenda():
     if request.method == "OPTIONS":
@@ -21195,7 +22073,7 @@ def meet_create(cur):
     cur.execute("INSERT INTO meetings (code, room, host_id, title, passcode_hash, lobby, e2ee, speak, max_people, limit_minutes) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *",
                 (code, "m_" + secrets.token_hex(12), user["id"], title,
-                 generate_password_hash(passcode) if passcode else None, data.get("lobby", True) is not False,
+                 _pw_hash(passcode) if passcode else None, data.get("lobby", True) is not False,
                  bool(data.get("e2ee")), speak, MEET_MAX_PEOPLE, minutes))
     m = cur.fetchone()
     m = _meet_save_when(cur, m, data)                 # 3.14: its time and agenda, when given
@@ -21264,7 +22142,7 @@ def meet_join(cur, code):
     if not is_host:
         if m["locked"]:
             raise MeetError(MEET_MSG_LOCKED, 423)
-        if m["passcode_hash"] and not check_password_hash(m["passcode_hash"], re.sub(r"\s+", "", _text(data.get("passcode")))):
+        if m["passcode_hash"] and not _pw_check(m["passcode_hash"], re.sub(r"\s+", "", _text(data.get("passcode")))):
             raise MeetError(MEET_MSG_PASS, 403, passcode=True)
     if user and not is_host:
         cur.execute("SELECT 1 FROM meeting_people WHERE meeting_id = %s AND user_id = %s AND status = 'removed' "
@@ -22193,6 +23071,8 @@ def _cc_stats_line(notes, n_tests, n_sizes=0):
 @app.route("/api/cite-check", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
+@_turns("research")
 @_once
 def cite_check_endpoint():
     started = time.time()
@@ -22563,6 +23443,8 @@ def _fin_results_line(four_text, kind, deadline, strong, house):
 @app.route("/api/research/finish", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
+@_turns("research")
 @_once
 def research_finish_endpoint():
     started = time.time()
@@ -22783,6 +23665,8 @@ def _cw_language(items, deadline, strong, house, system=None):
 @app.route("/api/research/correct", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@_turns("ai")
+@_turns("research")
 @_once
 def research_correct_endpoint():
     started = time.time()

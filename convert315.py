@@ -160,7 +160,11 @@ def _lo(src, ext, out_dir, filt=None, infilter=None):
         src_open, infilter = _safe70.prepare_for_lo(src, os.path.join(out_dir, "_safe70"), infilter=infilter, left_out=lost)
         if lost:
             _say(_safe70.left_out_note(lost))          # (beside the file, never in it)
-        args = _safe70.below(_safe70.lo_args(profile))
+        try:
+            args = _safe70.below(_safe70.lo_args(profile))
+        except _safe70.LoProfileError:
+            from converters import SOFFICE_BUSY
+            raise ConversionError(SOFFICE_BUSY)          # 7.9: never LibreOffice without its locked settings
         if infilter:
             args.append(f"--infilter={infilter}")
         args += ["--convert-to", ext + (":" + filt if filt else ""), "--outdir", out_dir, src_open]
