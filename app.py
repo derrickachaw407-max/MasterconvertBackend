@@ -914,6 +914,10 @@ def init_db():
                 )
                 """
             )
+            # 7.8: a survey can be changed after it is online (server/survey75.py): each answer keeps the version of the form it
+            # was given on, and a survey when it was last changed
+            cur.execute("ALTER TABLE survey_answers ADD COLUMN IF NOT EXISTS form_v INTEGER")
+            cur.execute("ALTER TABLE surveys ADD COLUMN IF NOT EXISTS changed_at TIMESTAMPTZ")
             # 6.2: a Month (or shorter) pass running when 6.2 came keeps every lock open until it ends; done once
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS all_open_until TIMESTAMPTZ")
             cur.execute("SELECT 1 FROM app_flags WHERE name = 'plans62'")
@@ -18263,16 +18267,20 @@ def _sv_row(sid, uid=None):
         conn.close()
 
 
+def _sv_form(row):
+    return row["form"] if isinstance(row["form"], dict) else json.loads(row["form"])
+
+
 def _sv_public(row):
-    f = row["form"] if isinstance(row["form"], dict) else json.loads(row["form"])
-    return {"title": f["title"], "intro": f.get("intro") or "", "consent": f.get("consent") or "", "sections": f["sections"], "open": bool(row["open"]),
-            "full": int(row["answers"] or 0) >= _sv75.MAX_ANSWERS, "scales": _sv75.SCALES}
+    return dict(_sv75.public(_sv_form(row)), open=bool(row["open"]), full=int(row["answers"] or 0) >= _sv75.MAX_ANSWERS, scales=_sv75.SCALES)
 
 
 def _sv_mine(row):
-    return {"id": row["id"], "title": (row["form"] or {}).get("title") if isinstance(row["form"], dict) else "", "open": bool(row["open"]),
+    f = _sv_form(row) if row.get("form") is not None else {}
+    return {"id": row["id"], "title": f.get("title") or "", "open": bool(row["open"]),
             "answers": int(row["answers"] or 0), "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
-            "closed_at": row["closed_at"].isoformat() if row.get("closed_at") else None}
+            "closed_at": row["closed_at"].isoformat() if row.get("closed_at") else None, "v": int(f.get("v") or 1),
+            "changed_at": row["changed_at"].isoformat() if row.get("changed_at") else None}
 
 
 @app.route("/api/surveys", methods=["GET", "POST", "OPTIONS"])
@@ -18318,7 +18326,7 @@ def surveys_endpoint():
     return jsonify(dict(_sv_mine(row), form=form, key=key, path=f"/s/{sid}")), 201
 
 
-@app.route("/api/surveys/<sid>", methods=["GET", "DELETE", "OPTIONS"])
+@app.route("/api/surveys/<sid>", methods=["GET", "PUT", "DELETE", "OPTIONS"])
 @limiter.limit(LIGHT_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 def survey_one_endpoint(sid):
@@ -18326,6 +18334,39 @@ def survey_one_endpoint(sid):
     row = _sv_row(sid, user["id"])
     if not row:
         return jsonify({"error": "That survey isn’t yours, or it was deleted."}), 404
+    if request.method == "PUT":
+        # 7.8 (the owner, 4 Dec 2026 23:53: "Allow the survey to able to be changed or altered before post and after post"): the
+        # survey changed where it is, its link the same; every answer already given stays true to what was asked (survey75)
+        data = request.get_json(silent=True) or {}
+        conn = get_db()
+        try:
+            conn.autocommit = False
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM surveys WHERE id = %s AND user_id = %s FOR UPDATE", (sid, user["id"]))
+                cur_row = cur.fetchone()
+                if not cur_row:
+                    conn.rollback()
+                    return jsonify({"error": "That survey isn’t yours, or it was deleted."}), 404
+                old = _sv_form(cur_row)
+                if isinstance(data.get("v"), int) and data["v"] != int(old.get("v") or 1):
+                    conn.rollback()
+                    return jsonify({"error": "This survey was changed somewhere else since you opened it. Open it again to see it as it is now.", "why": "stale"}), 409
+                try:
+                    form = _sv75.clean_form(data.get("form"), old=old)
+                except _sv75.SurveyError as e:
+                    conn.rollback()
+                    return jsonify({"error": str(e)}), 422
+                if form["v"] != int(old.get("v") or 1):
+                    cur.execute("UPDATE surveys SET form = %s, changed_at = now() WHERE id = %s RETURNING *", (json.dumps(form), sid))
+                    cur_row = cur.fetchone()
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        logger.info(f"Surveys: one changed (version {form['v']}, {sum(1 for _q in _sv75.questions(form))} questions asked, {len(form.get('off') or [])} kept aside)")
+        return jsonify(dict(_sv_mine(cur_row), form=form, key=cur_row["collect_key"], path=f"/s/{sid}"))
     if request.method == "DELETE":
         conn = get_db()
         try:
@@ -18359,6 +18400,42 @@ def survey_open_endpoint(sid):
     return jsonify(_sv_mine(row))
 
 
+@app.route("/api/surveys/<sid>/live", methods=["GET", "OPTIONS"])
+@limiter.limit("90 per minute;3000 per hour", key_func=_account_or_ip_key)      # the Live view asks every few seconds while it is open
+@auth_required
+def survey_live_endpoint(sid):
+    """7.8 (the owner, 4 Dec 2026 23:58: "show live data collection and analysis on the app as well"): the survey as its
+    answers come in, for its maker only: how many, the last one when, how they came (at the link or on a collecting phone),
+    how many each day, and each question's counts so far (survey75.live). ?tag= the tag of the last answer the app has: when
+    nothing came since, only that is said."""
+    user = request.current_user
+    row = _sv_row(sid, user["id"])
+    if not row:
+        return jsonify({"error": "That survey isn’t yours, or it was deleted."}), 404
+    form = _sv_form(row)
+    n = int(row["answers"] or 0)
+    tag = f"{n}.{int(form.get('v') or 1)}.{1 if row['open'] else 0}"
+    if request.args.get("tag") == tag:
+        r = jsonify({"same": True, "tag": tag, "answers": n})
+        r.headers["Cache-Control"] = "no-store"
+        return r
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT body, created_at, via FROM survey_answers WHERE survey_id = %s ORDER BY id", (sid,))
+            got = cur.fetchall()
+    finally:
+        conn.close()
+    answers = [r_["body"] if isinstance(r_["body"], dict) else json.loads(r_["body"]) for r_ in got]
+    days = Counter(r_["created_at"].astimezone(timezone.utc).strftime("%Y-%m-%d") for r_ in got if r_.get("created_at"))
+    r = jsonify({"tag": tag, "answers": n, "open": bool(row["open"]), "v": int(form.get("v") or 1), "title": form.get("title") or "",
+                 "last_at": got[-1]["created_at"].isoformat() if got and got[-1].get("created_at") else None,
+                 "via": {"link": sum(1 for r_ in got if r_.get("via") != "phone"), "phone": sum(1 for r_ in got if r_.get("via") == "phone")},
+                 "days": [{"d": d, "n": days[d]} for d in sorted(days)][-14:], "questions": _sv75.live(form, answers)})
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
 @app.route("/api/surveys/<sid>/read", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
@@ -18379,7 +18456,7 @@ def survey_read_endpoint(sid):
     if not answers:
         return jsonify({"error": "No one has answered yet. Share the link, or collect answers on this phone."}), 422
     try:
-        heads, rows = _sv75.table(row["form"], answers)
+        heads, rows = _sv75.table(_sv_form(row), answers)
         vars_, left, cross = _an70.variables(heads, rows)
     except _an70.DataError as e:
         return jsonify({"error": str(e)}), 422
@@ -18411,18 +18488,20 @@ def survey_csv_endpoint(sid):
     conn = get_db()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT body, created_at, via FROM survey_answers WHERE survey_id = %s ORDER BY id", (sid,))
+            cur.execute("SELECT body, created_at, via, form_v FROM survey_answers WHERE survey_id = %s ORDER BY id", (sid,))
             got = cur.fetchall()
     finally:
         conn.close()
     answers = [r["body"] if isinstance(r["body"], dict) else json.loads(r["body"]) for r in got]
-    heads, rows = _sv75.table(row["form"], answers)
+    form = _sv_form(row)
+    heads, rows = _sv75.table(form, answers)
+    changed = int(form.get("v") or 1) > 1               # 7.8: which version of the survey each answer was given on
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["No.", "Sent (UTC)", "Taken"] + [_sv_cell(h) for h in heads])
+    w.writerow(["No.", "Sent (UTC)", "Taken"] + (["Survey version"] if changed else []) + [_sv_cell(h) for h in heads])
     for k, (r, g) in enumerate(zip(rows, got), 1):
         when = g["created_at"].astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M") if g.get("created_at") else ""
-        w.writerow([k, when, "on a collecting phone" if g.get("via") == "phone" else "at the link"] + [_sv_cell(c) for c in r])
+        w.writerow([k, when, "on a collecting phone" if g.get("via") == "phone" else "at the link"] + ([g.get("form_v") or 1] if changed else []) + [_sv_cell(c) for c in r])
     name = safe_download_name(re.sub(r"[^\w\- ]+", "", str((row["form"] or {}).get("title") or "Survey"))[:60].strip().replace(" ", "_") or "Survey") + "_answers.csv"
     resp = Response("\ufeff" + buf.getvalue(), mimetype="text/csv")
     resp.headers["Content-Disposition"] = f'attachment; filename="{name}"'
@@ -18449,31 +18528,35 @@ def survey_public_endpoint(sid):
 
 
 def _sv_take(row, items, key_ok):
-    """keeps the answers that stand: [(client_id, None or why)]"""
+    """keeps the answers that stand: [(client_id, None or why)]. ITEMS: (client_id, answers[, the version of the form it was
+    given on])"""
     out = []
     conn = get_db()
     try:
         conn.autocommit = False
         with conn.cursor() as cur:
-            cur.execute("SELECT open, answers FROM surveys WHERE id = %s FOR UPDATE", (row["id"],))
+            cur.execute("SELECT open, answers, form FROM surveys WHERE id = %s FOR UPDATE", (row["id"],))
             cur_row = cur.fetchone()
             if not cur_row or not cur_row["open"]:
                 conn.rollback()
-                return [(c, "closed") for c, _a in items]
+                return [(c, "closed") for c, _a, *_v in items]
+            form = _sv_form(cur_row)                    # (as it is now: a change made a moment ago counts)
+            now_v = int(form.get("v") or 1)
             left = _sv75.MAX_ANSWERS - int(cur_row["answers"] or 0)
             added = 0
-            for cid, ans in items:
+            for cid, ans, *more in items:
                 if added >= left:
                     out.append((cid, "full"))
                     continue
                 try:
-                    body = _sv75.answer_ok(row["form"], ans)
+                    body = _sv75.answer_ok(form, ans)
                 except _sv75.SurveyError as e:
                     out.append((cid, str(e)))
                     continue
-                cur.execute("INSERT INTO survey_answers (survey_id, client_id, via, body) VALUES (%s, %s, %s, %s) "
+                fv = more[0] if more and isinstance(more[0], int) and not isinstance(more[0], bool) and 1 <= more[0] <= now_v else now_v
+                cur.execute("INSERT INTO survey_answers (survey_id, client_id, via, body, form_v) VALUES (%s, %s, %s, %s, %s) "
                             "ON CONFLICT (survey_id, client_id) DO NOTHING RETURNING id",
-                            (row["id"], cid, "phone" if key_ok else "link", json.dumps(body)))
+                            (row["id"], cid, "phone" if key_ok else "link", json.dumps(body), fv))
                 if cur.fetchone():
                     added += 1
                 out.append((cid, None))
@@ -18521,7 +18604,7 @@ def survey_answer_endpoint(sid):
         cid = str(it.get("client_id") or "")
         if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", cid):
             continue
-        items.append((cid, it.get("answers")))
+        items.append((cid, it.get("answers"), it.get("v")))
     if not items:
         return jsonify({"error": "That answer couldn’t be read."}), 400
     try:
@@ -22577,24 +22660,55 @@ def research_finish_endpoint():
 # ---------------------------------------------------------------- 7.5: Correct my work
 # The owner, 3 Dec 2026 01:11: "the research tool should be able to accept external works for corrections and make more
 # features like that". A Word file written anywhere comes back as itself, corrected as a careful supervisor marks a work:
-# language (and, for a finished study, chapter three's future tense) as tracked changes, each the smallest that does it
-# and none that touches a figure, a year, a name, a citation, a "not" or the strength of a claim; numbering, the sample
-# planned and counted, and statistics that don't work out, as margin notes (server/correct75.py). 2 points, as research.
+# language (and, for a finished study, chapter three's future tense), each change the smallest that does it and none that
+# touches a figure, a year, a name, a citation, a quotation, a "not" or the strength of a claim; numbering, the sample
+# planned and counted, and statistics that don't work out, for the person to decide (server/correct75.py). 2 points, as
+# research. 7.8 (the owner, 4 Dec 2026 23:36: "give the app the ability to perform both jobs plus other related jobs … base
+# on what the user prefer or demands"): the person chooses the changes tracked or already made, the places to check in the
+# margin of the file or only in the app, which corrections, and the spelling (theirs, British or American). An app from
+# before 7.8 asks nothing and gets 7.7's way (tracked, in the margin, every correction, the writer's spelling); in the
+# margin there is only what is to be checked, never a note about the app.
 POINTS_CORRECT = 2
 CORRECT_SECONDS = 170
 CORRECT_BATCH = 14
 CORRECT_MAX_BYTES = 12 * 1024 * 1024
-CORRECT_SYSTEM = (
-    "You are a careful editor of academic research writing (a student's proposal, thesis, dissertation or report). You "
-    "correct only what is wrong: spelling, grammar (agreement of subject and verb, tense within a sentence, articles, "
-    "prepositions, plurals), punctuation, and a word that is plainly not the one meant. You never: change a figure, a "
-    "year, a percentage, a name, a citation or anything in brackets with a year; change a technical term or a word the "
-    "writer chose correctly; add or take away \"not\", \"no\" or \"never\"; make a claim stronger or weaker; rewrite a sentence "
-    "for style or length; change British spelling to American or the other way (keep the writer's). Each fix is as small as "
-    "possible: the few words that are wrong, with just enough words around them to be found once in the paragraph.\n\n"
-    "Answer with JSON only: {\"fixes\": [{\"p\": <the paragraph's number>, \"from\": \"<the exact words of that paragraph, "
-    "copied character for character>\", \"to\": \"<the same words, corrected>\", \"why\": \"spelling\" or \"grammar\" or "
-    "\"punctuation\" or \"word\"}]}. A paragraph with nothing wrong gets nothing.")
+CW_FIXES = ("spelling", "grammar", "punctuation", "wording", "tense")
+CW_LABEL = {"spelling": "spelling", "grammar": "grammar", "punctuation": "punctuation", "wording": "word", "tense": "tense"}
+_CW_KIND_TEXT = {
+    "spelling": "spelling (a misspelt word)",
+    "grammar": "grammar (agreement of subject and verb, articles, prepositions, plurals)",
+    "punctuation": "punctuation",
+    "wording": "a word that is plainly not the one meant (their for there, affect for effect)",
+    "tense": "tense (a verb whose tense doesn't fit its sentence)",
+}
+_CW_STYLE_TEXT = {
+    "keep": "Keep the writer's spelling, British or American: never change one to the other.",
+    "british": ("The work is to be in British spelling (colour, analyse, organisation, behaviour, centre, paediatric, "
+                "modelled): an American spelling is a spelling fix, except in a name, a title or a quotation."),
+    "american": ("The work is to be in American spelling (color, analyze, organization, behavior, center, pediatric, "
+                 "modeled): a British spelling is a spelling fix, except in a name, a title or a quotation."),
+}
+
+
+def _cw_system(fixes, style="keep"):
+    """the writer's instructions for the corrections the person chose (FIXES) and their spelling (STYLE)"""
+    kinds = [k for k in CW_FIXES if k in fixes] or list(CW_FIXES)
+    labels = " or ".join('"' + CW_LABEL[k] + '"' for k in kinds)
+    not_tense = "" if "tense" in kinds else " change the tense of a verb;"
+    return ("You are a careful editor of academic research writing (a student's proposal, thesis, dissertation or report). You "
+            "correct only what is wrong, and only of these kinds: " + "; ".join(_CW_KIND_TEXT[k] for k in kinds) + ". You never: "
+            "change a figure, a year, a percentage, a name, a citation or anything in brackets with a year; change a word "
+            "inside quotation marks (a quotation keeps its words, even its mistakes); change a technical term or a word the "
+            "writer chose correctly; add or take away \"not\", \"no\" or \"never\"; make a claim stronger or weaker; rewrite a "
+            "sentence for style or length;" + not_tense + " correct anything of another kind than those above. "
+            + _CW_STYLE_TEXT["keep" if "spelling" not in kinds else style if style in _CW_STYLE_TEXT else "keep"] +
+            " Each fix is as small as possible: the few words that are wrong, with just enough words around them to be found "
+            "once in the paragraph.\n\nAnswer with JSON only: {\"fixes\": [{\"p\": <the paragraph's number>, \"from\": \"<the "
+            "exact words of that paragraph, copied character for character>\", \"to\": \"<the same words, corrected>\", "
+            "\"why\": " + labels + "}]}. A paragraph with nothing wrong gets nothing.")
+
+
+CORRECT_SYSTEM = _cw_system(CW_FIXES)                    # every correction, the writer's spelling (an app from before 7.8)
 _CW_CITE = re.compile(r"\([^()]*\b(?:1[5-9]|20)\d{2}[a-z]?\b[^()]*\)|\[[\d,\s–-]+\]")
 
 
@@ -22609,8 +22723,8 @@ def _cw_names(t, para, at):
     return out
 
 
-def _cw_fix_ok(para, frm, to, why):
-    """'' when a fix may be made, else why not"""
+def _cw_fix_ok(para, frm, to, why, style="keep", spans=None):
+    """'' when a fix may be made, else why not (SPANS: the paragraph's quotations and addresses, never touched)"""
     if not frm or not to or frm == to or len(frm) > 220 or len(to) > len(frm) * 2 + 24:
         return "size"
     if para.count(frm) != 1:
@@ -22620,6 +22734,11 @@ def _cw_fix_ok(para, frm, to, why):
         return "a citation"
     if _cw_names(frm, para, at) != _cw_names(to, para, at):
         return "a name"
+    if _cw75.in_protected(spans if spans is not None else _cw75.protected(para, cites=False), at, at + len(frm)):
+        return "a quotation"
+    swap = _cw75.spelling_swap(frm, to)
+    if swap and (style not in ("british", "american") or (style == "british" and "american" in swap) or (style == "american" and "british" in swap)):
+        return "the spelling kept"
     p_ = _wf_issue_problem(frm, to, "spelling" if why == "spelling" else "")
     if p_:
         return p_
@@ -22629,7 +22748,7 @@ def _cw_fix_ok(para, frm, to, why):
     return ""
 
 
-def _cw_language(items, deadline, strong, house):
+def _cw_language(items, deadline, strong, house, system=None):
     """{paragraph index: [(from, to, why)]} from the writer, for [(index, text)]"""
     batches = [items[i:i + CORRECT_BATCH] for i in range(0, len(items), CORRECT_BATCH)]
     got, missed = {}, 0
@@ -22640,7 +22759,7 @@ def _cw_language(items, deadline, strong, house):
             return batch, None
         msg = "\n\n".join(f"[{k + 1}] {t}" for k, (_i, t) in enumerate(batch))
         try:
-            raw = call_claude(system_prompt=CORRECT_SYSTEM + house, user_message=msg, max_tokens=min(6000, 160 * len(batch) + 700), use_search=False,
+            raw = call_claude(system_prompt=(system or CORRECT_SYSTEM) + house, user_message=msg, max_tokens=min(6000, 160 * len(batch) + 700), use_search=False,
                               timeout=min(80, max(10, room - 5)), feature="correct-language", model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong)
         except Exception as e:
             logger.warning(f"Correct my work: a batch didn't come ({_why(e)})")
@@ -22679,6 +22798,17 @@ def research_correct_endpoint():
     if raw[:2] != b"PK":
         return jsonify({"error": "That file isn’t a Word document. Save it as .docx in Word, then try again."}), 400
     kind = request.form.get("kind") if request.form.get("kind") in ("proposal", "final", "other") else "other"
+    # 7.8: the person's choices (an app from before 7.8 sends none: 7.7's way)
+    mode = request.form.get("mode") if request.form.get("mode") in ("tracked", "applied") else "tracked"
+    notes_in = request.form.get("notes") if request.form.get("notes") in ("margin", "app") else "margin"
+    style = request.form.get("spelling") if request.form.get("spelling") in ("keep", "british", "american") else "keep"
+    fx = request.form.get("fixes")
+    fixes = set(CW_FIXES) if fx is None else {x.strip() for x in str(fx).split(",") if x.strip() in CW_FIXES}
+    if not fixes:
+        return jsonify({"error": "Choose at least one kind of correction."}), 400
+    if "spelling" not in fixes:
+        style = "keep"
+    labels = {CW_LABEL[k] for k in fixes}
     work_dir = tempfile.mkdtemp(prefix=f"mc_cw_{uuid.uuid4().hex[:8]}_")
     user = request.current_user
     charged = None
@@ -22703,34 +22833,44 @@ def research_correct_endpoint():
             return _points_reply(e)
         strong, house = _special(user), _house_style()
         by_i = {x["i"]: x for x in paras}
-        # 1. what the writer finds wrong in the language, and (a finished study) chapter three's future tense
+        # 1. what the writer finds wrong in the language (only the kinds chosen), and (a finished study, tense chosen) chapter
+        #    three's future tense
         with _futures.ThreadPoolExecutor(max_workers=2) as pool:
-            l_job = pool.submit(_cw_language, [(x["i"], x["text"]) for x in body], deadline - 8, strong, house)
-            fut = _cw75.future_sentences(paras) if kind == "final" else []
+            l_job = pool.submit(_cw_language, [(x["i"], x["text"]) for x in body], deadline - 8, strong, house, _cw_system(fixes, style))
+            fut = _cw75.future_sentences(paras) if kind == "final" and "tense" in fixes else []
             t_job = pool.submit(_fin_tense, [s_ for _x, _at, s_ in fut], deadline - 8, strong, house) if fut else None
-            fixes, missed = l_job.result(timeout=max(5, deadline - time.time()))
+            found, missed = l_job.result(timeout=max(5, deadline - time.time()))
             tense = t_job.result(timeout=max(5, deadline - time.time())) if t_job else []
-        edits, why_n, refused = {}, Counter(), Counter()
+        edits, refused = {}, Counter()
+        # the spelling the person chose, word by word by code (never a name, a quotation, a citation or an address)
+        if style in ("british", "american"):
+            for x in body:
+                for a, b, t_ in _cw75.spelling_edits(x["text"], style):
+                    edits.setdefault(x["i"], []).append((a, b, t_, "spelling"))
         for x, at, old in fut:
             new = tense[fut.index((x, at, old))] if tense else None
             if new and new != old:
                 for a, b, t_ in _cw75.smallest(old, new):
                     edits.setdefault(x["i"], []).append((at + a, at + b, t_, "tense"))
-        for i, lst in fixes.items():
+        for i, lst in found.items():
             x = by_i.get(i)
             if not x:
                 continue
+            spans = _cw75.protected(x["text"], cites=False)
             for frm, to, why in lst[:12]:
-                bad = _cw_fix_ok(x["text"], frm, to, why)
+                why = why if why in CW_LABEL.values() else "grammar"
+                if why not in labels:
+                    refused["not asked for"] += 1
+                    continue
+                bad = _cw_fix_ok(x["text"], frm, to, why, style, spans)
                 if bad:
                     refused[bad] += 1
                     continue
                 at = x["text"].index(frm)
                 for a, b, t_ in _cw75.smallest(frm, to):
-                    edits.setdefault(i, []).append((at + a, at + b, t_, why if why in ("spelling", "grammar", "punctuation", "word") else "grammar"))
-        # 2. made as tracked changes (overlaps: the first one found stands)
+                    edits.setdefault(i, []).append((at + a, at + b, t_, why))
+        # 2. made as tracked changes (overlaps: the first one found stands); a clean copy when the person chose them made
         M = _cw75.Marker(doc)
-        made_by = Counter()
         for i, lst in edits.items():
             keep, taken = [], []
             for e in sorted(lst, key=lambda z: (z[0], z[1])):
@@ -22738,15 +22878,17 @@ def research_correct_endpoint():
                     continue
                 taken.append(e)
                 keep.append(e)
-            n = M.change(by_i[i], [(a, b, t_) for a, b, t_, _w in keep])
-            if n:
-                for _a, _b, _t, w_ in keep[:n]:
-                    made_by[w_] += 1
-        # 3. margin notes: numbering, the sample planned and counted, statistics that don't work out
+            M.change(by_i[i], keep)
+        made_by = Counter(d["why"] or "grammar" for d in M.done)
+        if mode == "applied":
+            M.accept()
+        # 3. what only the person can decide (numbering, the sample planned and counted, statistics that don't work out): in
+        #    the margin at its place when the person chose that, else only told to the app (7.7.1's way). Never a note about
+        #    the app itself (the owner's 01:41 rule: nothing extra in a result).
         notes = []
         for x, words in _cw75.numbering_notes(paras) + _cw75.sample_notes(paras):
-            if M.note(x, words):
-                notes.append({"where": x["text"].strip()[:80], "note": words, "kind": "numbering" if "missing" in words or "twice" in words or "backwards" in words or "stands in chapter" in words else "agree"})
+            nk = "numbering" if "missing" in words or "twice" in words or "backwards" in words or "stands in chapter" in words else "agree"
+            notes.append({"where": x["text"].strip()[:80], "note": words, "kind": nk, "margin": bool(notes_in == "margin" and M.note(x, words))})
         try:
             st_notes, _n_tests = _st66.check(_cw75.plain(doc, paras))
         except Exception as e:
@@ -22754,26 +22896,33 @@ def research_correct_endpoint():
             st_notes = []
         for n_ in st_notes[:20]:
             s_ = str(n_.get("s") or "")
-            x = next((y for y in paras if s_ and s_[:80] in y["text"]), None) if s_ else None
-            if x is not None and M.note(x, n_.get("note") or ""):
-                notes.append({"where": s_[:80], "note": n_.get("note") or "", "kind": "stats"})
-            elif s_:
-                notes.append({"where": s_[:80], "note": n_.get("note") or "", "kind": "stats", "table": True})
-        first = next((x for x in paras if x["kind"] in ("head", "body") and x["text"].strip()), None)
+            if not s_:
+                continue
+            x = next((y for y in paras if s_[:80] in y["text"]), None) if notes_in == "margin" else None
+            notes.append({"where": s_[:80], "note": n_.get("note") or "", "kind": "stats", "margin": bool(x is not None and M.note(x, n_.get("note") or ""))})
         total = M.made
-        if first is not None:
-            M.note(first, f"Corrected with Academic-Home: {total} change{'' if total == 1 else 's'} {'is' if total == 1 else 'are'} tracked (Review: accept or reject "
-                          f"each), and {len(notes)} note{'' if len(notes) == 1 else 's'} {'is' if len(notes) == 1 else 'are'} in the margin. Nothing else in your file was changed. "
-                          "When you are done, Review > Delete > Delete All Comments takes these notes away.")
+        # what was changed, for the person to see in the app (their own words: never logged)
+        seen = []
+        for d in sorted(M.done, key=lambda z: (z["i"], z["s"])):
+            t_ = (by_i.get(d["i"]) or {}).get("text") or ""
+            before, after = t_[max(0, d["s"] - 48):d["s"]], t_[d["e"]:d["e"] + 48]
+            if d["s"] > 48:
+                before = "…" + before.split(" ", 1)[-1] if " " in before else "…" + before
+            if d["e"] + 48 < len(t_):
+                after = (after.rsplit(" ", 1)[0] if " " in after else after) + "…"
+            seen.append({"why": d["why"] or "grammar", "from": d["old"], "to": d["new"], "before": before, "after": after})
+            if len(seen) >= 400:
+                break
         out = os.path.join(work_dir, "corrected.docx")
         doc.save(out)
         with open(out, "rb") as fh:
             data_ = fh.read()
         name = safe_download_name(re.sub(r"\.docx$", "", f.filename, flags=re.I)[:80] + " (corrected).docx")
-        logger.info(f"Correct my work: {len(body)} paragraphs, {total} change(s) {dict(made_by)}, {len(notes)} note(s), refused {dict(refused)}, "
-                    f"{missed} not read in time, {time.time() - started:.0f}s")
+        logger.info(f"Correct my work: {len(body)} paragraphs, {total} change(s) {dict(made_by)}, {len(notes)} note(s), {mode}, notes {notes_in}, "
+                    f"fixes {','.join(sorted(fixes))}, spelling {style}, refused {dict(refused)}, {missed} not read in time, {time.time() - started:.0f}s")
         return jsonify({"file": base64.b64encode(data_).decode("ascii"), "name": name, "changes": total, "by": dict(made_by), "notes": notes,
-                        "missed": missed, "paragraphs": len(body), "kind": kind,
+                        "missed": missed, "paragraphs": len(body), "kind": kind, "mode": mode, "notes_in": notes_in,
+                        "fixes": [k for k in CW_FIXES if k in fixes], "spelling": style, "list": seen,
                         "text": _cw75.plain(doc, paras, now=True)[:_cc66.TEXT_MAX]})
     except Exception as e:
         logger.warning(f"Correct my work failed: {_why(e)}")

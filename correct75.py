@@ -3,13 +3,21 @@ for corrections and make more features like that").
 
 A research work written anywhere comes back as the person's own Word file, corrected in the way a careful supervisor
 would mark it, and nothing else in it changed (its words, its formatting, its fields and links stay as they were):
-  - language (spelling, grammar, punctuation, agreement) and, for a finished study, chapter three's future tense put in the
-    past: as TRACKED CHANGES (Word: Review, accept or reject each one), each change the smallest that does it;
+  - language (spelling, grammar, punctuation, a wrong word, tense) and, for a finished study, chapter three's future tense
+    put in the past: each change the smallest that does it;
   - headings whose numbers skip, repeat or stand in the wrong chapter; places where the work disagrees with itself (the
     sample chapter three plans and the number chapter four counts); statistics that don't work out (server/stats66.py):
-    as MARGIN NOTES, for the person to decide.
+    for the person to decide.
+7.8 (the owner, 4 Dec 2026 23:36: "give the app the ability to perform both jobs plus other related jobs … base on what the
+user prefer or demands"): the PERSON chooses, before it starts, (1) the changes TRACKED (Word: Review, accept or reject each
+one) or ALREADY MADE (a clean copy: only Academic-Home's own changes are made; the person's own tracked changes stay as they
+were), (2) the places to check as NOTES IN THE MARGIN of the file or LISTED IN THE APP only (7.7.1's way: nothing of it in
+the file), (3) which corrections (spelling, grammar, punctuation, wrong words, tense), (4) the spelling: the writer's own,
+British or American (the words below are changed by code, never in a name, a quotation, a citation or a web address). In
+the margin there is only what is to be checked, at its place: no note about the app (his 01:41 rule, "nothing extra").
+An app from before 7.8 asks nothing and gets 7.7's way: tracked, notes in the margin, every correction, the writer's spelling.
 This module reads and writes the file; it never talks to the network or the writer (server/app.py does, and decides which
-changes are taken: a change that touches a figure, a year, a "not", a name or a citation is never made).
+changes are taken: a change that touches a figure, a year, a "not", a name, a citation or a quotation is never made).
 
 THE RULES IT KEEPS:
   - only the text of ordinary runs is changed: a run inside a field (a reference manager's citation, a page number, a
@@ -26,7 +34,7 @@ from datetime import datetime, timezone
 from docx import Document
 from docx.oxml.ns import qn
 
-AUTHOR = "Academic-Home"
+AUTHOR = "Academic-Home"                         # who made each tracked change and note (Word asks every one for its author)
 INITIALS = "AH"
 MAX_PARAS = 1200
 WORDS = ("ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE", "TEN")
@@ -248,7 +256,176 @@ def smallest(old, new):
     return out
 
 
-# ---------------------------------------------------------------- writing: tracked changes and margin notes
+# ---------------------------------------------------------------- 7.8: what is never touched, and British or American spelling
+# A quotation keeps its words (even its mistakes), a citation its letters, a web or email address its spelling.
+_QUOTE_RX = re.compile(r"“[^”\n]{1,2000}”|\"[^\"\n]{1,2000}\"")
+_CITE_RX = re.compile(r"\([^()]*\b(?:1[5-9]|20)\d{2}[a-z]?\b[^()]*\)|\[[\d,\s–-]+\]")
+_ADDR_RX = re.compile(r"\S*(?:://|www\.|@)\S*|\b[\w-]+(?:\.[\w-]+)*\.(?:com|org|net|edu|gov|int|io|ac|uk|gh|ng|za|ke|info)\b\S*", re.I)
+
+
+def protected(text, cites=True):
+    """[(start, end)]: the quotations, citations (unless CITES is False) and web or email addresses of TEXT"""
+    return [m.span() for rx in ((_QUOTE_RX, _CITE_RX, _ADDR_RX) if cites else (_QUOTE_RX, _ADDR_RX)) for m in rx.finditer(text or "")]
+
+
+def in_protected(spans, start, end):
+    return any(start < b and a < max(end, start + 1) for a, b in spans)
+
+
+# The words below are written one way in British and another in American English. A word not listed here is never changed by
+# code (the writer may still fix a misspelling the person asked for, in the chosen spelling). Left out on purpose: words
+# that are one thing in one sense and another in the other (program/programme, meter (a device)/metre, practice (a noun),
+# licence (a noun), cheque, tyre, storey, draught, rigor mortis), plural nouns spelt like a verb ("analyses", "paralyses"),
+# and what both write (judgement, focused, dialogue).
+_ISE_STEMS = ("agon antagon apolog author capital categor central character civil colon commercial computer conceptual "
+              "contextual custom decentral democrat desensit digit dramat econom emphas energ familiar fertil final formal "
+              "general global harmon hospital human hypothes ideal immobil immun industrial institutional internal item jeopard "
+              "legal local marginal maxim memor minim mobil modern monopol neutral normal operational optim organ patron penal "
+              "personal polar popular priorit privat random rational real recogn revolution sanit scrutin sensit social special "
+              "standard steril stigmat subsid summar symbol sympath synchron synthes theor trivial urban util vandal vapor victim "
+              "visual vocal western catheter").split()
+_ISE_ENDS = ("ise", "ised", "ises", "ising", "isation", "isations", "isational", "iser", "isers", "isable")
+_PAIRS = """
+behaviour behavior behaviours behaviors behavioural behavioral behaviourally behaviorally colour color colours colors
+coloured colored colourful colorful colouring coloring favour favor favours favors favoured favored favourable favorable
+favourably favorably unfavourable unfavorable favourite favorite favourites favorites honour honor honours honors honoured
+honored honourable honorable humour humor labour labor labours labors laboured labored labourer laborer labourers laborers
+neighbour neighbor neighbours neighbors neighbouring neighboring neighbourhood neighborhood neighbourhoods neighborhoods
+rumour rumor rumours rumors vigour vigor tumour tumor tumours tumors odour odor odours odors flavour flavor flavours flavors
+flavoured flavored harbour harbor endeavour endeavor endeavours endeavors endeavoured endeavored armour armor demeanour
+demeanor vapour vapor vapours vapors fervour fervor candour candor savour savor clamour clamor valour valor saviour savior
+splendour splendor
+centre center centres centers centred centered centring centering epicentre epicenter litre liter litres liters millilitre
+milliliter millilitres milliliters decilitre deciliter decilitres deciliters kilometre kilometer kilometres kilometers
+centimetre centimeter centimetres centimeters millimetre millimeter millimetres millimeters fibre fiber fibres fibers calibre
+caliber sombre somber spectre specter lustre luster manoeuvre maneuver manoeuvres maneuvers theatre theater theatres theaters
+meagre meager
+anaemia anemia anaemic anemic anaesthesia anesthesia anaesthetic anesthetic anaesthetics anesthetics haemoglobin hemoglobin
+haemorrhage hemorrhage haemorrhages hemorrhages haemorrhagic hemorrhagic haematology hematology haematological hematological
+haematoma hematoma haemodialysis hemodialysis haemolysis hemolysis haemophilia hemophilia leukaemia leukemia paediatric
+pediatric paediatrics pediatrics paediatrician pediatrician paediatricians pediatricians gynaecology gynecology
+gynaecological gynecological gynaecologist gynecologist orthopaedic orthopedic orthopaedics orthopedics oesophagus esophagus
+oesophageal esophageal oestrogen estrogen foetus fetus foetuses fetuses foetal fetal oedema edema diarrhoea diarrhea
+caesarean cesarean faeces feces faecal fecal aetiology etiology ischaemia ischemia ischaemic ischemic septicaemia septicemia
+hypoglycaemia hypoglycemia hyperglycaemia hyperglycemia glycaemic glycemic normoglycaemia normoglycemia encyclopaedia
+encyclopedia anaesthetise anesthetize anaesthetised anesthetized
+travelled traveled travelling traveling traveller traveler travellers travelers modelled modeled modelling modeling labelled
+labeled labelling labeling cancelled canceled cancelling canceling counselling counseling counsellor counselor counsellors
+counselors counselled counseled signalling signaling signalled signaled fuelled fueled fuelling fueling levelled leveled
+levelling leveling totalled totaled totalling totaling channelled channeled channelling channeling marvellous marvelous
+jewellery jewelry enrolment enrollment enrolments enrollments fulfil fulfill fulfils fulfills fulfilment fulfillment skilful
+skillful wilful willful instalment installment instalments installments distil distill instil instill
+defence defense defences defenses offence offense offences offenses pretence pretense ageing aging grey gray sceptical
+skeptical sceptic skeptic sceptics skeptics scepticism skepticism artefact artifact artefacts artifacts mould mold moulds
+molds mouldy moldy plough plow cosy cozy pyjamas pajamas aluminium aluminum catalogue catalog catalogues catalogs catalogued
+cataloged analyse analyze analysed analyzed analysing analyzing paralyse paralyze paralysed paralyzed dialyse dialyze
+dialysed dialyzed catalyse catalyze catalysed catalyzed hydrolyse hydrolyze hydrolysed hydrolyzed
+"""
+# only toward American: British writes these two ways, American one (and "metre" is always the unit)
+_TO_AMERICAN_ONLY = """
+licence license licences licenses practise practice practised practiced practises practices practising practicing judgement
+judgment judgements judgments acknowledgement acknowledgment acknowledgements acknowledgments metre meter metres meters
+"""
+
+
+def _spelling_tables():
+    """(to American, to British): every pair both ways, the -ise words in all their forms, and a few toward American only"""
+    am = {}
+    for stem in _ISE_STEMS:
+        for end in _ISE_ENDS:
+            am[stem + end] = stem + end.replace("is", "iz", 1)
+    words = _PAIRS.split()
+    for k in range(0, len(words) - 1, 2):
+        am[words[k]] = words[k + 1]
+    br = {a: b for b, a in am.items()}
+    only = _TO_AMERICAN_ONLY.split()
+    for k in range(0, len(only) - 1, 2):
+        am[only[k]] = only[k + 1]
+    return am, br
+
+
+TO_AMERICAN, TO_BRITISH = _spelling_tables()
+_LETTERS = re.compile(r"[A-Za-z]+")
+
+
+def _sentence_start(text, s):
+    before = text[:s].rstrip()
+    return not before or before[-1] in ".!?:\n\t"
+
+
+def spelling_edits(text, style, skip=None):
+    """[(start, end, new)]: the words of TEXT written in the other spelling, put in STYLE ('british' or 'american'), each
+    word's capitals kept. Never a word in a quotation, a citation or an address, a word in capitals, nor a capitalised word
+    inside a sentence (a name: "World Health Organization"), nor one that starts a sentence and a name ("Centers for Disease
+    Control …": a capital among the next three words)."""
+    table = TO_BRITISH if style == "british" else TO_AMERICAN if style == "american" else None
+    if not table or not text:
+        return []
+    spans = protected(text) if skip is None else skip
+    out = []
+    for m in _LETTERS.finditer(text):
+        w = m.group(0)
+        new = table.get(w.lower())
+        if not new:
+            continue
+        s, e = m.span()
+        if in_protected(spans, s, e):
+            continue
+        if (s and text[s - 1] in "'’" and s > 1 and text[s - 2].isalpha()) or (e < len(text) and (text[e].isalnum() or text[e] == "_")):
+            continue                                     # part of a longer word or a contraction
+        if w.islower():
+            out.append((s, e, new))
+        elif w[0].isupper() and w[1:].islower() and _sentence_start(text, s):
+            nxt = re.findall(r"[A-Za-z]+", text[e:e + 60])[:3]
+            if any(x[0].isupper() for x in nxt):
+                continue
+            out.append((s, e, new[0].upper() + new[1:]))
+    return out
+
+
+_VARIETY_RULES = (                                       # (British form, American form) as patterns: for a fix the writer proposes
+    (re.compile(r"^(\w{2,})our(s|ed|ing|able|ably|ite|ites|hood|hoods|er|ers|al|ally|ful)?$"), r"\1or\2"),
+    (re.compile(r"^(\w{3,})is(e|ed|es|ing|ation|ations|ational|er|ers|able)$"), r"\1iz\2"),
+    (re.compile(r"^(\w{2,})ys(e|ed|ing)$"), r"\1yz\2"),
+    (re.compile(r"^(\w{3,})re(s|d)?$"), r"\1er\2"),
+    (re.compile(r"^(\w*?)(?:ae|oe)(\w+)$"), r"\1e\2"),
+    (re.compile(r"^(\w{2,}[aeiou])ll(ed|ing|er|ers|or|ors)$"), r"\1l\2"),
+    (re.compile(r"^(\w{2,})ence(s)?$"), r"\1ense\2"),
+    (re.compile(r"^(\w{3,}(?:gram|log))(?:me|ue)(s)?$"), r"\1\2"),
+)
+
+
+def _variety(a, b):
+    """'american' when the word B is the American spelling of the British A, 'british' the other way, '' neither"""
+    a, b = a.lower(), b.lower()
+    if a == b:
+        return ""
+    if TO_AMERICAN.get(a) == b:
+        return "american"
+    if TO_BRITISH.get(a) == b:
+        return "british"
+    for rx, rep in _VARIETY_RULES:
+        if len(a) >= 5 and rx.match(a) and rx.sub(rep, a) == b:
+            return "american"
+        if len(b) >= 5 and rx.match(b) and rx.sub(rep, b) == a:
+            return "british"
+    return ""
+
+
+def spelling_swap(frm, to):
+    """the set of directions ('american', 'british') in which TO only changes the spelling variety of FRM's words"""
+    a, b = _LETTERS.findall(frm or ""), _LETTERS.findall(to or "")
+    out = set()
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, [x.lower() for x in a], [x.lower() for x in b], autojunk=False).get_opcodes():
+        if op == "replace" and i2 - i1 == j2 - j1:
+            for x, y in zip(a[i1:i2], b[j1:j2]):
+                d = _variety(x, y)
+                if d:
+                    out.add(d)
+    return out
+
+
+# ---------------------------------------------------------------- writing: tracked changes, notes in the margin when asked for
 class Marker:
     def __init__(self, doc):
         self.doc = doc
@@ -257,6 +434,8 @@ class Marker:
         self.when = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.made = 0
         self.notes = 0
+        self.marks = []                                  # the w:ins and w:del made here (and only these are ever accepted)
+        self.done = []                                   # what was changed: {i, s, e, old, new, why}
 
     def _mark(self, tag):
         el = self.doc.element.makeelement(qn(tag), {})
@@ -264,6 +443,7 @@ class Marker:
         el.set(qn("w:author"), AUTHOR)
         el.set(qn("w:date"), self.when)
         self.next_id += 1
+        self.marks.append(el)
         return el
 
     @staticmethod
@@ -282,11 +462,14 @@ class Marker:
         return left, run
 
     def change(self, para, edits):
-        """makes EDITS [(start, end, new text)] in PARA as tracked changes; returns how many were made (an edit that touches
-        anything but ordinary words is left out)"""
+        """makes EDITS [(start, end, new text[, why])] in PARA as tracked changes; returns how many were made (an edit that
+        touches anything but ordinary words is left out). Each one made is kept in self.done, for the person to see."""
         segs = _segments(para["p"]._p)
         made = 0
-        for s, e, new in sorted(edits, key=lambda x: (-x[0], -x[1])):
+        text0 = para.get("text") or ""
+        for ed in sorted(edits, key=lambda x: (-x[0], -x[1])):
+            s, e, new = ed[0], ed[1], ed[2]
+            why = ed[3] if len(ed) > 3 else ""
             if s >= e and not new:
                 continue
             # the pieces under [s, e) (an insertion: the piece it goes into, or the one before it)
@@ -323,6 +506,7 @@ class Marker:
                 else:
                     right.addprevious(ins)
                 made += 1
+                self.done.append({"i": para.get("i"), "s": s, "e": e, "old": text0[s:e], "new": new, "why": why})
                 segs = _segments(para["p"]._p)
                 continue
             # split the first and the last run at the edges of the change
@@ -360,21 +544,38 @@ class Marker:
                 ins.append(nr)
                 dele.addnext(ins)
             made += 1
+            self.done.append({"i": para.get("i"), "s": s, "e": e, "old": text0[s:e], "new": new, "why": why})
             segs = _segments(para["p"]._p)
         self.made += made
         return made
 
     def note(self, para, words):
-        """a margin note on PARA (its first words); False when it has none to hang on"""
+        """a note in the margin on PARA (its first words), only where the person chose notes in the margin; False when the
+        paragraph has no words of its own to hang it on"""
         runs = [r for r in para["p"].runs if r.text.strip()]
         if not runs:
             return False
         try:
-            self.doc.add_comment(runs[:1] if len(runs) > 1 else runs, text=words, author=AUTHOR, initials=INITIALS)
+            self.doc.add_comment(runs[:1], text=words, author=AUTHOR, initials=INITIALS)
             self.notes += 1
             return True
         except Exception:
             return False
+
+    def accept(self):
+        """makes the changes made here (a clean copy, when the person chose the changes already made): its deletions go, its
+        insertions become ordinary words. The person's own tracked changes, if the file has any, stay as they were."""
+        for el in self.marks:
+            parent = el.getparent()
+            if parent is None:
+                continue
+            if el.tag == qn("w:del"):
+                parent.remove(el)
+            elif el.tag == qn("w:ins"):
+                for ch in list(el):
+                    el.addprevious(ch)
+                parent.remove(el)
+        self.marks = []
 
 
 def visible_text(para):

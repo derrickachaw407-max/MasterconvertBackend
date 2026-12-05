@@ -8,6 +8,18 @@ next person on a shared phone, or someone filling it for others), or one after a
 survey's key, with no internet (the app's "Collect on this phone"). The answers go straight into Results and discussion:
 table() makes them the rows and columns analysis70 counts, exactly as a file of answers is counted.
 
+7.8 (the owner, 4 Dec 2026 23:53: "Allow the survey to able to be changed or altered before post and after post"): a survey
+can be changed after it is online, and every answer already given stays true to what was asked:
+  - a question keeps its id for good ("q7" stays q7 wherever it is moved; a new question takes the next number, never one
+    used before), and its kind of answer (one, several, a rating on its scale, a number, words) never changes once online;
+  - a choice keeps its place in the question's list for good: renamed in place, a removed one only hidden ("show" lists the
+    choices people see, in their order), a new one added at the end of the list. An answer is always the place of its
+    choice, so an answer given before the change, or sent later by a phone that collected with no internet on the form as
+    it was, still means what was chosen;
+  - a removed question is kept aside ("off"): no longer asked, nor counted, nor in the spreadsheet; put back, it is all there;
+  - the form has a version ("v", one more at each change that changes something), and each answer keeps the version it was
+    given on (the spreadsheet shows it once a survey has been changed).
+
 THE RULES THIS MODULE KEEPS:
   - nothing that identifies a participant is asked: a question asking for a name, a phone number, an e-mail address, an
     index number or a home address is refused (clean_form), and no answer is ever written to the server's logs;
@@ -16,8 +28,11 @@ THE RULES THIS MODULE KEEPS:
   - a link's token and a collecting key are random (32 hex characters each), never a counter;
   - nothing here talks to the database or the network: the endpoints in app.py do, under their limits.
 """
+import json
 import re
 import secrets
+import statistics
+from collections import Counter
 
 MAX_SECTIONS = 12
 MAX_QUESTIONS = 80
@@ -60,16 +75,93 @@ def _line(v, cap):
     return re.sub(r"\s+", " ", str(v if v is not None else "")).strip()[:cap]
 
 
-def clean_form(raw):
-    """a survey's form, from the app (nothing trusted): {title, intro, consent, sections: [{title, scale?, questions: [{id,
-    type, text, options?, min?, max?}]}]}; raises SurveyError when it can't be put online"""
+def all_questions(form):
+    """every question of FORM: those asked, then those taken out (kept aside since 7.8)"""
+    for s in (form or {}).get("sections") or []:
+        for q in s.get("questions") or []:
+            yield q
+    for q in (form or {}).get("off") or []:
+        yield q
+
+
+def _qnum(qid):
+    m = re.fullmatch(r"q(\d{1,4})", str(qid or ""))
+    return int(m.group(1)) if m else 0
+
+
+def _personal(text):
+    if PERSONAL.search(text):
+        raise SurveyError("“%s” asks for something that identifies a person. Survey links ask no names, phone numbers, "
+                          "e-mail addresses, index numbers or addresses: take it out or ask it another way." % text[:80])
+
+
+def _new_options(q, text):
+    opts = []
+    for o in (q.get("options") if isinstance(q.get("options"), list) else [])[:MAX_OPTIONS]:
+        o = _line(o, 120)
+        if o and o.lower() not in [x.lower() for x in opts]:
+            opts.append(o)
+    if len(opts) < 2:
+        raise SurveyError("“%s” needs at least two answers to choose from." % text[:80])
+    return opts
+
+
+def _kept_options(prev, q, text):
+    """the choices of a question already online, changed as the app sends them: [{"k": its place or null, "t": words}] in the
+    order people will see them. A choice keeps its place (renamed in place); one left out is hidden; a new one goes at the
+    end of the list (the same words as a hidden one: that one, shown again)."""
+    opts, show = list(prev.get("options") or []), []
+    items = q.get("opts") if isinstance(q.get("opts"), list) else None
+    if items is None:                                   # (only words sent: each matched to the choice with the same words)
+        items = [{"t": o} for o in (q.get("options") if isinstance(q.get("options"), list) else [])]
+    for it in items[:MAX_OPTIONS * 2]:
+        if not isinstance(it, dict):
+            continue
+        t = _line(it.get("t"), 120)
+        k = it.get("k")
+        if isinstance(k, int) and not isinstance(k, bool) and 0 <= k < len(prev.get("options") or []):
+            if k in show:
+                continue
+            if t:
+                opts[k] = t
+                show.append(k)
+            continue
+        if not t:
+            continue
+        low = [o.lower() for o in opts]
+        if t.lower() in low:
+            j = low.index(t.lower())
+            if j not in show:
+                show.append(j)
+        else:
+            opts.append(t)
+            show.append(len(opts) - 1)
+    seen = [opts[k].lower() for k in show]
+    if len(set(seen)) != len(seen):
+        raise SurveyError("“%s” has the same answer twice." % text[:80])
+    if len(show) < 2:
+        raise SurveyError("“%s” needs at least two answers to choose from." % text[:80])
+    if len(show) > MAX_OPTIONS or len(opts) > MAX_OPTIONS * 3:
+        raise SurveyError("“%s” has more answers than a question can take (%d)." % (text[:80], MAX_OPTIONS))
+    out = {"options": opts}
+    if show != list(range(len(opts))):
+        out["show"] = show
+    return out
+
+
+def clean_form(raw, old=None):
+    """a survey's form, from the app (nothing trusted): {title, intro, consent, sections: [{title, scale?, questions: [{id?,
+    type, text, options? | opts?, scale?, min?, max?}]}]}; raises SurveyError when it can't be put online. OLD: the form as it
+    is online (7.8: a change to it): its questions keep their ids, kinds and choices' places (see the top of this file)."""
     if not isinstance(raw, dict):
         raise SurveyError("The survey has no questions yet.")
     title = _line(raw.get("title"), 200)
     if len(title) < 4:
         raise SurveyError("Give the survey a title.")
     out = {"title": title, "intro": _line(raw.get("intro"), 1200), "consent": _line(raw.get("consent"), 2400), "sections": []}
-    n = 0
+    before = {q["id"]: q for q in all_questions(old)} if old else {}
+    nxt = max([int((old or {}).get("n") or 0)] + [_qnum(i) for i in before])
+    used, n = set(), 0
     for s in (raw.get("sections") if isinstance(raw.get("sections"), list) else [])[:MAX_SECTIONS]:
         if not isinstance(s, dict):
             continue
@@ -79,25 +171,30 @@ def clean_form(raw):
             if not isinstance(q, dict) or n >= MAX_QUESTIONS:
                 continue
             text = _line(q.get("text"), MAX_TEXT)
-            kind = q.get("type") if q.get("type") in TYPES else ("scale" if scale else "one")
             if not text:
                 continue
-            if PERSONAL.search(text):
-                raise SurveyError("“%s” asks for something that identifies a person. Survey links ask no names, phone numbers, "
-                                  "e-mail addresses, index numbers or addresses: take it out or ask it another way." % text[:80])
-            item = {"id": "q%d" % (n + 1), "type": kind, "text": text}
-            if kind in ("one", "many"):
-                opts = []
-                for o in (q.get("options") if isinstance(q.get("options"), list) else [])[:MAX_OPTIONS]:
-                    o = _line(o, 120)
-                    if o and o.lower() not in [x.lower() for x in opts]:
-                        opts.append(o)
-                if len(opts) < 2:
-                    raise SurveyError("“%s” needs at least two answers to choose from." % text[:80])
-                item["options"] = opts
-            elif kind == "scale":
-                item["scale"] = scale or (q.get("scale") if q.get("scale") in SCALES else "agreement")
-            elif kind == "number":
+            _personal(text)
+            prev = before.get(q.get("id")) if isinstance(q.get("id"), str) and q.get("id") not in used else None
+            if prev is not None:                        # a question already online: its id, its kind, its choices' places
+                used.add(prev["id"])
+                kind = prev["type"]
+                if (q.get("type") in TYPES and q.get("type") != kind) or (kind == "scale" and q.get("scale") in SCALES and q.get("scale") != prev.get("scale")):
+                    raise SurveyError("“%s” is online already, so how it is answered can’t change: people have answered it as it is. "
+                                      "Take it out and add a new question to ask it another way." % text[:80])
+                item = {"id": prev["id"], "type": kind, "text": text}
+                if kind in ("one", "many"):
+                    item.update(_kept_options(prev, q, text))
+                elif kind == "scale":
+                    item["scale"] = prev["scale"]
+            else:
+                nxt += 1
+                kind = q.get("type") if q.get("type") in TYPES else ("scale" if scale else "one")
+                item = {"id": "q%d" % nxt, "type": kind, "text": text}
+                if kind in ("one", "many"):
+                    item["options"] = _new_options(q, text)
+                elif kind == "scale":
+                    item["scale"] = scale or (q.get("scale") if q.get("scale") in SCALES else "agreement")
+            if kind == "number":
                 lo, hi = q.get("min"), q.get("max")
                 item["min"] = lo if isinstance(lo, (int, float)) and not isinstance(lo, bool) else 0
                 item["max"] = hi if isinstance(hi, (int, float)) and not isinstance(hi, bool) and hi > item["min"] else 1000000
@@ -110,6 +207,16 @@ def clean_form(raw):
             out["sections"].append(sec)
     if not n:
         raise SurveyError("The survey has no questions yet.")
+    out["n"] = nxt
+    if old:
+        off = [dict(q) for q in all_questions(old) if q["id"] not in used]
+        if off:
+            out["off"] = off[:MAX_QUESTIONS * 2]
+        same = json.dumps({k: v for k, v in out.items() if k not in ("n", "v")}, sort_keys=True) == \
+            json.dumps({k: v for k, v in old.items() if k not in ("n", "v")}, sort_keys=True)
+        out["v"] = int(old.get("v") or 1) + (0 if same else 1)
+    else:
+        out["v"] = 1
     return out
 
 
@@ -141,9 +248,16 @@ def from_instrument(tool, title):
 
 
 def questions(form):
+    """the questions asked (in order); those taken out are not among them"""
     for s in form.get("sections") or []:
         for q in s.get("questions") or []:
             yield q
+
+
+def public(form):
+    """what the people answering are given: the questions asked, each choice at its place with the order they are shown in"""
+    return {"title": form["title"], "intro": form.get("intro") or "", "consent": form.get("consent") or "", "sections": form["sections"],
+            "v": int(form.get("v") or 1)}
 
 
 def answer_ok(form, raw):
@@ -152,7 +266,7 @@ def answer_ok(form, raw):
     if not isinstance(raw, dict):
         raise SurveyError("That answer couldn’t be read.")
     out = {}
-    for q in questions(form):
+    for q in all_questions(form):                       # (a question taken out since: an answer a phone kept from before stands)
         v = raw.get(q["id"])
         if v is None or v == "" or v == []:
             continue
@@ -184,13 +298,16 @@ def answer_ok(form, raw):
 
 def table(form, answers):
     """the answers as the columns and rows of a file of answers (analysis70.variables reads them as it reads a file):
-    one column a question; a question with several answers ticked as one column a choice holding 1 or 0 ("Question/Choice",
-    as KoboCollect writes them); a rating as its scale's words"""
+    one column a question asked; a question with several answers ticked as one column a choice holding 1 or 0 ("Question/Choice",
+    as KoboCollect writes them: the choices shown, in their order, then a hidden one only where someone chose it before it was
+    taken out); a rating as its scale's words"""
     heads, cols = [], []
     for q in questions(form):
         if q["type"] == "many":
-            for k, o in enumerate(q["options"]):
-                heads.append("%s/%s" % (q["text"].replace("/", " or "), o.replace("/", " or ")))
+            shown = q.get("show") if isinstance(q.get("show"), list) else list(range(len(q["options"])))
+            hidden = [k for k in range(len(q["options"])) if k not in shown and any(isinstance(a.get(q["id"]), list) and k in a[q["id"]] for a in answers)]
+            for k in list(shown) + hidden:
+                heads.append("%s/%s" % (q["text"].replace("/", " or "), q["options"][k].replace("/", " or ")))
                 cols.append((q["id"], "many", k))
         else:
             heads.append(q["text"])
@@ -204,7 +321,7 @@ def table(form, answers):
             if v is None:
                 row.append("")
             elif t == "many":
-                row.append("1" if k in v else "0")
+                row.append("1" if isinstance(v, list) and k in v else "0")
             elif t == "one":
                 row.append(by[qid]["options"][v] if isinstance(v, int) and 0 <= v < len(by[qid]["options"]) else "")
             elif t == "scale":
@@ -216,3 +333,37 @@ def table(form, answers):
                 row.append(str(v))
         rows.append(row)
     return heads, rows
+
+
+def live(form, answers):
+    """7.8 (the owner, 4 Dec 2026 23:58: "show live data collection and analysis on the app"): each question asked, with what
+    its answers so far add up to: a choice's count (the choices in the order shown; one taken out only where someone chose it),
+    a rating's count at each point of its scale and its mean (1 = its first point), a number's count, mean, median, lowest,
+    highest and standard deviation, and for written answers how many and the latest three (the survey's own maker only)"""
+    out = []
+    for q in questions(form):
+        got = [a.get(q["id"]) for a in answers]
+        got = [v for v in got if v is not None and v != "" and v != []]
+        item = {"id": q["id"], "type": q["type"], "text": q["text"], "n": len(got)}
+        if q["type"] in ("one", "many"):
+            shown = q.get("show") if isinstance(q.get("show"), list) else list(range(len(q["options"])))
+            counts = Counter(k for v in got for k in (v if isinstance(v, list) else [v]) if isinstance(k, int) and not isinstance(k, bool))
+            ks = list(shown) + sorted(k for k in counts if k not in shown)
+            item["counts"] = [{"label": q["options"][k], "n": counts.get(k, 0), "off": k not in shown} for k in ks if 0 <= k < len(q["options"])]
+        elif q["type"] == "scale":
+            sc = SCALES.get(q.get("scale")) or SCALES["agreement"]
+            pts = [v for v in got if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < len(sc)]
+            counts = Counter(pts)
+            item["counts"] = [{"label": lab, "n": counts.get(k, 0)} for k, lab in enumerate(sc)]
+            if pts:
+                item["mean"] = round(sum(v + 1 for v in pts) / len(pts), 2)
+                item["points"] = len(sc)
+        elif q["type"] == "number":
+            xs = sorted(float(v) for v in got if isinstance(v, (int, float)) and not isinstance(v, bool))
+            if xs:
+                item.update({"mean": round(statistics.fmean(xs), 2), "median": round(statistics.median(xs), 2), "min": xs[0], "max": xs[-1],
+                             "sd": round(statistics.stdev(xs), 2) if len(xs) > 1 else None})
+        else:
+            item["latest"] = [str(v)[:280] for v in got[-3:]][::-1]
+        out.append(item)
+    return out
