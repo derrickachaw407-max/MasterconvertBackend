@@ -67,6 +67,7 @@ import survey75 as _sv75                           # 7.5: survey links (particip
 import correct75 as _cw75                          # 7.5: Correct my work (a work written anywhere, corrected in its own Word file)
 import results70 as _res70                        # 7.0: results, discussion, conclusion, recommendations: figures only by token
 import charts70 as _charts70                      # 7.0: the figures of a results chapter, drawn here
+import analyze80 as _az80                          # 8.0: the standard statistical tests, worked out by code (no AI)
 
 # Load LibreOffice into memory in the background as each worker starts, so
 # the first conversion after a deploy or restart isn't the slow one.
@@ -14960,17 +14961,25 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
 RESULTS_SECONDS = 170
 
 
-def _res_figure(t, year, light=True):
-    """A table's figure for the answer: {"no", "caption", "source", "line", "png" (base64)} or None."""
+def _res_figures(t, year, light=True, present=None):
+    """A table's figures for the answer (8.0, A: up to three, each a different kind): [{"no", "kind", "caption", "title",
+    "source", "line", "png" (base64)}]; [] when none is drawn or none is wanted. The app numbers figures on their own."""
     try:
-        png = _charts70.figure_png(t, light=light)
+        figs = _charts70.figure_pngs(t, light=light, present=present)
     except Exception as e:
         logger.warning(f"Results: a figure couldn't be drawn ({_why(e)})")
-        png = None
-    if not png:
-        return None
-    _, fcap, src = _res70.caption(t, year)
-    return {"no": t["no"], "caption": fcap, "source": src, "line": _an70.figure_line(t), "png": base64.b64encode(png).decode("ascii")}
+        figs = []
+    if not figs:
+        return []
+    _, fcap, src = _res70.caption(t, year, present)
+    return [{"no": t["no"], "kind": kind, "caption": fcap, "title": fcap.split(": ", 1)[1], "source": src, "line": _an70.figure_line(t),
+             "png": base64.b64encode(png).decode("ascii")} for kind, png in figs]
+
+
+def _res_figure(t, year, light=True, present=None):
+    """A table's (first) figure: {"no", "caption", "title", "source", "line", "png" (base64)} or None (an app before 8.0 shows one)."""
+    figs = _res_figures(t, year, light=light, present=present)
+    return figs[0] if figs else None
 
 
 def _res_written(make_prompt, tables, feature, strong, house, deadline, counts=False, **fill_kw):
@@ -15000,10 +15009,10 @@ def _res_written(make_prompt, tables, feature, strong, house, deadline, counts=F
     return None
 
 
-def _q75_sub(theme, sub, n_total, title, strong, house, deadline):
+def _q75_sub(theme, sub, n_total, title, strong, house, deadline, source="interviews"):
     """A sub-theme's paragraph: the writer's words with the quotations put in by code; asked once more with what was wrong;
     the code's own paragraph when neither stands."""
-    system, user = _q75.sub_prompt(theme, sub, n_total, title)
+    system, user = _q75.sub_prompt(theme, sub, n_total, title, source)
     why = None
     for attempt in (1, 2):
         room = deadline - time.time()
@@ -15021,13 +15030,14 @@ def _q75_sub(theme, sub, n_total, title, strong, house, deadline):
         if text:
             return text, True
         logger.info(f"Results (qualitative): a sub-theme's paragraph, try {attempt}: not taken ({'; '.join(w[:40] for w in why[:2])})")
-    return _q75.plain(sub, n_total), False
+    return _q75.plain(sub, n_total, source), False
 
 
-def _q75_themes(plan, people, strong, house, deadline):
+def _q75_themes(plan, people, strong, house, deadline, source="interviews"):
     """The themes of a qualitative study, every quotation found word for word in its participant's own words: (themes,
     report). Asked once more, with what went wrong, when most quotations didn't stand."""
-    system, user = _q75.coding_prompt(plan, people)
+    system, user = _q75.coding_prompt(plan, people, source)
+    min_words = _q75.SURVEY_MIN_QUOTE if source == "survey" else _q75.MIN_QUOTE_WORDS
     themes, rep, extra = [], {"quotes": 0, "kept": 0, "gone": []}, ""
     for attempt in (1, 2):
         room = deadline - time.time()
@@ -15040,7 +15050,7 @@ def _q75_themes(plan, people, strong, house, deadline):
         except Exception as e:
             logger.warning(f"Results (qualitative): the themes didn't come ({_why(e)})")
             break
-        got, r = _q75.verify(raw, people, len(plan["objectives"]))
+        got, r = _q75.verify(raw, people, len(plan["objectives"]), min_words)
         if len(got) >= len(themes):
             themes, rep = got, r
         logger.info(f"Results (qualitative): try {attempt}: {len(got)} theme(s), {r['kept']} of {r['quotes']} quotation(s) word for word")
@@ -15055,6 +15065,8 @@ def _qual_write(data, spec, style, cite_plan, CS, find_raw, note, started, free_
     """7.5: one part of a qualitative study's results: chapter four (the themes and sub-themes of each objective, in the
     participants' own words) or chapter five (the discussion beside cited studies, the conclusion, the recommendations)."""
     plan, key, people = spec["plan"], spec["part"], spec["people"]
+    source = "survey" if spec.get("source") == "survey" else "interviews"      # 8.0: a survey's written answers
+    survey = source == "survey"
     keys = [p["key"] for p in _res70.PARTS]
     idx = keys.index(key)
     nxt = _res70.PARTS[idx + 1] if idx + 1 < len(_res70.PARTS) else None
@@ -15065,8 +15077,11 @@ def _qual_write(data, spec, style, cite_plan, CS, find_raw, note, started, free_
     sections, sources, cited, given, extras = [], [], set(), {}, {}
     ordinal = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth")
     if key == "ch4":
-        themes, rep = _q75_themes(plan, people, strong, house, started + 115)
+        themes, rep = _q75_themes(plan, people, strong, house, started + 115, source)
         if not themes:
+            if survey:
+                raise ConversionError("Ramz found no theme that the participants’ written answers support for these objectives. Check that "
+                                      "the objectives are the ones these open questions answer, and try again. Nothing was taken.")
             raise ConversionError("Ramz found no theme that the participants’ own words support in these transcripts. Check that each "
                                   "participant’s answers are labelled (for example “P1:”) and try again. Nothing was taken.")
         if free_part:                                  # Free writes the beginning: the first objective's themes
@@ -15077,29 +15092,48 @@ def _qual_write(data, spec, style, cite_plan, CS, find_raw, note, started, free_
         with _futures.ThreadPoolExecutor(max_workers=6) as pool:
             for ti, t in enumerate(themes):
                 for si, sub in enumerate(t["subthemes"]):
-                    jobs[(ti, si)] = pool.submit(_q75_sub, t, sub, n_total, title, strong, house, deadline)
+                    jobs[(ti, si)] = pool.submit(_q75_sub, t, sub, n_total, title, strong, house, deadline, source)
             for k_, job in jobs.items():
                 try:
                     texts[k_], ok = job.result(timeout=max(5, deadline - time.time()))
                     written += 1 if ok else 0
                 except Exception:
                     ti, si = k_
-                    texts[k_] = _q75.plain(themes[ti]["subthemes"][si], n_total)
+                    texts[k_] = _q75.plain(themes[ti]["subthemes"][si], n_total, source)
         logger.info(f"Results (qualitative): {len(themes)} theme(s), {len(texts)} sub-theme(s), {written} in the writer's words")
         year = plan["year"]
-        grid = {"head": ["Objective", "Theme", "Sub-themes", "Participants (n)"], "wide": True,
-                "rows": [{"kind": "row", "cells": [r["objective"], r["theme"], r["subthemes"], str(r["n"])]} for r in _q75.table(themes, objs)],
-                "no": "%d.1" % n4, "caption": "Table %d.1: Themes and sub-themes of the study (N=%d)" % (n4, n_total),
-                "source": "SOURCE: Field Data (%d)" % year if year else "SOURCE: Field Data"}
+        if survey:                                     # 8.0: no count beside a theme: its quotations are a few of many answers
+            grid = {"head": ["Objective", "Theme", "Sub-themes"], "wide": True,
+                    "rows": [{"kind": "row", "cells": [r["objective"], r["theme"], r["subthemes"]]} for r in _q75.table(themes, objs)],
+                    "no": "%d.1" % n4, "caption": "Table %d.1: Themes and sub-themes of the written answers (N=%d)" % (n4, n_total),
+                    "source": "SOURCE: Field Data (%d)" % year if year else "SOURCE: Field Data"}
+        else:
+            grid = {"head": ["Objective", "Theme", "Sub-themes", "Participants (n)"], "wide": True,
+                    "rows": [{"kind": "row", "cells": [r["objective"], r["theme"], r["subthemes"], str(r["n"])]} for r in _q75.table(themes, objs)],
+                    "no": "%d.1" % n4, "caption": "Table %d.1: Themes and sub-themes of the study (N=%d)" % (n4, n_total),
+                    "source": "SOURCE: Field Data (%d)" % year if year else "SOURCE: Field Data"}
         who = plan["who"] or "participants"
         codes = [p_["code"] for p_ in people]
         # the codes as they are (the person's own where the transcripts gave them: P2, P5, P9…), else "P1 to Pn"
         code_words = ("P1 to P%d" % n_total if codes == ["P%d" % (i + 1) for i in range(n_total)] else
                       _an70._join(codes) if n_total <= 8 else "%s to %s, as in the transcripts" % (codes[0], codes[-1]))
-        intro = ("This chapter presents the findings from the interviews with %s %s%s. The findings are organised under the study’s "
-                 "objectives, each with its themes and sub-themes, and supported by the participants’ own words. To keep their identity "
-                 "confidential, each participant is identified by a code (%s). Table %d.1 summarises the themes and sub-themes."
-                 % (_q75._word(n_total).lower() if n_total <= 12 else str(n_total), who, (" in " + plan["place"]) if plan["place"] else "", code_words, n4))
+        if survey:
+            asked = []
+            for p_ in people:
+                for t_ in p_["turns"]:
+                    if t_["who"] == "i" and t_["text"] not in asked:
+                        asked.append(t_["text"])
+            intro = ("This chapter presents the findings from the written answers that %s %s%s gave to the open %s of the survey. "
+                     "The findings are organised under the study’s objectives, each with its themes and sub-themes, and supported by the "
+                     "participants’ own words. To keep their identity confidential, each participant is identified by a code (%s), the "
+                     "number of their answer in the survey’s records. Table %d.1 summarises the themes and sub-themes."
+                     % (_q75._word(n_total).lower() if n_total <= 12 else str(n_total), who, (" in " + plan["place"]) if plan["place"] else "",
+                        "question" if len(asked) == 1 else "questions", code_words.replace(", as in the transcripts", ""), n4))
+        else:
+            intro = ("This chapter presents the findings from the interviews with %s %s%s. The findings are organised under the study’s "
+                     "objectives, each with its themes and sub-themes, and supported by the participants’ own words. To keep their identity "
+                     "confidential, each participant is identified by a code (%s). Table %d.1 summarises the themes and sub-themes."
+                     % (_q75._word(n_total).lower() if n_total <= 12 else str(n_total), who, (" in " + plan["place"]) if plan["place"] else "", code_words, n4))
         sections.append({"number": "", "heading": "CHAPTER %s: RESULTS" % _prop_words_no(n4), "level": 1, "text": "", "kind": "chapter"})
         sections.append({"number": "%d.0" % n4, "heading": "Introduction", "level": 2, "kind": "results", "text": intro, "blocks": [{"p": intro, "table": grid}]})
         for ti, t in enumerate(themes):
@@ -15114,15 +15148,22 @@ def _qual_write(data, spec, style, cite_plan, CS, find_raw, note, started, free_
                 sections.append({"number": "%d.%d.%d" % (n4, ti + 1, si + 1), "heading": "Sub-theme %d.%d: %s" % (ti + 1, si + 1, sub["name"]),
                                  "level": 3, "kind": "plan", "text": texts[(ti, si)]})
         summary = " ".join("Under the %s objective, %s." % (ordinal[o - 1] if o <= len(ordinal) else "next",
-                                                           _an70._join(["the theme “%s” (%d of %d participants)" % (t["theme"], t["n"], n_total)
+                                                           _an70._join([("the theme “%s”" % t["theme"]) if survey else
+                                                                        "the theme “%s” (%d of %d participants)" % (t["theme"], t["n"], n_total)
                                                                         for t in themes if t["objective"] == o]))
                            for o in sorted({t["objective"] for t in themes}))
         sections.append({"number": "%d.%d" % (n4, len(themes) + 1), "heading": "Summary of the Findings", "level": 2, "kind": "plan", "text": summary})
         extras["qual"] = {"themes": themes, "n": n_total}
         gone = rep["quotes"] - rep["kept"]
-        note["text"] = ("Every quotation in this chapter was found word for word in its own participant’s answers"
-                        + (f"; {gone} that weren’t were left out" if gone > 0 else "") + ". How many participants each theme rests on was "
-                        "counted from those quotations, not written by Ramz. Read the chapter against your transcripts before you hand it in.")
+        if survey:
+            note["text"] = ("Every quotation in this chapter was found word for word in its own participant’s written answer"
+                            + (f"; {gone} that weren’t were left out" if gone > 0 else "") + ". Each code is the number of the answer in your "
+                            "survey’s spreadsheet. No count is given beside a theme: its quotations are a few of the answers that say it. "
+                            "Read the chapter against the answers before you hand it in.")
+        else:
+            note["text"] = ("Every quotation in this chapter was found word for word in its own participant’s answers"
+                            + (f"; {gone} that weren’t were left out" if gone > 0 else "") + ". How many participants each theme rests on was "
+                            "counted from those quotations, not written by Ramz. Read the chapter against your transcripts before you hand it in.")
         result = {"type": "result", "sections": sections, "references": [], "references_all": True, "references_title": CS["heading"],
                   "source_note": note["text"], "style": style, "title": title, "truncated": bool(nxt), "evidence": [],
                   "results": {"part": key, "index": idx, "of": len(_res70.PARTS), "label": _res70.PARTS[idx]["label"], "next": nxt,
@@ -15130,16 +15171,19 @@ def _qual_write(data, spec, style, cite_plan, CS, find_raw, note, started, free_
         return restyle_result(result, [], set(), cite_plan, {}, language=None, made_in=style)
 
     # ---- chapter five: the discussion of each objective's themes beside cited studies, the conclusion, the recommendations
-    themes, _rep = _q75.recheck(spec["themes"], people, len(objs))
+    themes, _rep = _q75.recheck(spec["themes"], people, len(objs), _q75.SURVEY_MIN_QUOTE if survey else _q75.MIN_QUOTE_WORDS)
     if not themes:
-        raise ConversionError("Chapter four’s themes no longer stand on these transcripts. Write chapter four again first. Nothing was taken.")
+        raise ConversionError("Chapter four’s themes no longer stand on these %s. Write chapter four again first. Nothing was taken."
+                              % ("written answers" if survey else "transcripts"))
     n5 = n4 + 1
     prev, given = _prop_prev(data.get("previous_refs"), cite_plan)
     by_o = {}
     for t in themes:
         by_o.setdefault(t["objective"], []).append(t)
     obj_secs = [{"no": str(o), "objective": o, "title": _an70.section_title(objs[o - 1]) if 0 < o <= len(objs) else "Objective %d" % o,
-                 "find": "This study found " + _an70._join(["that participants described %s (%d of %d participants: %s)"
+                 "find": "This study found " + _an70._join([("that participants wrote about %s (%s)"
+                                                              % (t["theme"].lower(), _an70._join([x["name"].lower() for x in t["subthemes"]]))) if survey else
+                                                             "that participants described %s (%d of %d participants: %s)"
                                                              % (t["theme"].lower(), t["n"], n_total, _an70._join([x["name"].lower() for x in t["subthemes"]]))
                                                              for t in ts]) + "."} for o, ts in sorted(by_o.items())]
     queries = [(title, True)] + [(objs[sec["objective"] - 1], False) for sec in obj_secs[:5] if 0 < sec["objective"] <= len(objs)]
@@ -15247,10 +15291,21 @@ def _qual_write(data, spec, style, cite_plan, CS, find_raw, note, started, free_
 
 def _results_write(data, spec, style, cite_plan, CS, find_raw, note, started, free_part=False):
     """One part of a results work (results70.PARTS). Returns the reply as a dict, restyled; raises ConversionError when the
-    part can't be written honestly."""
+    part can't be written honestly. 8.0: the percentages with the decimals chosen for the chapter (in every thread)."""
     if spec.get("kind") == "qual":                 # 7.5: a qualitative study's themes, from its transcripts
         return _qual_write(data, spec, style, cite_plan, CS, find_raw, note, started, free_part)
+    with _an70.decimals(((spec.get("plan") or {}).get("present") or {}).get("dec")):
+        return _results_write_q(data, spec, style, cite_plan, CS, find_raw, note, started, free_part)
+
+
+def _results_write_q(data, spec, style, cite_plan, CS, find_raw, note, started, free_part=False):
     plan = spec["plan"]
+    present = plan.get("present") or _res70.PRESENT_DEFAULT
+    dec_ = _an70.dec()
+
+    def in_dec(fn, *a, **k):                        # (a job in another thread counts with the same decimals)
+        with _an70.decimals(dec_):
+            return fn(*a, **k)
     key = spec["part"]
     keys = [p["key"] for p in _res70.PARTS]
     idx = keys.index(key)
@@ -15278,7 +15333,7 @@ def _results_write(data, spec, style, cite_plan, CS, find_raw, note, started, fr
                 return _an70.read_out(t)
             return _res_written(lambda: _res70.table_prompt(t, plan["who"]), [t], "results-table", strong, house, min(deadline, started + 110), counts=counts)
         with _futures.ThreadPoolExecutor(max_workers=4) as pool:
-            jobs = {t["no"]: pool.submit(one, t) for t in tables}
+            jobs = {t["no"]: pool.submit(in_dec, one, t) for t in tables}
             for no, job in jobs.items():
                 try:
                     texts[no] = job.result(timeout=max(5, deadline - time.time()))
@@ -15296,12 +15351,17 @@ def _results_write(data, spec, style, cite_plan, CS, find_raw, note, started, fr
         for sec in todo:
             blocks = []
             for t in sec["tables"]:
-                tcap, _, src = _res70.caption(t, plan["year"])
-                b = {"p": texts[t["no"]], "table": dict(_res70.table_grid(t), no=t["no"], caption=tcap, source=src)}
+                # 8.0: the table as chosen; its caption's words without the number (the app sets the number it is shown
+                # with, and can change it later), the kinds of figure that fit it, each with why
+                tcap, _, src = _res70.caption(t, plan["year"], present)
+                b = {"p": texts[t["no"]], "table": dict(_res70.table_grid(t, present), no=t["no"], caption=tcap, source=src, title=tcap.split(": ", 1)[1])}
                 if plan["charts"]:
-                    fig = _res_figure(t, plan["year"])
-                    if fig:
-                        b["figure"] = fig
+                    figs = _res_figures(t, plan["year"], present=present)
+                    if figs:
+                        b["figure"] = figs[0]                  # (an app before 8.0 shows the first)
+                        b["figures"] = figs
+                    b["kinds"] = _charts70.kinds_for(t)
+                    b["as"] = _charts70.resolve(t, present.get("fig") or "auto")
                 blocks.append(b)
             sections.append({"number": sec["no"], "heading": sec["title"], "level": 2, "kind": "results",
                              "text": "\n\n".join(b["p"] for b in blocks), "blocks": blocks})
@@ -15320,11 +15380,11 @@ def _results_write(data, spec, style, cite_plan, CS, find_raw, note, started, fr
         finds, recs_raw, concl = {}, None, None
         pool = _futures.ThreadPoolExecutor(max_workers=6)
         try:
-            fjobs = {sec["no"]: pool.submit(_res_written, (lambda sec=sec: _res70.finding_prompt(sec, title)), sec["tables"], "results-finding",
+            fjobs = {sec["no"]: pool.submit(in_dec, _res_written, (lambda sec=sec: _res70.finding_prompt(sec, title)), sec["tables"], "results-finding",
                                              strong, house, started + 60, counts=False, min_words=10, max_words=110, need_table_name=False)
                      for sec in obj_secs}
             cp = _res70.conclusion_prompt(obj_secs, title, plan["aim"])
-            cjob = pool.submit(_res_written, (lambda: cp[:3]), cp[3], "results-conclusion", strong, house, started + 100, counts=False,
+            cjob = pool.submit(in_dec, _res_written, (lambda: cp[:3]), cp[3], "results-conclusion", strong, house, started + 100, counts=False,
                                min_words=45, max_words=260, need_table_name=False)
             rsys = _res70.recommendations_prompt(ch["sections"], title, plan["place"], plan["who"])
 
@@ -19108,6 +19168,150 @@ def analysis_read():
                     "left": [{"label": lab, "why": ANALYSIS_WHY.get(why, why)} for lab, why in left][:60]})
 
 
+# ---------------------------------------------------------------- 8.0: tests worked out by code
+# The owner, 5 Dec 2026 15:01: "Give the app all the standard and the basic needs of research tools … with guidance if users
+# are not all that oriented." The standard tests of a quantitative study (t-tests, ANOVA, chi-square, correlation, regression,
+# their non-parametric versions, reliability) are worked out here by code (server/analyze80.py), never by the AI, and cost no
+# points. The file of answers (or a survey's answers) is read for the one request and not kept; nothing of it is logged.
+ANALYSIS_TEST_LIMIT = "60 per minute;600 per hour"
+
+
+def _az80_input():
+    """-> (headers, rows, spec, source name) from an uploaded file with a "spec" field, or from JSON {"survey", "spec"}."""
+    if request.files.get("file") is not None and request.files["file"].filename:
+        f = request.files["file"]
+        raw = f.read(_an70.MAX_BYTES + 1)
+        try:
+            spec = json.loads(request.form.get("spec") or "{}")
+        except ValueError:
+            spec = {}
+        headers, rows = _an70.read_table(raw, f.filename)
+        return headers, rows, spec if isinstance(spec, dict) else {}, safe_download_name(f.filename)
+    data = request.get_json(silent=True) or {}
+    spec = data.get("spec") if isinstance(data.get("spec"), dict) else {}
+    row = _sv_row(str(data.get("survey") or ""), request.current_user["id"])
+    if not row:
+        raise _an70.DataError("Choose the file that holds your answers, or one of your surveys.")
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT body FROM survey_answers WHERE survey_id = %s ORDER BY id", (row["id"],))
+            answers = [r["body"] if isinstance(r["body"], dict) else json.loads(r["body"]) for r in cur.fetchall()]
+    finally:
+        conn.close()
+    if not answers:
+        raise _an70.DataError("No one has answered yet. Share the link, or collect answers on this phone.")
+    headers, rows = _sv75.table(_sv_form(row), answers)
+    return headers, rows, spec, ((_sv_form(row) or {}).get("title") or "Survey")[:120]
+
+
+@app.route("/api/analysis/columns", methods=["POST", "OPTIONS"])
+@limiter.limit(ANALYSIS_TEST_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+@_turns("files")
+def analysis_columns_endpoint():
+    """8.0: what a file (or a survey) holds, for choosing a test: each question's kind, its answers and their counts, how a
+    rating scale is scored, the scores the person made (never the rows)."""
+    try:
+        headers, rows, spec, name = _az80_input()
+        cols = _az80.columns(headers, rows, {k: spec.get(k) for k in ("points", "as_number", "scores")})
+        _, left, _ = _an70.variables(headers, rows, with_cross=False)
+    except (_an70.DataError, _az80.AnalysisError) as e:
+        return jsonify({"error": str(e)}), 422
+    except Exception as e:
+        logger.error(f"Analysis 8.0: a file couldn't be read: {_why(e)}", exc_info=True)
+        return jsonify({"error": "Academic-Home couldn’t read that file. Save it as .xlsx or .csv and try again."}), 422
+    r = jsonify({"name": name, "n": len(rows), "columns": _az80.summary(cols),
+                 "left": [{"label": lab, "why": ANALYSIS_WHY.get(why, why)} for lab, why in left if why != "not a question" or lab not in {c["label"] for c in cols.values()}][:60]})
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+@app.route("/api/analysis/test", methods=["POST", "OPTIONS"])
+@limiter.limit(ANALYSIS_TEST_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+@_turns("files")
+def analysis_test_endpoint():
+    """8.0: one analysis (server/analyze80.run): which test and why, its assumptions checked, its figures, APA tables and
+    sentences, what it means in plain words, the steps in SPSS."""
+    try:
+        headers, rows, spec, name = _az80_input()
+        res = _az80.run(spec, headers, rows)
+    except (_an70.DataError, _az80.AnalysisError) as e:
+        return jsonify({"error": str(e)}), 422
+    except Exception as e:
+        logger.error(f"Analysis 8.0: a test couldn't be worked out: {_why(e)}", exc_info=True)
+        return jsonify({"error": "That test couldn’t be worked out. Check the questions you chose, then try again."}), 422
+    res["source"] = name
+    r = jsonify(res)
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+@app.route("/api/analysis/word", methods=["POST", "OPTIONS"])
+@limiter.limit(ANALYSIS_TEST_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+@_turns("files")
+def analysis_word_endpoint():
+    """8.0: results of Analyse my data as a Word file, set out as APA 7 sets tables (their number, their title, rules only
+    above and below the heading row and under the last row, the note) with the sentence that reports each. Only what the
+    results hold: nothing is added."""
+    data = request.get_json(silent=True) or {}
+    results = _az80.clean_results(data.get("results"))
+    if not results:
+        return jsonify({"error": "There is nothing to put in the Word file."}), 400
+    table = data.get("table") if data.get("table") in ("apa", "lines", "plain") else "apa"    # 8.0: the table style chosen
+    try:
+        blob = _az80.to_docx(results, table=table)
+    except Exception as e:
+        logger.error(f"Analysis 8.0: a Word file couldn't be made: {_why(e)}", exc_info=True)
+        return jsonify({"error": "The Word file couldn’t be made. Please try again."}), 500
+    r = send_file(io.BytesIO(blob), mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                  as_attachment=True, download_name="Analysis.docx")
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+@app.route("/api/analysis/figures", methods=["POST", "OPTIONS"])
+@limiter.limit(ANALYSIS_TEST_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+@_turns("files")
+def analysis_figures_endpoint():
+    """8.0 (the owner, 5 Dec 2026 18:59: "The research should be able to choose which type of figure, table Style they want as
+    well as other related features"): a results chapter's figures drawn again as the person now chooses (a kind for all of
+    them or for one, the colours), from the counts the app holds, each counted again here. Nothing is written by the AI, so
+    nothing is charged. -> {"figures": {a table's number: {"png" (the first; None: no figure), "figs": [{"kind", "png"}] (8.0,
+    A: up to three), "title", "kinds", "as" (the kind the choice for all figures gives it)}}}"""
+    data = request.get_json(silent=True) or {}
+    raw = data.get("results") if isinstance(data.get("results"), dict) else {}
+    spec = _res70.clean_spec(dict(raw, part="ch4"))
+    if spec.get("kind") == "qual" or not spec.get("vars"):
+        return jsonify({"figures": {}})
+    only = {str(x) for x in (data.get("only") if isinstance(data.get("only"), list) else [])[:80] if re.fullmatch(r"\d{1,2}\.\d{1,2}", str(x))}
+    plan = spec["plan"]
+    present = plan.get("present") or _res70.PRESENT_DEFAULT
+    out = {}
+    try:
+        with _an70.decimals(present.get("dec")):
+            ch = _res70.chapter(spec)
+            for sec in ch["sections"]:
+                for t in sec["tables"]:
+                    if (only and t["no"] not in only) or len(out) >= 40:
+                        continue
+                    figs = _res_figures(t, plan["year"], present=present)
+                    out[t["no"]] = {"png": figs[0]["png"] if figs else None, "title": _res70.caption(t, plan["year"], present)[1].split(": ", 1)[1],
+                                    "figs": [{"kind": f["kind"], "png": f["png"]} for f in figs],
+                                    "kinds": _charts70.kinds_for(t), "as": _charts70.resolve(t, present.get("fig") or "auto")}
+    except _an70.DataError as e:
+        return jsonify({"error": str(e)}), 422
+    except Exception as e:
+        logger.error(f"Results 8.0: figures couldn't be drawn again: {_why(e)}", exc_info=True)
+        return jsonify({"error": "The figures couldn’t be drawn just now. Please try again."}), 500
+    r = jsonify({"figures": out})
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
 # ---------------------------------------------------------------- 7.5: survey links
 # The owner, 3 Dec 2026 01:17, 01:21 and 01:29 (server/survey75.py). The person's own routes (signed in): make a survey,
 # see it, open or close it, delete it, download its answers, read them into Results and discussion. The participants'
@@ -19303,6 +19507,31 @@ def survey_live_endpoint(sid):
     return r
 
 
+@app.route("/api/surveys/<sid>/written/<qid>", methods=["GET", "OPTIONS"])
+@limiter.limit("60 per minute;1200 per hour", key_func=_account_or_ip_key)
+@auth_required
+def survey_written_endpoint(sid, qid):
+    """8.0 (the owner, 5 Dec 2026 14:47: qualitative research supported): every written answer to one of the survey's open
+    questions, whole, newest first, for its maker only (survey75.written)."""
+    user = request.current_user
+    row = _sv_row(sid, user["id"])
+    if not row or not re.fullmatch(r"q\d{1,4}", qid or ""):
+        return jsonify({"error": "That survey isn’t yours, or it was deleted."}), 404
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT body FROM survey_answers WHERE survey_id = %s ORDER BY id", (sid,))
+            answers = [r_["body"] if isinstance(r_["body"], dict) else json.loads(r_["body"]) for r_ in cur.fetchall()]
+    finally:
+        conn.close()
+    got = _sv75.written(_sv_form(row), answers, qid)
+    if got is None:
+        return jsonify({"error": "That question has no written answers."}), 404
+    r = jsonify(got)
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
 @app.route("/api/surveys/<sid>/read", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
@@ -19488,6 +19717,33 @@ def survey_answer_endpoint(sid):
     return jsonify({"error": msg, "why": why if why in _SV_SAY else "answer"}), code
 
 
+def _q80_survey_people(sid, qids):
+    """8.0: the written answers of one of the person's own surveys, as participants for their themes (qual75.from_survey):
+    each answer coded P<its No. in the spreadsheet>; the open questions chosen (qids), else every open question."""
+    row = _sv_row(sid, request.current_user["id"])
+    if not row:
+        return jsonify({"error": "That survey isn’t yours, or it was deleted."}), 404
+    form = _sv_form(row)
+    texts = [q for q in _sv75.questions(form) if q["type"] == "text"]
+    want = [str(x) for x in qids][:60] if isinstance(qids, list) else []
+    chosen = [q for q in texts if q["id"] in want] if want else texts
+    if not chosen:
+        return jsonify({"error": "This survey has no question answered in words."}), 422
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT body FROM survey_answers WHERE survey_id = %s ORDER BY id", (sid,))
+            answers = [r_["body"] if isinstance(r_["body"], dict) else json.loads(r_["body"]) for r_ in cur.fetchall()]
+    finally:
+        conn.close()
+    try:
+        people = _q75.from_survey([(q["id"], q["text"]) for q in chosen], answers)
+    except _q75.QualError as e:
+        return jsonify({"error": str(e)}), 422
+    return jsonify({"people": people, "n": len(people), "words": sum(p["words"] for p in people), "source": "survey",
+                    "questions": [q["text"] for q in chosen], "answers": len(answers)})
+
+
 @app.route("/api/analysis/transcripts", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
@@ -19501,6 +19757,8 @@ def analysis_transcripts():
         typed = ""
         if not files:
             data = request.get_json(silent=True) or {}
+            if data.get("survey"):
+                return _q80_survey_people(str(data.get("survey") or ""), data.get("qids"))
             typed = str(data.get("text") or "")[:600000]
         if not files and not typed.strip():
             return jsonify({"error": "Choose your transcripts (Word or text files), or paste them."}), 400

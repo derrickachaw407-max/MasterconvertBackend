@@ -38,7 +38,7 @@ MAX_SECTIONS = 12
 MAX_QUESTIONS = 80
 MAX_OPTIONS = 12
 MAX_TEXT = 300            # a question's words
-MAX_ANSWER_TEXT = 600     # a written answer
+MAX_ANSWER_TEXT = 5000    # a written answer (8.0: 600 before; an open question's answer may be long, as an interview's is)
 MAX_ANSWERS = 2000        # answers a survey keeps
 MAX_OPEN = 10             # surveys a person may have open at once
 TYPES = ("one", "many", "scale", "number", "text")
@@ -224,7 +224,7 @@ def from_instrument(tool, title):
     """the proposal's questionnaire (proposal.clean_instrument's shape) as a survey's form: its background questions (a
     question with options: one answer; without: written) and its rated statements, each section on its own scale"""
     if not isinstance(tool, dict) or tool.get("kind") == "guide":
-        raise SurveyError("This proposal's instrument is an interview guide: interviews are recorded and written down, not answered at a link.")
+        raise SurveyError("This proposal's instrument is an interview guide: each interview is written down in Interviews (in Tools), not answered at a link.")
     secs = []
     bg = [q for q in (tool.get("background") or []) if isinstance(q, dict) and _line(q.get("q"), MAX_TEXT)]
     if bg:
@@ -367,3 +367,14 @@ def live(form, answers):
             item["latest"] = [str(v)[:280] for v in got[-3:]][::-1]
         out.append(item)
     return out
+
+
+def written(form, answers, qid):
+    """8.0 (the owner, 5 Dec 2026 14:47): every written answer to one question, newest first, whole (asked for one question at
+    a time, not with each refresh of the Live view)"""
+    q = next((x for x in questions(form) if x["id"] == qid and x["type"] == "text"), None)
+    if not q:
+        return None
+    got = [{"no": k, "text": str(a.get(q["id"]))[:MAX_ANSWER_TEXT]} for k, a in enumerate(answers, 1)
+           if isinstance(a, dict) and isinstance(a.get(q["id"]), str) and a.get(q["id"]).strip()]
+    return {"id": q["id"], "text": q["text"], "of": len(answers), "answers": got[::-1]}

@@ -25,6 +25,36 @@ import io
 import math
 import re
 import zipfile
+import threading
+
+# 8.0 (the owner, 5 Dec 2026 18:59: "choose which type of figure, table Style … as well as other related features"): the
+# decimal places of a chapter's percentages, 1 (as most reports give them) or 2, chosen before chapter four is written. It is
+# held for the request being served (a thread's own), so the tables, the figures, the writer's tokens and their checks agree.
+_DEC = threading.local()
+
+
+def dec():
+    v = getattr(_DEC, "v", 1)
+    return 2 if v == 2 else 1
+
+
+def set_dec(v):
+    _DEC.v = 2 if v in (2, "2") else 1
+
+
+class decimals:
+    """with decimals(2): … (the thread's decimals for a while; what was there before comes back after)"""
+    def __init__(self, v):
+        self.v = 2 if v in (2, "2") else 1
+
+    def __enter__(self):
+        self.old = getattr(_DEC, "v", 1)
+        _DEC.v = self.v
+        return self
+
+    def __exit__(self, *a):
+        _DEC.v = self.old
+        return False
 
 MAX_BYTES = 6 * 1024 * 1024
 MAX_ROWS = 20000
@@ -300,6 +330,21 @@ def _mean_sd(pairs):
     return m, sd
 
 
+def scale_scores(sname, used=None):
+    """8.0: the score of each answer of a rating scale: {answer (normalised): score}. A scale is scored 1, 2, 3 … over the
+    points the questionnaire has (`used`: the positions, 1-5, of its points), so a four-point scale (no middle point)
+    runs 1 to 4 and a three-point one 1 to 3. (7.0-7.9 scored every scale on five places: "Agree" 4 and "Strongly agree"
+    5 on a four-point scale, which put its means on the wrong ruler.)"""
+    sc = _SCALE[sname]
+    used = sorted(set(used)) if used else list(range(1, len(sc) + 1))
+    return {nm: used.index(i + 1) + 1 for i, grp in enumerate(sc) for nm in grp if (i + 1) in used}
+
+
+def _used_ok(used, sname):
+    return (isinstance(used, list) and 2 <= len(used) <= len(_SCALE.get(sname, [])) and
+            all(isinstance(x, int) and not isinstance(x, bool) and 1 <= x <= 5 for x in used) and len(set(used)) == len(used))
+
+
 def _retype(v):
     """A question with one answer each: is it yes/no, a rating scale, or plain? (also after the person renamed its answers)"""
     if v.get("kind") in ("multi", "number"):
@@ -310,14 +355,48 @@ def _retype(v):
     v.pop("sd", None)
     sname = _scale_of(keys)
     if sname and (len(keys) >= 3 or not keys <= set(_YESNO)):
-        pos = {nm: i + 1 for i, grp in enumerate(_SCALE[sname]) for nm in grp}
+        own = sorted({i + 1 for i, grp in enumerate(_SCALE[sname]) for nm in grp if nm in keys})
+        used = v.get("used") if _used_ok(v.get("used"), sname) and set(own) <= set(v.get("used")) else None
+        pos = scale_scores(sname, used) if used else {nm: i + 1 for i, grp in enumerate(_SCALE[sname]) for nm in grp}
         m, sd = _mean_sd([(pos[_norm(c[0])], c[1]) for c in v["cats"]])
         v.update(kind="likert", scale=sname, cats=_order(v["cats"], "likert", _SCALE[sname]), mean=m, sd=sd)
+        if used:
+            v["used"] = sorted(used)
+        else:
+            v.pop("used", None)
     elif keys <= set(_YESNO) and ("yes" in keys or "no" in keys):
         v.update(kind="yesno", cats=_order(v["cats"], "yesno"))
     else:
         v.update(kind="single", cats=_order(v["cats"], "single"))
     return v
+
+
+def fix_scales(vars_, points=None):
+    """8.0: each rating scale scored over the points its questionnaire has. The points of a scale are those its answers use
+    anywhere in the file (all the statements rated on it together): when no one anywhere chose a middle point, the scale
+    has none (a four-point scale). `points` = {scale name: 3 | 4 | 5 | [positions]} is the person's own word, kept over it."""
+    by = {}
+    for v in vars_:
+        if v.get("kind") == "likert" and v.get("scale") in _SCALE:
+            sc = _SCALE[v["scale"]]
+            pos = {nm: i + 1 for i, grp in enumerate(sc) for nm in grp}
+            by.setdefault(v["scale"], set()).update(pos[_norm(c[0])] for c in v["cats"] if _norm(c[0]) in pos)
+    for sname, used in by.items():
+        want = (points or {}).get(sname)
+        full = list(range(1, len(_SCALE[sname]) + 1))
+        if want == len(full) or want == "all":
+            used = set(full)
+        elif want == len(full) - 1 and len(full) == 5 and 3 not in used:
+            used = {1, 2, 4, 5}
+        elif isinstance(want, list) and _used_ok(want, sname) and used <= set(want):
+            used = set(want)
+        if len(used) < 2:
+            continue
+        for v in vars_:
+            if v.get("kind") == "likert" and v.get("scale") == sname:
+                v["used"] = sorted(used)
+                _retype(v)
+    return vars_
 
 
 def variables(headers, rows, with_cross=True):
@@ -435,6 +514,7 @@ def variables(headers, rows, with_cross=True):
         out.append(v)
     if not out:
         raise DataError("No question with countable answers was found in that file. Each column should be one question, and each row one respondent.")
+    fix_scales(out)
     cross = cross_counts(out, per_row) if with_cross else {}
     return out, left, cross
 
@@ -578,7 +658,7 @@ def clean_vars(raw):
                 _retype(v)
         ids.add(vid)
         out.append(v)
-    return out
+    return fix_scales(out)
 
 
 def clean_cross(raw, vars_):
@@ -696,7 +776,7 @@ def suggest_sections(vars_, objectives):
 
 # ---------------------------------------------------------------- the chapter's tables
 def pct(n, total):
-    return round(100.0 * n / total + 1e-9, 1) if total else 0.0
+    return round(100.0 * n / total + 1e-9, dec()) if total else 0.0
 
 
 def _caps(s):
@@ -939,7 +1019,7 @@ def _cross_named(c, ren_rows, ren_cols):
 
 # ---------------------------------------------------------------- the figures of a table, each with its row
 def _fp(p):
-    return "%.1f%%" % p
+    return ("%." + str(dec()) + "f%%") % p
 
 
 def _fnum(x, dec=2):
@@ -1126,6 +1206,12 @@ def read_out(t, counts=False):
 
 
 def figure_line(t, fno=None):
+    """8.0 (A): one figure or several ("Figures 4.2 and 4.3 present …")"""
+    if isinstance(fno, (list, tuple)):
+        f = [str(x) for x in fno if x]
+        if len(f) > 1:
+            return "Figures %s and %s present these results graphically." % (", ".join(f[:-1]), f[-1])
+        fno = f[0] if f else None
     return "Figure %s presents these results graphically." % (fno or t["no"])
 
 

@@ -40,6 +40,11 @@ def results_to_docx(payload, out_dir):
         look = cv.doc_look(raw, payload.get("style"))
     cv._LOOK.v = look
     try:
+        _sp = payload.get("spec") if isinstance(payload.get("spec"), dict) else {}
+        A.set_dec(((_sp.get("plan") or {}).get("present") or {}).get("dec"))       # 8.0: the decimals chosen for the chapter
+    except Exception:
+        A.set_dec(1)
+    try:
         doc, heads, caps = _build(payload, {})
         pages = {}
         try:
@@ -58,6 +63,7 @@ def results_to_docx(payload, out_dir):
         return out_path
     finally:
         cv._LOOK.v = None
+        A.set_dec(1)
 
 
 def _build(payload, pages):
@@ -269,6 +275,8 @@ def _build(payload, pages):
 
     # ---------------------------------------------------------------- chapter four
     year = plan.get("year")
+    present = plan.get("present") if isinstance(plan.get("present"), dict) else R.PRESENT_DEFAULT
+    nums = R.numbers(ch, present) if not qual else {}
     if qual:
         # its sections as the app holds them (the introduction, a section for each theme and sub-theme, the summary); the table of
         # themes is made here from the themes that still stand; a sentence whose quotation isn't its participant's words goes
@@ -297,7 +305,7 @@ def _build(payload, pages):
                     body(words)
             if s_.get("kind") == "results" and q_themes:
                 cap = "Themes and sub-themes of the study (N=%d)" % ch["n"]
-                caption("Table %d.1" % n4, cap, into=lot)
+                caption("Table %s" % ("1" if present.get("number") == "single" else "%d.1" % n4), cap, into=lot)
                 rows = Q.table(q_themes, plan.get("objectives") or [])
                 widths = [text_w * 0.30, text_w * 0.22, text_w * 0.33, text_w * 0.15]
                 tb = cv._prop_table(doc, widths, len(rows) + 1, centre=True)
@@ -307,32 +315,46 @@ def _build(payload, pages):
                 for i, r in enumerate(rows):
                     for j, c in enumerate([r["objective"], r["theme"], r["subthemes"], str(r["n"])]):
                         cv._prop_cell(tb.cell(i + 1, j), c, width=widths[j], size=10, valign="center", align=None if j < 3 else WD_ALIGN_PARAGRAPH.CENTER)
+                _src = R.caption({"no": "1", "title": ""}, year, present)[2]
                 sp = para(WD_ALIGN_PARAGRAPH.LEFT, spacing=1.15, before=2, after_pt=12)
-                sp._p.append(cv._xrun("SOURCE: Field Data (%d)" % year if year else "SOURCE: Field Data", bold=True, italic=True))
+                if _src:
+                    sp._p.append(cv._xrun(_src, bold=True, italic=True))
     else:
         heading("CHAPTER %s" % _WORDS.get(n4, str(n4)), 1, toc_text="CHAPTER %s: RESULTS" % _WORDS.get(n4, str(n4)), new_page=True)
         sub = para(WD_ALIGN_PARAGRAPH.CENTER, spacing=1.5, after_pt=10, keep=True)
         sub._p.append(cv._xrun("RESULTS", bold=True))
         heading("%d.0 Introduction" % n4, 2)
         body(A.intro_line(ch["n"], plan.get("who"), plan.get("place"), ch["valid_note"]))
+    # 8.0 (A, the owner 5 Dec 19:53): a table's figures (up to three, each a different kind), drawn first so that figures are
+    # numbered on their own, in order
+    figs_by = {}
+    if plan.get("charts") and not qual:
+        for s in ch["sections"]:
+            for t in s["tables"]:
+                try:
+                    figs_by[t["no"]] = C.figure_pngs(t, present=present)
+                except Exception:
+                    figs_by[t["no"]] = []
+    fnums = R.fig_numbers(ch, present, {k: len(v) for k, v in figs_by.items()}) if not qual else {}
     for s in ch["sections"]:
         heading("%s %s" % (s["no"], s["title"]), 2)
         for t in s["tables"]:
+            dno = nums.get(t["no"], t["no"])
             words = re.sub(r"\s+", " ", str(texts.get(t["no"]) or "")).strip() or A.read_out(t, counts=bool(plan.get("counts")))
-            body(words)
-            tcap, fcap, src = R.caption(t, year)
-            caption("Table " + t["no"], tcap.split(": ", 1)[1], into=lot)
-            _table(doc, t, text_w)
-            drew = False
-            if plan.get("charts"):
-                try:
-                    png = C.figure_png(t)
-                except Exception:
-                    png = None
-                if png:
-                    body(A.figure_line(t), keep=True).paragraph_format.space_before = DocxPt(10)
-                    pp = para(WD_ALIGN_PARAGRAPH.CENTER, spacing=1.0, before=4, after_pt=4, keep=True)
-                    from PIL import Image as _Im
+            body(R.renumber(words, nums, fnums))
+            tcap, fcap, src = R.caption(t, year, present, no=dno)
+            caption("Table " + dno, tcap.split(": ", 1)[1], into=lot)
+            _table(doc, t, text_w, present)
+            figs = figs_by.get(t["no"]) or []
+            fnos = fnums.get(t["no"]) or []
+            if figs and len(fnos) == len(figs):
+                above = present.get("figcap") == "above"              # 8.0: the figure's title over it (APA 7) or under it
+                body(A.figure_line(t, fno=fnos), keep=True).paragraph_format.space_before = DocxPt(10)
+                from PIL import Image as _Im
+                for (kind, png), fno in zip(figs, fnos):
+                    if above:
+                        caption("Figure " + fno, fcap.split(": ", 1)[1], into=lof, centre=True, before=6, after_pt=4)
+                    pp = para(WD_ALIGN_PARAGRAPH.CENTER, spacing=1.0, before=4, after_pt=4, keep=not above or bool(src))
                     w, h = _Im.open(io.BytesIO(png)).size
                     wide = min(text_w, 6.25)
                     tall = wide * h / float(w)
@@ -340,13 +362,21 @@ def _build(payload, pages):
                         wide, tall = wide * 7.6 / tall, 7.6
                     shape = pp.add_run().add_picture(io.BytesIO(png), width=DocxInches(wide), height=DocxInches(tall))
                     try:
-                        shape._inline.docPr.set("descr", (fcap + ". The same figures are in Table " + t["no"] + ".")[:250])
+                        shape._inline.docPr.set("descr", ("Figure %s: %s. The same figures are in Table %s." % (fno, fcap.split(": ", 1)[1], dno))[:250])
                     except Exception:
                         pass
-                    caption("Figure " + t["no"], fcap.split(": ", 1)[1], into=lof, centre=True, before=2, after_pt=0)
-                    drew = True
-            sp = para(WD_ALIGN_PARAGRAPH.CENTER if drew else WD_ALIGN_PARAGRAPH.LEFT, spacing=1.15, before=2, after_pt=12)
-            sp._p.append(cv._xrun(src, bold=True, italic=True))
+                    if not above:
+                        caption("Figure " + fno, fcap.split(": ", 1)[1], into=lof, centre=True, before=2, after_pt=0)
+                    if src:
+                        sp = para(WD_ALIGN_PARAGRAPH.CENTER, spacing=1.15, before=2, after_pt=12)
+                        sp._p.append(cv._xrun(src, bold=True, italic=True))
+                    else:                                        # (no source line: the room under the figure stays)
+                        para(WD_ALIGN_PARAGRAPH.LEFT, spacing=1.0, before=0, after_pt=6)
+            elif src:
+                sp = para(WD_ALIGN_PARAGRAPH.LEFT, spacing=1.15, before=2, after_pt=12)
+                sp._p.append(cv._xrun(src, bold=True, italic=True))
+            else:                                                # (no source line: the room under the table stays)
+                para(WD_ALIGN_PARAGRAPH.LEFT, spacing=1.0, before=0, after_pt=6)
 
     # ---------------------------------------------------------------- chapter five (as it was written and checked)
     write_generic(five)
@@ -413,10 +443,14 @@ def _build(payload, pages):
     return doc, heads, caps
 
 
-def _table(doc, t, text_w):
+def _table(doc, t, text_w, present=None):
     """A table of the chapter, set out as the reference sets its own: a heading row, each question's name in bold
-    capitals across the table, its answers under it, a Total row; fine grey lines; the numbers centred."""
-    g = R.table_grid(t)
+    capitals across the table, its answers under it, a Total row; fine grey lines; the numbers centred.
+    8.0: present["table"]: "lines" (as the reference: every line, the heading row shaded), "apa" (APA 7: a line above and
+    under the heading row and one at the end, nothing shaded), "plain" (a line between the rows, none down)."""
+    present = present or R.PRESENT_DEFAULT
+    style = present.get("table") or "lines"
+    g = R.table_grid(t, present)
     ncol = len(g["head"])
     C_ = WD_ALIGN_PARAGRAPH.CENTER
     if g["wide"]:
@@ -427,9 +461,17 @@ def _table(doc, t, text_w):
     else:
         size = 11
         widths = [text_w - 2 * 1.45, 1.45, 1.45]
+    if not g["wide"] and len(g["head"]) == 2:                # one column of "n (%)"
+        widths = [text_w - 1.9, 1.9]
     tb = cv._prop_table(doc, widths, len(g["rows"]) + 1, centre=True)
+    if style != "lines":
+        _table_lines(tb, style)
     for j, h in enumerate(g["head"]):
-        cv._prop_cell(tb.cell(0, j), h, bold=True, fill=cv._PROP_HEAD_FILL, width=widths[j], size=size, valign="center", align=None if j == 0 else C_)
+        cv._prop_cell(tb.cell(0, j), h, bold=True, fill=cv._PROP_HEAD_FILL if style == "lines" else None, width=widths[j], size=size, valign="center",
+                      align=None if j == 0 else C_)
+    if style == "apa":
+        for j in range(len(g["head"])):
+            _cell_line(tb.cell(0, j), "bottom")
     for i, r in enumerate(g["rows"]):
         if r["kind"] == "group":
             cell = cv._prop_merge(tb.cell(i + 1, 0), tb.cell(i + 1, ncol - 1))
@@ -458,6 +500,40 @@ def _table(doc, t, text_w):
     except Exception:
         pass
     return tb
+
+
+def _table_lines(tb, style):
+    """the table's own lines: APA: above it and at its end; plain: those and one between each pair of rows"""
+    pr = tb._tbl.tblPr
+    old = pr.find(qn("w:tblBorders"))
+    if old is not None:
+        pr.remove(old)
+    b = OxmlElement("w:tblBorders")
+    for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        e = OxmlElement("w:" + edge)
+        on = edge in ("top", "bottom") or (style == "plain" and edge == "insideH")
+        e.set(qn("w:val"), "single" if on else "nil")
+        if on:
+            e.set(qn("w:sz"), "8" if edge in ("top", "bottom") else "4")
+            e.set(qn("w:space"), "0")
+            e.set(qn("w:color"), "000000" if edge in ("top", "bottom") else "A6A6A6")
+        b.append(e)
+    cv._wd_place(pr, b, cv._WD_TBLPR_ORDER)
+
+
+def _cell_line(cell, edge):
+    """one line under (or over) a cell, put where Word's format asks for it in the cell's properties"""
+    tcpr = cell._tc.get_or_add_tcPr()
+    tb = tcpr.find(qn("w:tcBorders"))
+    if tb is None:
+        tb = OxmlElement("w:tcBorders")
+        cv._wd_place(tcpr, tb, cv._WD_TCPR_ORDER)
+    e = OxmlElement("w:" + edge)
+    e.set(qn("w:val"), "single")
+    e.set(qn("w:sz"), "6")
+    e.set(qn("w:space"), "0")
+    e.set(qn("w:color"), "000000")
+    tb.append(e)
 
 
 _ROMAN = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII"]

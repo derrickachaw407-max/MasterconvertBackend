@@ -463,6 +463,89 @@ def discussion_rules(cs_name, cs_example):
         "If no listed source speaks to a finding, write for that part the single line: (none)")
 
 
+# ---------------------------------------------------------------- 8.0: how the tables and figures look (the person's choice)
+# The owner, 5 Dec 2026 18:59: "The research should be able to choose which type of figure, table Style they want as well as
+# other related features in their research work". What is chosen changes how the tables and figures are set out, never a
+# figure: every number is still counted from the person's data. Left unsaid, each is as his reference document sets them.
+FIG_KINDS = ("auto", "column", "bar", "pie", "donut", "line", "stacked", "clustered", "none")
+PRESENT_DEFAULT = {"fig": "auto", "figs": {}, "colour": "colour", "table": "lines", "number": "chapter", "figcap": "below",
+                   "source": "caps", "dec": 1, "freq": "two"}
+
+
+def clean_present(raw):
+    raw = raw if isinstance(raw, dict) else {}
+    out = dict(PRESENT_DEFAULT)
+    out["figs"] = {}
+    if raw.get("fig") in FIG_KINDS:
+        out["fig"] = raw["fig"]
+    figs = raw.get("figs") if isinstance(raw.get("figs"), dict) else {}
+    for k, v in list(figs.items())[:80]:
+        # 8.0 (A, the owner 5 Dec 19:53): a table's figures: up to three kinds, each different ("none" alone: no figure)
+        if not re.fullmatch(r"\d{1,2}\.\d{1,2}", str(k)):
+            continue
+        lst = [v] if isinstance(v, str) else (v if isinstance(v, list) else [])
+        kinds = []
+        for x in lst[:6]:
+            if isinstance(x, str) and x in FIG_KINDS and x not in kinds:
+                kinds.append(x)
+        if "none" in kinds:
+            kinds = ["none"]
+        if kinds:
+            out["figs"][str(k)] = kinds[:3]
+    for key, allowed in (("colour", ("colour", "mono", "grey")), ("table", ("lines", "apa", "plain")), ("number", ("chapter", "single")),
+                         ("figcap", ("below", "above")), ("source", ("caps", "plain", "none")), ("freq", ("two", "one"))):
+        if raw.get(key) in allowed:
+            out[key] = raw[key]
+    out["dec"] = 2 if raw.get("dec") in (2, "2") else 1
+    return out
+
+
+def numbers(ch, present=None):
+    """{a table's number in the chapter ("4.3"): the number it is shown with}: "4.3" as it is, or 1, 2, 3 … through the
+    chapter when one count is chosen (a journal article, a short report)."""
+    present = present or PRESENT_DEFAULT
+    out, k = {}, 0
+    for sec in ch.get("sections") or []:
+        for t in sec.get("tables") or []:
+            k += 1
+            out[t["no"]] = str(k) if present.get("number") == "single" else t["no"]
+    return out
+
+
+def fig_numbers(ch, present=None, counts=None):
+    """8.0 (A): {a table's number: [the numbers its figures are shown with]}: figures are counted on their own, in order (a
+    table may have none, or up to three), "4.1, 4.2 …" by chapter or "1, 2 …" in one count. counts: {a table's number: how
+    many figures it has}."""
+    present = present or PRESENT_DEFAULT
+    counts = counts or {}
+    out, k = {}, 0
+    for sec in ch.get("sections") or []:
+        for t in sec.get("tables") or []:
+            nos = []
+            for _ in range(int(counts.get(t["no"], 0) or 0)):
+                k += 1
+                nos.append(str(k) if present.get("number") == "single" else "%s.%d" % (str(t["no"]).split(".")[0], k))
+            out[t["no"]] = nos
+    return out
+
+
+def renumber(text, nums, fnums=None):
+    """the writing's "Table 4.3" / "Figure 4.3" with the numbers they are shown with (longest first: 4.10 before 4.1).
+    fnums (8.0, A): {a table's number: its figures' numbers}: "Figure 4.3" is the first figure of Table 4.3."""
+    text = str(text or "")
+    figs = {k: v[0] for k, v in (fnums or {}).items() if v}
+    if (not nums or all(k == v for k, v in nums.items())) and all(k == v for k, v in figs.items()):
+        return text
+    keys = sorted(set(nums or {}) | set(figs), key=len, reverse=True)
+    rx = re.compile(r"\b(Tables?|Figures?)(\s+)(" + "|".join(re.escape(k) for k in keys) + r")(?![\d.]*\d)")
+
+    def one(m):
+        k = m.group(3)
+        new = (figs.get(k) or (nums or {}).get(k, k)) if m.group(1).startswith("Figure") and fnums is not None else (nums or {}).get(k, k)
+        return m.group(1) + m.group(2) + new
+    return rx.sub(one, text)
+
+
 # ---------------------------------------------------------------- the plan the app sends, cleaned
 PARTS = [{"key": "ch4", "label": "Chapter Four: Results"},
          {"key": "ch5", "label": "Chapter Five: Discussion, conclusion and recommendations"}]
@@ -489,6 +572,7 @@ def clean_spec(raw):
         "means": p.get("means") is not False,
         "counts": bool(p.get("counts")),
         "charts": p.get("charts") is not False,
+        "present": clean_present(p.get("present")),
         "respondents_title": _txt(p.get("respondents_title"), 140),
         "sections": {str(k): (A._int(v, 0, 20) or 0) for k, v in (p.get("sections") if isinstance(p.get("sections"), dict) else {}).items() if str(k) in ids},
         "labels": {str(k): _txt(v, 160) for k, v in (p.get("labels") if isinstance(p.get("labels"), dict) else {}).items() if str(k) in ids and _txt(v, 160)},
@@ -504,7 +588,8 @@ def clean_spec(raw):
         # 7.5: a qualitative study's results: its transcripts (participants coded P1, P2…; never their names) and, for chapter
         # five, the themes chapter four found (checked again against the transcripts before anything stands on them)
         import qual75 as Q
-        out.update({"kind": "qual", "vars": [], "cross": {}, "people": Q.clean(raw.get("people")),
+        src = "survey" if raw.get("source") == "survey" else "interviews"     # 8.0: a survey's written answers
+        out.update({"kind": "qual", "vars": [], "cross": {}, "people": Q.clean(raw.get("people"), src), "source": src,
                     "themes": raw.get("themes") if isinstance(raw.get("themes"), list) else []})
     return out
 
@@ -518,7 +603,8 @@ def missing(spec):
         need.append(("objectives", "your study’s objectives (at least one)"))
     if spec.get("kind") == "qual":
         if not spec.get("people"):
-            need.append(("data", "your transcripts: the participants’ own words"))
+            need.append(("data", "the written answers: the participants’ own words" if spec.get("source") == "survey" else
+                         "your transcripts: the participants’ own words"))
         elif spec["part"] == "ch5" and not spec.get("themes"):
             need.append(("ch4", "chapter four first: the themes are found there"))
         return need
@@ -533,30 +619,44 @@ def chapter(spec):
     return A.build(spec["vars"], spec["plan"], spec["cross"])
 
 
-def caption(t, year=None):
-    """(the table's title line, the figure's title line, the source line)"""
+def caption(t, year=None, present=None, no=None, fno=None):
+    """(the table's title line, the figure's title line, the source line). no: the number the table is shown with
+    (numbers()); fno: the figure's own (fig_numbers()); the source line as chosen ("" when none)."""
+    present = present or PRESENT_DEFAULT
     n = (" (n=%d)" % t["n"]) if t.get("n") and t.get("same_n", True) else ""
-    return ("Table %s: %s%s" % (t["no"], t["title"], n), "Figure %s: %s" % (t["no"], t["title"]),
-            "SOURCE: Field Data (%d)" % year if year else "SOURCE: Field Data")
+    no = no or t["no"]
+    fno = fno or no
+    src = present.get("source")
+    if src == "none":
+        line = ""
+    elif src == "plain":
+        line = "Source: Field data (%d)" % year if year else "Source: Field data"
+    else:
+        line = "SOURCE: Field Data (%d)" % year if year else "SOURCE: Field Data"
+    return ("Table %s: %s%s" % (no, t["title"], n), "Figure %s: %s" % (fno, t["title"]), line)
 
 
-def table_grid(t):
+def table_grid(t, present=None):
     """A table as rows of cells for showing and for the Word file: {"head": [...], "rows": [{"cells": [...], "kind"}], …}
-    kinds of rows: "group" (a question's name, bold capitals, across the table), "row", "total"."""
+    kinds of rows: "group" (a question's name, bold capitals, across the table), "row", "total". 8.0: the percentages with
+    the chapter's decimals; a frequency table in two columns (Frequency (n), Percentage (%)) or in one ("n (%)")."""
+    present = present or PRESENT_DEFAULT
+    f = "%." + str(A.dec()) + "f"
     if t["kind"] == "scale":
         head = ["Statement"] + ["%s n (%%)" % h for h in t["heads"]] + (["Mean", "SD"] if t.get("means") else [])
         rows = []
         for r in t["rows"]:
-            cells = [r["label"]] + ["%d (%.1f)" % (c[0], c[1]) for c in r["cells"]] + ([A._fnum(r["mean"]), A._fnum(r["sd"])] if t.get("means") else [])
+            cells = [r["label"]] + [("%d (" + f + ")") % (c[0], c[1]) for c in r["cells"]] + ([A._fnum(r["mean"]), A._fnum(r["sd"])] if t.get("means") else [])
             rows.append({"kind": "row", "cells": cells})
         return {"head": head, "rows": rows, "wide": True}
     if t["kind"] == "cross":
         head = [A.title_case(t["a"])] + ["%s n (%%)" % c for c in t["cols"]] + ["Total"]
-        rows = [{"kind": "row", "cells": [str(r)] + ["%d (%.1f)" % (t["counts"][i][j], t["row_pct"][i][j]) for j in range(len(t["cols"]))] + [str(t["row_totals"][i])]}
+        rows = [{"kind": "row", "cells": [str(r)] + [("%d (" + f + ")") % (t["counts"][i][j], t["row_pct"][i][j]) for j in range(len(t["cols"]))] + [str(t["row_totals"][i])]}
                 for i, r in enumerate(t["rows"])]
         rows.append({"kind": "total", "cells": ["Total"] + [str(x) for x in t["col_totals"]] + [str(t["n"])]})
         return {"head": head, "rows": rows, "wide": True}
-    head = [t.get("first") or "Item", "Frequency (n)", "Percentage (%)"]
+    one = present.get("freq") == "one"
+    head = [t.get("first") or "Item"] + (["n (%)"] if one else ["Frequency (n)", "Percentage (%)"])
     rows = []
     for g in t["groups"]:
         name = g["name"]
@@ -564,9 +664,10 @@ def table_grid(t):
             name += " (N=%d)" % g["n"]
         elif g["kind"] == "multi":
             name += " (MULTIPLE RESPONSE)"
-        rows.append({"kind": "group", "cells": [name, "", ""]})
+        rows.append({"kind": "group", "cells": [name, ""] if one else [name, "", ""]})
         for lab, n, p in g["rows"]:
-            rows.append({"kind": "row", "cells": [str(lab), str(n), "%.1f" % p]})
+            rows.append({"kind": "row", "cells": [str(lab), ("%d (" + f + ")") % (n, p)] if one else [str(lab), str(n), f % p]})
     if t.get("total"):
-        rows.append({"kind": "total", "cells": ["Total", str(t["total"][0]), "%.1f" % t["total"][1]]})
+        tn, tp = t["total"][0], t["total"][1]
+        rows.append({"kind": "total", "cells": ["Total", ("%d (" + f + ")") % (tn, tp)] if one else ["Total", str(tn), f % tp]})
     return {"head": head, "rows": rows, "wide": False}
