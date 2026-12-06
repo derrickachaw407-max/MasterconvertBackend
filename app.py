@@ -506,7 +506,7 @@ POINTS_ASK_RESEARCH = 1
 # a month may be research writing — an automatic draft (/api/write) or a batch of statements for manual research
 # writing (/api/guide/statements). Research writing still costs its usual 2 points each.
 FREE_MONTH_POINTS = 5
-FREE_MONTH_RESEARCH = 2
+FREE_MONTH_RESEARCH = 0     # 8.1 (the owner, 5 Dec 2026): research tools for paid plans only; Free had 2 research uses a month
 TRIAL_POINTS = FREE_MONTH_POINTS   # the old name; older apps read "trial_points" from /api/paystack/config
 SCHOLAR_DAY_CAP = 60       # the most points any pass spends in one day (catches runaway or automated use)
 BONUS_MONTH_POINTS = 50    # a bonus month given before 5.0 works like Scholar Month (6.2: 50 points, 5 of them for research)
@@ -2089,6 +2089,42 @@ def _bonus_research(row):
         return 0
 
 
+def _research_plan(row):
+    """8.1 (the owner, 5 Dec 2026 23:19: "Make all the research tools on paid plan", and his answer "Paid plans only"):
+    research tools come with a paid plan that has research (Half year, Year; a pass bought before 7.0 that came with some;
+    a promotion for everyone), or with research points that never end (a full research bought by itself, a friend's
+    invite). Free has none of its own, and Month none (7.0). A plan that has research keeps its research tools when its
+    research points are spent: what costs research points then says so (_research_points_error)."""
+    try:
+        row = _with_promo(row)
+        if _bonus_research(row) > 0:
+            return True
+        if effective_plan(row) == "free":
+            return False
+        if row.get("plan_source") in ("promo", "store"):
+            return True
+        if row.get("research_points") is None or int(row.get("research_points") or 0) > 0:
+            return True
+        given = row.get("pass_research_given")
+        return given is None or int(given) > 0
+    except Exception:
+        return True
+
+
+def research_plan_required(fn):
+    """8.1: a research tool's endpoint, for a person whose plan has research (_research_plan); else the same plain words
+    and keys as research refused on Month (the app offers the plans and a full research by itself)."""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if request.method == "OPTIONS":
+            return "", 204
+        user = getattr(request, "current_user", None)
+        if user is not None and not _research_plan(user):
+            return _points_reply(_research_points_error(0, 1, never_had=True))
+        return fn(*args, **kwargs)
+    return wrapper
+
+
 def _research_left(row, own=False):
     """How many points may still go on research on the running pass: a number on Month and Half year (5.0) — the
     pass's own research points plus those that never end (own=True: the pass's own only) — and None when there is no
@@ -2104,7 +2140,8 @@ def _research_left(row, own=False):
 
 
 def _research_open(row):
-    """Research may be asked for: a pass, a research writing left this month on Free, or research points that never end."""
+    """Research may be asked for: a pass, a research writing left this month on Free (none since 8.1), or research points
+    that never end."""
     return _research_full(row) or _free_state(row)[1] > 0 or _bonus_research(row) > 0
 
 
@@ -2129,6 +2166,7 @@ def user_row_to_dict(row):
         # 4.5: Free's month — 5 points, at most 2 research writings, back on the first day of next month
         "free_points_month": FREE_MONTH_POINTS,
         "free_research_left": _free_state(row)[1],
+        "research_open": _research_plan(row),          # 8.1: research tools for paid plans only
         "free_research_month": FREE_MONTH_RESEARCH,
         # 4.7: research writing as often as the points allow (Half a year, Year); otherwise free_research_left a month
         "research_full": _research_full(row),
@@ -8377,14 +8415,13 @@ def _log_sage_message_and_consume(user_row, points=1, research=False, in_researc
                 trial_left, research_left, _ = _free_state(row)
                 month = _month_start()
                 same = row.get("free_month") == month
-                # 5.0: when the month's research writings are used, research points that never end (from inviting
-                # friends) still pay for research
+                # 8.1: Free has no research of its own; research points that never end (a full research bought by
+                # itself, a friend's invite) pay for research, the plan of a manual research writing included
                 from_bonus = 0
-                if research and research_left <= 0:
+                if research or in_research:
                     if _bonus_research(row) < points:
                         conn.rollback()
-                        raise PointsError(f"You’ve used this month’s {FREE_MONTH_RESEARCH} free research writings. They come back on "
-                                          f"{_free_back_words()}. {SCHOLAR_MORE_RESEARCH}")
+                        raise _research_points_error(_bonus_research(row), points, never_had=not _bonus_research(row))
                     from_bonus = points
                 if trial_left + bought < points:
                     conn.rollback()
@@ -9003,10 +9040,9 @@ def _scholar_gate(user, feature, research=False):
     if research:
         if _research_open(user):
             return None
-        free = not _is_pro(user)
-        return jsonify({"error": f"You’ve used this month’s {FREE_MONTH_RESEARCH} {'free ' if free else ''}research writings. They come back on "
-                                 f"{_free_back_words()}. {SCHOLAR_MORE_RESEARCH}",
-                        "scholar_needed": True, "feature": feature}), 402
+        # 8.1: Free has no research of its own (research comes with Half year, Year, or a full research bought by itself)
+        e = _research_points_error(_bonus_research(user), 1, never_had=True)
+        return jsonify(dict({"error": str(e), "scholar_needed": True, "feature": feature}, **getattr(e, "extra", {}))), 402
     if _is_pro(user):
         return None
     return jsonify({"error": f"{feature} is part of Scholar. Scholar Month is GH₵{month:.0f}; everything on your phone stays free.",
@@ -12873,6 +12909,8 @@ def summarize_endpoint():
     if not text:
         return jsonify({"error": "No text provided"}), 400
     if data.get("audience") == "defence":
+        if not _research_plan(request.current_user):        # 8.1: a research defence is a research tool
+            return _points_reply(_research_points_error(0, 1, never_had=True))
         return _defence_reply(data, text)       # 5.7: slides from research work are a research defence
     if len(text) > 20000:
         return jsonify({"error": "Text too long (20,000 character limit)"}), 400
@@ -13666,6 +13704,9 @@ def _sync_tables(cur):
     # (the work and the part as hashes of their words, not the words)
     cur.execute("CREATE TABLE IF NOT EXISTS free_work (user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, "
                 "work TEXT NOT NULL, part TEXT NOT NULL, at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (user_id, work))")
+    # 8.1 (the owner, 5 Dec 2026 23:19, "Paid plans only"): Free has no research of its own, so which part of a work was
+    # written on Free is no longer needed; none is kept (the privacy notice says what is kept)
+    cur.execute("DELETE FROM free_work")
 
 
 def _kept_state(cur, user_id):
@@ -15668,11 +15709,9 @@ FREE_PART_RULE = (
 
 
 def _free_part(user):
-    """6.2: on Free, research writing writes only the beginning of a work."""
-    try:
-        return effective_plan(_with_promo(user)) == "free"
-    except Exception:
-        return False
+    """6.2: on Free, research writing wrote only the beginning of a work. 8.1: Free has no research of its own; research
+    points that never end pay for whole works, so nothing is cut short (FREE_PART_RULE and its helpers are kept, unused)."""
+    return False
 
 
 def _free_work_key(topic, sub):
@@ -18797,6 +18836,7 @@ def _brief_reason_problem(why):
 @app.route("/api/brief/topics", methods=["POST", "OPTIONS"])
 @limiter.limit(BRIEF_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@research_plan_required
 @_turns("ai")
 def brief_topics():
     """Someone who isn't sure what to research: five topics to choose from, from what they study, do or care about."""
@@ -18862,6 +18902,7 @@ _BRIEF_VAGUE = re.compile(r"^(?:idk|i don'?t know|not sure|anything|something|an
 @app.route("/api/brief/check", methods=["POST", "OPTIONS"])
 @limiter.limit(BRIEF_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@research_plan_required
 @_turns("ai")
 def brief_check():
     """Is what the person typed clear enough to start from? If not: one short question to ask them, with a wide range
@@ -18933,6 +18974,7 @@ BRIEF_REVIEW_ROUNDS = 6         # answers already given in this brief: after tha
 @app.route("/api/brief/review", methods=["POST", "OPTIONS"])
 @limiter.limit(BRIEF_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@research_plan_required
 @_turns("ai")
 def brief_review():
     """Before the person confirms: Ramz reads the whole brief the way a careful supervisor or editor would, and asks
@@ -19029,6 +19071,7 @@ def _plan_pick(v, table):
 @app.route("/api/brief/plan", methods=["POST", "OPTIONS"])
 @limiter.limit(BRIEF_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@research_plan_required
 @_turns("ai")
 def brief_plan():
     """A research proposal's study plan, from the topic and what the person has said so far: a formal title, the main
@@ -19173,6 +19216,7 @@ def _brief_headings(text):
 @app.route("/api/brief/template", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@research_plan_required
 @_turns("ai")
 def brief_template():
     """The person's own template or guide (a Word file, a PDF, slides, plain text, a photo of a page…): its headings and
@@ -19216,6 +19260,7 @@ ANALYSIS_WHY = {"personal": "it names or identifies people", "not a question": "
 @app.route("/api/analysis/read", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@research_plan_required
 @_turns("ai")
 @_turns("research")
 def analysis_read():
@@ -19302,6 +19347,7 @@ def _az80_input():
 @app.route("/api/analysis/columns", methods=["POST", "OPTIONS"])
 @limiter.limit(ANALYSIS_TEST_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@research_plan_required
 @_turns("files")
 def analysis_columns_endpoint():
     """8.0: what a file (or a survey) holds, for choosing a test: each question's kind, its answers and their counts, how a
@@ -19324,6 +19370,7 @@ def analysis_columns_endpoint():
 @app.route("/api/analysis/test", methods=["POST", "OPTIONS"])
 @limiter.limit(ANALYSIS_TEST_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@research_plan_required
 @_turns("files")
 def analysis_test_endpoint():
     """8.0: one analysis (server/analyze80.run): which test and why, its assumptions checked, its figures, APA tables and
@@ -19345,6 +19392,7 @@ def analysis_test_endpoint():
 @app.route("/api/analysis/word", methods=["POST", "OPTIONS"])
 @limiter.limit(ANALYSIS_TEST_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@research_plan_required
 @_turns("files")
 def analysis_word_endpoint():
     """8.0: results of Analyse my data as a Word file, set out as APA 7 sets tables (their number, their title, rules only
@@ -19369,6 +19417,7 @@ def analysis_word_endpoint():
 @app.route("/api/analysis/figures", methods=["POST", "OPTIONS"])
 @limiter.limit(ANALYSIS_TEST_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@research_plan_required
 @_turns("files")
 def analysis_figures_endpoint():
     """8.0 (the owner, 5 Dec 2026 18:59: "The research should be able to choose which type of figure, table Style they want as
@@ -19462,6 +19511,8 @@ def surveys_endpoint():
         finally:
             conn.close()
         return jsonify({"surveys": [_sv_mine(r) for r in rows]})
+    if not _research_plan(user):                            # 8.1: a new survey link is a research tool
+        return _points_reply(_research_points_error(0, 1, never_had=True))
     data = request.get_json(silent=True) or {}
     try:
         if isinstance(data.get("instrument"), dict):
@@ -19629,6 +19680,7 @@ def survey_written_endpoint(sid, qid):
 @app.route("/api/surveys/<sid>/read", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@research_plan_required
 def survey_read_endpoint(sid):
     """the answers as Results and discussion reads a file of answers (the same counting, the same questions left out)"""
     user = request.current_user
@@ -19841,6 +19893,7 @@ def _q80_survey_people(sid, qids):
 @app.route("/api/analysis/transcripts", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@research_plan_required
 @_turns("ai")
 def analysis_transcripts():
     """7.5: a qualitative study's transcripts read into its participants' own words (each coded P1, P2…; a speaker's name
@@ -19871,6 +19924,7 @@ _RS_DOWN = re.compile(r"HTTP (?:4(?:08|29)|5\d\d)|failed|timed? ?out|busy|Timeou
 @app.route("/api/research", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@research_plan_required
 @_turns("ai")
 @_turns("research")
 def research_endpoint():
@@ -23423,6 +23477,7 @@ def _cc_stats_line(notes, n_tests, n_sizes=0):
 @app.route("/api/cite-check", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@research_plan_required
 @_turns("ai")
 @_turns("research")
 @_once
@@ -23795,6 +23850,7 @@ def _fin_results_line(four_text, kind, deadline, strong, house):
 @app.route("/api/research/finish", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@research_plan_required
 @_turns("ai")
 @_turns("research")
 @_once
@@ -24017,6 +24073,7 @@ def _cw_language(items, deadline, strong, house, system=None):
 @app.route("/api/research/correct", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
+@research_plan_required
 @_turns("ai")
 @_turns("research")
 @_once
