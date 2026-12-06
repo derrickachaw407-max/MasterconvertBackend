@@ -470,7 +470,7 @@ RESEARCH_PLANS = PRO_PLANS        # 5.0 (the owner, 10 Nov 2026): every Scholar 
 # manual research writing). They are part of the pass's points, not a second purse: whatever isn't spent on research
 # works on every other AI feature. A pass that isn't listed has no research limit (Year; and a pass bought before 5.0
 # keeps what it was bought with).
-PASS_RESEARCH_POINTS = {"month": 0, "half": 40, "year": 100, "research": 20}
+PASS_RESEARCH_POINTS = {"month": 0, "half": 40, "year": 100, "research": 25}
 # 7.0 (the owner, 28 Nov 2026): "For scholar, I want monthly( no research) , half year( two full research), and
 # yearly(five full research). But if you want to buy a full research points(300 gh cedis) users can buy more."
 # MY READING (his to correct; said to him with the pictures): research stays counted in research points, as since 5.0.
@@ -482,6 +482,10 @@ PASS_RESEARCH_POINTS = {"month": 0, "half": 40, "year": 100, "research": 20}
 # (paystack_payments.research_points; users.research_points NULL = no research limit until that pass ends).
 # Free is as it was (FREE_MONTH_RESEARCH beginnings a month) until he says otherwise.
 RESEARCH_FULL = 20
+# 8.0.1 (the owner, 5 Dec 2026 23:19 and his answer): "add an extra 5 points to the research points the users will buy" =
+# a full research bought by itself gives 25 research points (one full research, RESEARCH_FULL, and 5 more); a payment
+# started before keeps what it was offered (paystack_payments.points / research_points)
+RESEARCH_PACK = RESEARCH_FULL + 5
 # 6.2 (the owner, 15 Nov 2026 11:23, and his answers to three questions): "I want the monthly sholar to have 50 points
 # ... the same idea for the rest of the plans" = every pass halved: Month 50, Half year 310, Year 780 (prices unchanged);
 # Month's limit: up to 5 of its 50 points on research; Half year and Year: no research limit (only their points), and
@@ -1011,8 +1015,11 @@ def init_db():
                             "WHERE p.user_id = u.id AND p.applied_at IS NOT NULL AND p.points IS NOT NULL ORDER BY p.applied_at DESC LIMIT 1), 0)) "
                             "WHERE u.plan_expires_at > now() AND COALESCE(u.pass_points, 0) > 0")
                 cur.execute("INSERT INTO app_flags (name, until) VALUES ('given62', now()) ON CONFLICT (name) DO NOTHING")
+            # 8.0.1: the passes the owner gives (GIFT_PASSES), each given once
+            cur.execute("CREATE TABLE IF NOT EXISTS pass_gifts (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())")
             _sync_tables(cur)
             _meet_tables(cur)
+        _apply_gifts(conn)
     except Exception as e:
         logger.error("init_db: table setup failed: %s", _why(e))
     finally:
@@ -7339,7 +7346,7 @@ PAYSTACK_PLANS = {
     "semester": (48000, 120, 1400),
     "points": (4000, 0, 100),
     # 7.0: a full research bought by itself (no days: points that never end, all of them usable on research)
-    "research": (30000, 0, RESEARCH_FULL),
+    "research": (30000, 0, RESEARCH_PACK),
     # earlier plans: no longer sold, kept so an older payment still applies
     "monthly": (10000, 30, 400),
     "halfyear": (40000, 182, 1600),
@@ -7351,6 +7358,93 @@ PAYSTACK_ON_SALE = ("month", "half", "year")
 # entry of "plans" as a pass.
 PAYSTACK_PACKS = ("research",)
 PACK_NAMES = {"research": "A full research"}
+# 8.0.1 (the owner, 5 Dec 2026 23:27): a pass the owner gives. GIFT_PASSES is a Render environment value, never in the code
+# (it names people): entries "<id> <email> <plan> <times> [research]", ";" between them. Each is given once (pass_gifts), as
+# if that pass had been bought <times> times, and "research" adds a full research (the pack's points, all of them usable on
+# research). The log says only the gift's id, never who.
+GIFT_PASSES = os.environ.get("GIFT_PASSES", "")
+
+
+def _gift_entries(raw):
+    out = []
+    for part in str(raw or "").split(";"):
+        w = part.split()
+        if len(w) < 4:
+            continue
+        gid, email, plan, times = w[0], w[1].strip().lower(), w[2].strip().lower(), w[3]
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", gid) or "@" not in email or plan not in PAYSTACK_ON_SALE or not times.isdigit():
+            continue
+        n = int(times)
+        if 1 <= n <= 12:
+            out.append({"id": gid, "email": email, "plan": plan, "times": n, "research": "research" in [x.lower() for x in w[4:]]})
+    return out
+
+
+def _grant_pass(cur, row, plan, times):
+    """The days, points and research points of `plan` bought `times` times, added as a payment adds them (_paystack_apply)."""
+    _, days, credits = PAYSTACK_PLANS[plan]
+    days, credits = days * times, credits * times
+    research = PASS_RESEARCH_POINTS.get(plan)
+    research = None if research is None else research * times
+    now = datetime.now(timezone.utc)
+    start = _promo_until() if _promo_active() else now
+    cur_plan, cur_exp = row.get("plan"), row.get("plan_expires_at")
+    running = bool(cur_plan in PAYSTACK_PLANS and cur_exp and cur_exp > now)
+    new_plan = cur_plan if running and PAYSTACK_PLANS[cur_plan][1] > PAYSTACK_PLANS[plan][1] else plan
+    if research is None or (running and row.get("research_points") is None):
+        new_research = None
+    else:
+        new_research = (max(0, int(row.get("research_points") or 0)) if running else 0) + int(research)
+    if new_research is None or (running and row.get("pass_research_given") is None):
+        new_given = None
+    else:
+        new_given = (max(0, int(row.get("pass_research_given") or 0)) if running else 0) + int(research)
+    cur.execute(
+        "UPDATE users SET plan = %s, plan_expires_at = GREATEST(COALESCE(plan_expires_at, now()), now(), %s::timestamptz) + make_interval(days => %s), "
+        "plan_source = 'gift', pass_points = COALESCE(pass_points, 0) + %s, research_points = %s, pass_research_given = %s, "
+        "pass_points_given = GREATEST(CASE WHEN %s THEN COALESCE(pass_points_given, 0) ELSE 0 END + %s, COALESCE(pass_points, 0) + %s) WHERE id = %s",
+        (new_plan, start, days, credits, new_research, new_given, running, credits, credits, row["id"]))
+
+
+def _apply_gifts(conn, raw=None):
+    """Give each gift of GIFT_PASSES not given yet; an account that doesn't exist yet gets it at the next start after it
+    does. Returns how many were given now."""
+    entries = _gift_entries(GIFT_PASSES if raw is None else raw)
+    if not entries:
+        return 0
+    given = 0
+    for g in entries:
+        was = conn.autocommit
+        conn.autocommit = False
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM pass_gifts WHERE id = %s", (g["id"],))
+                if cur.fetchone():
+                    conn.rollback()
+                    continue
+                cur.execute("SELECT * FROM users WHERE lower(email) = %s FOR UPDATE", (g["email"],))
+                row = cur.fetchone()
+                if not row:
+                    conn.rollback()
+                    logger.info("Gift %s: no account with its email yet", g["id"])
+                    continue
+                _grant_pass(cur, row, g["plan"], g["times"])
+                if g["research"]:
+                    cur.execute("UPDATE users SET remy_credits = COALESCE(remy_credits, 0) + %s, bonus_research = COALESCE(bonus_research, 0) + %s WHERE id = %s",
+                                (PAYSTACK_PLANS["research"][2], PASS_RESEARCH_POINTS["research"], row["id"]))
+                cur.execute("INSERT INTO pass_gifts (id, user_id) VALUES (%s, %s)", (g["id"], row["id"]))
+            conn.commit()
+            given += 1
+            logger.info("Gift %s: given", g["id"])
+        except Exception as e:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            logger.error("Gift %s: not given (%s)", g["id"], _why(e))
+        finally:
+            conn.autocommit = was
+    return given
 # a payment started before 4.7 has no points of its own written down: it gets what was offered then
 PAYSTACK_POINTS_BEFORE_47 = {"month": 450, "year": 3500}
 
