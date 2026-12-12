@@ -1,7 +1,8 @@
 """8.2 (the owner, 12 Dec 2026: "I want to profit 60% of the total points I buy from Anthropic ... I have run loss by
 losing a 100 dollar worth of points from Anthropic. But only one monthly subscription purchased." His answers: Free is a
 one-time trial of 3 points; Ramz's chat runs on Claude Sonnet 5.5; an action that costs more than its points bring in
-takes more points; and at 16:04: "Make it 1 dollar for 2 dollars": $1 of AI is sold for $2).
+takes more points; and at 16:04: "Make it 1 dollar for 2 dollars": $1 of AI is sold for $2). 8.3 (19:35): "Now make it 1
+dollar for 5 dollars": $1 of AI is sold for $5.
 
 What every piece of AI work really costs, what its points were sold for, and the room left for AI work nobody paid for
 (free trials, gifts, invites, the owner's own tests). Numbers only: no words, no account, no email, no name is kept."""
@@ -9,7 +10,8 @@ import math
 import threading
 from datetime import datetime, timezone
 
-TARGET = 2.0                    # sales are at least 2 times what the AI service is paid ("1 dollar for 2 dollars")
+TARGET = 5.0                    # 8.3 (the owner, 12 Dec 2026 19:35: "Now make it 1 dollar for 5 dollars"): sales are at
+                                # least 5 times what the AI service is paid (8.2: 2 times, "1 dollar for 2 dollars")
 PAYSTACK_FEE = 0.0195           # Paystack Ghana keeps 1.95% of each payment
 CEDIS_PER_USD = 12.55           # the forex bureaus' selling rate, 7 Dec 2026 (Render: CEDIS_PER_USD changes it)
 SEARCH_USD = 0.01               # one web search: $10 per 1,000

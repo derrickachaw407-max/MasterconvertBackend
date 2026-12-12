@@ -382,7 +382,7 @@ ANTHROPIC_MODEL_STRONG = "claude-opus-5"
 # 512 tokens. If the AI service refuses the chat's request on it (400), the chat goes back to Opus 5 by itself
 # (_chat_model) and the log says so; the server also tries it once when it starts (_chat_check).
 ANTHROPIC_MODEL_CHAT = "claude-sonnet-5-5"
-SERVER_VERSION = "8.2"          # 8.2: the server's own version (the chat's start-up check runs once for each)
+SERVER_VERSION = "8.3"          # 8.2: the server's own version (the chat's start-up check runs once for each)
 CHAT_EFFORT = "medium"
 CHAT_MAX_TOKENS = 6000          # its thinking and its words together (Opus 5 had 4000 for the words alone)
 
@@ -488,7 +488,10 @@ RESEARCH_PLANS = PRO_PLANS        # 5.0 (the owner, 10 Nov 2026): every Scholar 
 # 8.2: research takes twice the points it did (POINTS_WRITE, POINTS_ASK_RESEARCH...), so the research points that come
 # with a plan double too: Half year still holds two full researches and Year five (40 -> 80, 100 -> 200); a full research
 # bought by itself 25 -> 45 (RESEARCH_PACK). Prices and the plans' own points don't change.
-PASS_RESEARCH_POINTS = {"month": 0, "half": 80, "year": 200, "research": 45}
+# 8.3 ("1 dollar for 5 dollars"): research takes two and a half times the points of 8.2, so a full research is 100 research
+# points: Half year still holds two (200 of its 310 points) and Year five (500 of its 780); bought by itself 105. The
+# plans' prices and points don't change, so the rest of a plan's points pay for everything else, at 8.3's prices too.
+PASS_RESEARCH_POINTS = {"month": 0, "half": 200, "year": 500, "research": 105}
 # 7.0 (the owner, 28 Nov 2026): "For scholar, I want monthly( no research) , half year( two full research), and
 # yearly(five full research). But if you want to buy a full research points(300 gh cedis) users can buy more."
 # MY READING (his to correct; said to him with the pictures): research stays counted in research points, as since 5.0.
@@ -499,7 +502,7 @@ PASS_RESEARCH_POINTS = {"month": 0, "half": 80, "year": 200, "research": 45}
 # bonus_research), by anyone with an account. A pass bought before 7.0 keeps what it was bought with
 # (paystack_payments.research_points; users.research_points NULL = no research limit until that pass ends).
 # Free is as it was (FREE_MONTH_RESEARCH beginnings a month) until he says otherwise.
-RESEARCH_FULL = 40              # 8.2: was 20 (research takes twice the points)
+RESEARCH_FULL = 100             # 8.3: was 40 in 8.2, 20 before (research takes two and a half times 8.2's points)
 # 8.0.1 (the owner, 5 Dec 2026 23:19 and his answer): "add an extra 5 points to the research points the users will buy" =
 # a full research bought by itself gives 25 research points (one full research, RESEARCH_FULL, and 5 more); a payment
 # started before keeps what it was offered (paystack_payments.points / research_points)
@@ -527,14 +530,36 @@ PLAN_NAMES = {"day": "Scholar Day", "week": "Scholar Week", "month": "Scholar Mo
 #   Research a question 1 -> 2; ten statements 2 -> 3; a part of a research writing 2 -> 4; Finish my research 1 -> 3;
 #   Correct my work 3 for each 3,000 words (was 2 for any length); a qualitative chapter four 4, and 1 more for each
 #   4,000 words the participants said; study notes 1 (they were free). Plans' prices and points don't change.
-POINTS_REMY, POINTS_DECK, POINTS_WRITE, POINTS_RESEARCH = 1, 3, 4, 3
-# 4.6: Research a question (RamzAI's Research) is 1 point (the owner, 9 Nov 2026: "1 point each time"); 8.2: 2
-POINTS_ASK_RESEARCH = 2
-POINTS_CITE_CHECK = 1            # 8.2: Check my citations stays 1 (it was counted as POINTS_ASK_RESEARCH)
-POINTS_FINISH = 3                # 8.2: Finish my research (was POINTS_ASK_RESEARCH, 1)
-POINTS_NOTES = 1                 # 8.2: study notes (free until 8.2)
+# 8.3 (the owner, 12 Dec 2026 19:35: "Now make it 1 dollar for 5 dollars"): every action brings in at least 5 times what
+# it costs the AI service, counted on the cheapest point sold (Year: about $0.12 a point after Paystack's fee), so an action
+# may cost about $0.024 a point (money82.TARGET). From the sizes of the server's own requests (the words sent, the room for
+# the answer, the checks that follow; Sonnet 5 for everyday tools, Sonnet 5.5 for the chat, Opus 5 for research writing on
+# Half year and Year): an answer about $0.015 to $0.025 (most of it read from the prompt cache): 1; a summary and its check
+# against the material about $0.05 to $0.065: 3; study notes about $0.045: 2; a quiz about $0.006 a question and $0.02 more for reading the material twice:
+# 1 point for each 3 questions (at least 2); a whole deck with its check about $0.10: 5; defence slides about $0.14: 6;
+# help on every slide about $0.03: 2; meeting notes about $0.04: 2; Ramz in Word about $0.01 to $0.03: 1, and writing with
+# real sources (a search, the writing and its check) about $0.05 to $0.07: 3. Research: a question $0.06 to $0.13: 5; ten
+# statements about $0.10: 5; a part of a research writing $0.12 to $0.30: 10; a chapter four from transcripts 10 and 1 more
+# for each 2,000 words; a citation check: 3; Finish my research about $0.12: 5; Correct my work $0.11 to $0.18 for each
+# 3,000 words: 8 for each. The plans' prices and points don't change. The ledger (money82) shows what each one really
+# brought in, month by month, with the ones below 5 times marked.
+POINTS_REMY, POINTS_DECK, POINTS_WRITE, POINTS_RESEARCH = 1, 5, 10, 5      # 8.2: 1, 3, 4, 3
+POINTS_CHAT = POINTS_REMY        # 8.3: an answer from Ramz (chat or study)
+POINTS_SUMMARY = 3               # 8.3: a summary or slides from a file, with its check against the material (was 1)
+POINTS_QUIZ_PER = 3              # 8.3: a quiz takes 1 point for each 3 questions asked for (_quiz_points); was 1 for any
+POINTS_QUIZ_MIN = 2
+POINTS_DEFENCE = 6               # 8.3: defence slides from research work (was POINTS_DECK, 3)
+POINTS_ASSIST_ALL = 2            # 8.3: help with every slide (was 1)
+POINTS_MEET_NOTES = 2            # 8.3: meeting notes (was 1); a meeting agenda stays 1
+POINTS_WORD = 1                  # Ramz in Word
+POINTS_WORD_CITED = 3            # 8.3: Ramz in Word writing with real sources (was 1)
+# 4.6: Research a question (RamzAI's Research) is 1 point (the owner, 9 Nov 2026: "1 point each time"); 8.2: 2; 8.3: 5
+POINTS_ASK_RESEARCH = 5
+POINTS_CITE_CHECK = 3            # 8.3: Check my citations (8.2: 1)
+POINTS_FINISH = 5                # 8.3: Finish my research (8.2: 3)
+POINTS_NOTES = 2                 # 8.3: study notes (8.2: 1; free before)
 CORRECT_WORDS_PER = 3000         # 8.2: Correct my work takes POINTS_CORRECT for each 3,000 words of the work's writing
-QUAL_WORDS_PER_POINT = 4000      # 8.2: a qualitative chapter four takes 1 point more for each 4,000 words of transcripts
+QUAL_WORDS_PER_POINT = 2000      # 8.3: a qualitative chapter four takes 1 point more for each 2,000 words (8.2: 4,000)
 # 4.5 (the owner, 9 Nov 2026): Free gets 5 points every calendar month (UTC), once per phone, and at most 2 of its uses
 # a month may be research writing — an automatic draft (/api/write) or a batch of statements for manual research
 # writing (/api/guide/statements). Research writing still costs its usual 2 points each.
@@ -544,7 +569,8 @@ FREE_TRIAL_POINTS = 3
 FREE_MONTH_POINTS = FREE_TRIAL_POINTS   # the old name (5 a month until 8.2); the app reads it as "free_points_month"
 FREE_MONTH_RESEARCH = 0     # 8.1 (the owner, 5 Dec 2026): research tools for paid plans only; Free had 2 research uses a month
 TRIAL_POINTS = FREE_TRIAL_POINTS   # the old name; older apps read "trial_points" from /api/paystack/config
-SCHOLAR_DAY_CAP = 60       # the most points any pass spends in one day (catches runaway or automated use)
+SCHOLAR_DAY_CAP = 150      # the most points any pass spends in one day (catches runaway or automated use); 8.3: 60 -> 150,
+                           # as research takes two and a half times the points (a full research in a day stays possible)
 BONUS_MONTH_POINTS = 50    # a bonus month given before 5.0 works like Scholar Month (6.2: 50 points, 5 of them for research)
 # 5.0 (the owner, 10 Nov 2026, 08:44): "Inviting a friend fetches you 10 points including two research points."
 # The person whose code a friend joined with gets INVITE_POINTS points that never end; INVITE_RESEARCH of them may go on
@@ -557,7 +583,7 @@ BONUS_MONTH_POINTS = 50    # a bonus month given before 5.0 works like Scholar M
 # "Protect users' invite code": a code ends in four random characters (1.6 million endings), checking and using codes
 # is limited per hour, a right code shows only its owner's first name, nobody can use their own, and it counts once.
 INVITE_POINTS = 10
-INVITE_RESEARCH = 2
+INVITE_RESEARCH = 5        # 8.3: 5 of the 10 (enough for one Research a question, POINTS_ASK_RESEARCH); 2 until 8.3
 INVITE_MONTH_MAX = 2
 # What Pro adds beyond Free (none of Free's own allowances change).
 REMY_ATTACH_FREE, REMY_ATTACH_PRO = 20000, 60000     # characters of an attached file RamzAI reads (~8 / ~25 pages)
@@ -1058,6 +1084,9 @@ def init_db():
             # 8.2 (the owner, 12 Dec 2026: "One-time trial: 3 points"): Free's points are given once, not every month. What an
             # account used of Free's points this month counts against them (so nobody gets more this month than before).
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_once_used INTEGER NOT NULL DEFAULT 0")
+            # 8.3: the pass that ended last (its plan and when), kept when the account goes back to Free, so the app can say so
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS pass_ended_plan TEXT")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS pass_ended_at TIMESTAMPTZ")
             cur.execute("SELECT 1 FROM app_flags WHERE name = 'trial82'")
             if not cur.fetchone():
                 cur.execute("UPDATE users SET trial_once_used = LEAST(%s, COALESCE(trial_points_used, 0)) "
@@ -1073,6 +1102,17 @@ def init_db():
                             "pass_research_given = CASE WHEN pass_research_given IS NULL THEN NULL ELSE pass_research_given * 2 END "
                             "WHERE research_points > 0 AND plan_expires_at > now()")
                 cur.execute("INSERT INTO app_flags (name, until) VALUES ('research82', now()) ON CONFLICT (name) DO NOTHING")
+            # 8.3 ("1 dollar for 5 dollars"): research takes two and a half times 8.2's points, so the research points people
+            # already hold grow two and a half times (rounded up): what they bought still pays for the same research. Points
+            # that never end grow by what their research points grew, as in 8.2; a running pass's own points don't change.
+            cur.execute("SELECT 1 FROM app_flags WHERE name = 'research83'")
+            if not cur.fetchone():
+                cur.execute("UPDATE users SET remy_credits = COALESCE(remy_credits, 0) + ((bonus_research * 5 + 1) / 2 - bonus_research), "
+                            "bonus_research = (bonus_research * 5 + 1) / 2 WHERE bonus_research > 0")
+                cur.execute("UPDATE users SET research_points = (research_points * 5 + 1) / 2, "
+                            "pass_research_given = CASE WHEN pass_research_given IS NULL THEN NULL ELSE (pass_research_given * 5 + 1) / 2 END "
+                            "WHERE research_points > 0 AND plan_expires_at > now()")
+                cur.execute("INSERT INTO app_flags (name, until) VALUES ('research83', now()) ON CONFLICT (name) DO NOTHING")
             _sync_tables(cur)
             _meet_tables(cur)
         _apply_gifts(conn)
@@ -2061,6 +2101,37 @@ def effective_plan(row):
     return "free" if _pass_expired(row) else row["plan"]
 
 
+PASS_ENDED_DAYS = 60     # 8.3: how long after its end a pass is still said to have ended (the app shows it once)
+
+
+def _pass_ended(row):
+    """8.3: {"plan", "name", "ended_at"} for the pass that has ended, while the account is on Free and for PASS_ENDED_DAYS
+    after the end; None otherwise (a pass running, a promotion, nothing ended, or long ago)."""
+    try:
+        if not hasattr(row, "get"):
+            return None
+        if _pass_expired(row):
+            plan, at = row.get("plan"), row.get("plan_expires_at")
+        elif effective_plan(row) == "free":
+            plan, at = row.get("pass_ended_plan"), row.get("pass_ended_at")
+        else:
+            return None
+        if not plan or plan == "free" or not at or at < datetime.now(timezone.utc) - timedelta(days=PASS_ENDED_DAYS):
+            return None
+        return {"plan": plan, "name": PLAN_NAMES.get(plan, "Scholar"), "ended_at": at.isoformat()}
+    except Exception:
+        return None
+
+
+def _ended_words(ended):
+    """8.3: "Your Scholar Month ended on 12 December 2026." """
+    try:
+        at = datetime.fromisoformat(ended["ended_at"])
+        return f"Your {ended['name']} ended on {at.day} {at.strftime('%B')} {at.year}."
+    except Exception:
+        return "Your Scholar pass has ended."
+
+
 def _points_state(row):
     """What the account has: (points in all, pass points, bought points, trial points left, points still allowed
     today (never more than it has), the day's cap or None). Computed, never written."""
@@ -2176,7 +2247,13 @@ def research_plan_required(fn):
             return "", 204
         user = getattr(request, "current_user", None)
         if user is not None and not _research_plan(user):
-            return _points_reply(_research_points_error(0, 1, never_had=True))
+            e = _research_points_error(0, 1, never_had=True)
+            ended = _pass_ended(user)
+            if ended:               # 8.3: the pass ended: said so first
+                body = dict({"error": f"{_ended_words(ended)} Its research tools are locked now. " + str(e)}, **getattr(e, "extra", {}))
+                body["pass_ended"] = ended
+                return jsonify(body), 429
+            return _points_reply(e)
         return fn(*args, **kwargs)
     return wrapper
 
@@ -2205,6 +2282,14 @@ class _Charged(str):
     """Where a spend came from ('pass', 'credit', 'trial', 'allowance'), with how many research points that never end
     it took (bonus), so that giving it back returns each to its place."""
     bonus = 0
+
+
+def _charged_part(charged, points):
+    """8.3: some of a spend's points, to give back to where the spend came from (the rest stays spent)."""
+    part = _Charged(str(charged))
+    part.points = max(1, int(points or 1))
+    part.bonus = min(int(getattr(charged, "bonus", 0) or 0), part.points)
+    return part
 
 
 def user_row_to_dict(row):
@@ -2258,6 +2343,9 @@ def user_row_to_dict(row):
         "email": row["email"],
         "plan": effective_plan(row),
         "plan_expires_at": exp.isoformat() if exp and not _pass_expired(row) else None,
+        # 8.3 (the owner, 12 Dec 2026: "when a users subscription is due they can't use again. And there should be a flash of
+        # message to tell them"): the pass that has ended, for PASS_ENDED_DAYS (the app says so once, and locks)
+        "pass_ended": _pass_ended(row),
         "remy_credits": (row.get("remy_credits") or 0) if hasattr(row, "get") else 0,
         "memory_enabled": _memory_on(row),
         # 7.9: Sign-in and security: whether the account has a password (else it signs in with Google), and two-step sign-in
@@ -2316,13 +2404,16 @@ def auth_required(fn):
             conn = get_db()
             try:
                 with conn.cursor() as cur:
-                    cur.execute("UPDATE users SET plan = 'free', plan_expires_at = NULL, pass_points = 0, pass_points_given = 0, research_points = NULL, pass_research_given = NULL WHERE id = %s AND plan_expires_at <= now()", (user_id,))
+                    # 8.3: which pass ended, and when, are kept (pass_ended_*: the app says so, once)
+                    cur.execute("UPDATE users SET plan = 'free', plan_expires_at = NULL, pass_points = 0, pass_points_given = 0, research_points = NULL, pass_research_given = NULL, "
+                                "pass_ended_plan = plan, pass_ended_at = plan_expires_at WHERE id = %s AND plan_expires_at <= now()", (user_id,))
                 conn.commit()
             except Exception as e:
                 logger.warning(f"Couldn't end an expired pass for user {user_id}: {_why(e)}")
             finally:
                 conn.close()
             row = dict(row)
+            row["pass_ended_plan"], row["pass_ended_at"] = row.get("plan"), row.get("plan_expires_at")
             row["plan"], row["plan_expires_at"] = "free", None
         elif _unpaid_plan(row):
             # Monthly/Yearly with no end date and no verified store purchase
@@ -8678,6 +8769,11 @@ def _no_points_error(row, points):
     month = PAYSTACK_PLANS["month"]
     offer = f"Scholar Month is GH₵{month[0] // 100:.0f} for {month[2]} points"
     if plan == "free":
+        ended = _pass_ended(row)
+        if ended:                   # 8.3: the pass ended, so its points and Scholar tools are locked
+            e = PointsError(f"{_ended_words(ended)} Its points and Scholar tools are locked now. Renew it to carry on: {offer}.")
+            e.extra = dict(PointsError.extra, pass_ended=ended)
+            return e
         if row.get("trial_blocked"):
             return PointsError(f"This phone’s free points belong to another account. {offer}.")
         # 8.2: Free's points are a trial, given once
@@ -9450,14 +9546,21 @@ def _scholar_gate(user, feature, research=False):
     on. Research writing (research=True): as often as the points allow on Half a year and Year; on Free, Month and the
     other passes while the month's research writings last (4.7)."""
     month = PAYSTACK_PLANS["month"][0] // 100
+    ended = _pass_ended(user)
     if research:
         if _research_open(user):
             return None
         # 8.1: Free has no research of its own (research comes with Half year, Year, or a full research bought by itself)
         e = _research_points_error(_bonus_research(user), 1, never_had=True)
-        return jsonify(dict({"error": str(e), "scholar_needed": True, "feature": feature}, **getattr(e, "extra", {}))), 402
+        body = dict({"error": str(e), "scholar_needed": True, "feature": feature}, **getattr(e, "extra", {}))
+        if ended:                   # 8.3: said as what it is: the pass ended
+            body.update(error=f"{_ended_words(ended)} {feature} is locked now. " + str(e), pass_ended=ended)
+        return jsonify(body), 402
     if _is_pro(user):
         return None
+    if ended:                       # 8.3
+        return jsonify({"error": f"{_ended_words(ended)} {feature} is locked now. Renew it to carry on: Scholar Month is GH₵{month:.0f}.",
+                        "scholar_needed": True, "feature": feature, "pass_ended": ended}), 402
     return jsonify({"error": f"{feature} is part of Scholar. Scholar Month is GH₵{month:.0f}; everything on your phone stays free.",
                     "scholar_needed": True, "feature": feature}), 402
 
@@ -10109,14 +10212,15 @@ def word_ai_endpoint():
         return jsonify({"error": "Choose some words first — or put the cursor in a paragraph."}), 400
     if action == "translate" and lang not in WORD_AI_LANGS:
         return jsonify({"error": "Choose a language."}), 400
+    cited = action == "write" and data.get("cite") is True and not _word_plain_kind(ask)       # 7.1: with real sources
     try:
-        charged = _log_sage_message_and_consume(request.current_user)
+        charged = _log_sage_message_and_consume(request.current_user, POINTS_WORD_CITED if cited else POINTS_WORD)
     except ConversionError as e:
         return _points_reply(e)
     if action == "proofread":
         return _word_proofread(request.current_user, text, charged)
     plain_note = ""
-    if action == "write" and data.get("cite") is True and not _word_plain_kind(ask):        # 7.1: with real sources
+    if cited:
         try:
             got = _word_cited(ask, text, title, started)
         except ConversionError as e:
@@ -10129,6 +10233,10 @@ def word_ai_endpoint():
         if "plain" not in got:
             return jsonify(got)
         plain_note = got["plain"]
+        # 8.3: no sources were used after all: what writing with sources takes above a plain writing is given back
+        if POINTS_WORD_CITED > POINTS_WORD:
+            _refund_sage_message(request.current_user, _charged_part(charged, POINTS_WORD_CITED - POINTS_WORD))
+            charged = _charged_part(charged, POINTS_WORD)
     system = ("You are Ramz, the writing helper inside Academic-Home's Word editor, used by students and tutors. "
               + WORD_AI_ACTIONS[action].replace("LANGUAGE", lang) +
               " Reply with the words for the document only: no greeting, no note about what you did, no quotation marks around "
@@ -12832,7 +12940,7 @@ def sage_endpoint():
     # was already over its limit.
     user = request.current_user
     try:
-        charged_from = _log_sage_message_and_consume(user)
+        charged_from = _log_sage_message_and_consume(user, POINTS_CHAT)
     except ConversionError as e:
         return _points_reply(e)
 
@@ -13442,7 +13550,7 @@ def summarize_endpoint():
     presenters = [str(x).strip()[:80] for x in (data.get("presenters") or []) if str(x).strip()][:10] if audience == "student" else []
     # 4.0: a summary costs a point — taken before the call, given back if the call fails
     try:
-        charged_from = _log_sage_message_and_consume(request.current_user, POINTS_REMY)
+        charged_from = _log_sage_message_and_consume(request.current_user, POINTS_SUMMARY)
     except ConversionError as e:
         return _points_reply(e)
     try:
@@ -13470,7 +13578,7 @@ def summarize_endpoint():
         return jsonify({"slides": deck, "title": title, "audience": audience,
                         **({"checked": _mat_public(rep), "check_note": _mat_say(rep)} if rep else {})})
     except ConversionError as e:
-        _refund_sage_message(request.current_user, charged_from, POINTS_REMY)
+        _refund_sage_message(request.current_user, charged_from, POINTS_SUMMARY)
         return jsonify({"error": str(e)}), 502
 
 
@@ -13492,7 +13600,7 @@ def _defence_reply(data, text):
     reqs_block = ("\n\nTHE PRESENTER'S REQUIREMENTS \u2014 follow them where they do not conflict with the rules above (the rules "
                   "about the work always win):\n<<<\n" + reqs + "\n>>>") if reqs else ""
     try:
-        charged_from = _log_sage_message_and_consume(request.current_user, POINTS_DECK)
+        charged_from = _log_sage_message_and_consume(request.current_user, POINTS_DEFENCE)
     except ConversionError as e:
         return _points_reply(e)
     user = request.current_user
@@ -13512,16 +13620,16 @@ def _defence_reply(data, text):
         title, kind, deck, gaps, asked, suggested = _defence.build(a, b, work, clean, presenters,
                                                                    strip=lambda t: strip_slide_citations(t)[0])
     except ValueError:
-        _refund_sage_message(user, charged_from, POINTS_DECK)
+        _refund_sage_message(user, charged_from, POINTS_DEFENCE)
         return jsonify({"error": DEFENCE_NOT_RESEARCH + AI_MSG_NOT_COUNTED, "not_research": True}), 422
     except _futures.TimeoutError:
-        _refund_sage_message(user, charged_from, POINTS_DECK)
+        _refund_sage_message(user, charged_from, POINTS_DEFENCE)
         return jsonify({"error": AI_MSG_SLOW + AI_MSG_NOT_COUNTED}), 502
     except ConversionError as e:
-        _refund_sage_message(user, charged_from, POINTS_DECK)
+        _refund_sage_message(user, charged_from, POINTS_DEFENCE)
         return jsonify({"error": str(e) + AI_MSG_NOT_COUNTED}), 502
     except Exception as e:
-        _refund_sage_message(user, charged_from, POINTS_DECK)
+        _refund_sage_message(user, charged_from, POINTS_DEFENCE)
         logger.error(f"Defence slides failed unexpectedly: {_why(e)}", exc_info=True)
         return jsonify({"error": AI_MSG_FAILED + AI_MSG_NOT_COUNTED}), 502
     logger.info(f"Defence: {kind}, {len(deck)} slides, {suggested} suggested reason(s), {len(gaps)} thing(s) the work does not say, "
@@ -14047,7 +14155,7 @@ def quiz_generate_endpoint():
 
     # 4.0: a quiz costs a point — taken before the call, given back if the call fails
     try:
-        charged_from = _log_sage_message_and_consume(request.current_user, POINTS_REMY)
+        charged_from = _log_sage_message_and_consume(request.current_user, _quiz_points(num_questions))
     except ConversionError as e:
         return _points_reply(e)
     try:
@@ -14097,7 +14205,7 @@ def quiz_generate_endpoint():
                 f"{'they' if ex_cut > 1 else 'it'} gave a figure, a year or a name your material doesn’t.")
         return jsonify(out)
     except ConversionError as e:
-        _refund_sage_message(request.current_user, charged_from, POINTS_REMY)
+        _refund_sage_message(request.current_user, charged_from, _quiz_points(num_questions))
         return jsonify({"error": str(e)}), 502
 
 
@@ -17652,6 +17760,56 @@ RS_DESIGN_WORDS = {   # (one, more) — in the order of what a design can show, 
 RS_OBSERVED = {"Longitudinal study", "Cross-sectional study", "Survey", "Case study", "Qualitative"}
 
 
+RS_GAP_OLD = 4          # 8.3: a newest paper this many years old (or more) is "nothing newer than"
+
+
+def _rs_gaps(question, out_papers, this_year=None, context=""):
+    """8.3 (the owner, 12 Dec 2026: "Upgrade the existing research and slides tools"): what the evidence behind the answer
+    lacks, worked out from the papers themselves, without the AI (so it takes no points): no study from the country or the
+    continent the question names, nothing recent, few papers, no trial or review of studies on a question of what works or
+    what causes. Short phrases, in the order of how much they matter to a study."""
+    base = [p for p in out_papers if p.get("cited")] or [p for p in out_papers if p.get("kind") != "mine"]
+    if not base:
+        return []
+    this_year = this_year or datetime.now(timezone.utc).year
+    out = []
+    text_of = lambda p: " ".join([p.get("title") or ""] + [str(x) for x in (p.get("sents") or [])])
+    try:
+        asked = _geo75.mentions(" ".join([str(question or ""), str(context or "")]))
+        seen = [_geo75.mentions(text_of(p)) for p in base]
+        for c in (asked.get("countries") or [])[:2]:
+            if not any(c in m.get("countries", []) for m in seen):
+                out.append(f"no study from {c}")
+        if not asked.get("countries"):
+            for cont in (asked.get("continents") or [])[:1]:
+                there = lambda m: cont in m.get("continents", []) or any(
+                    (_geo75._country_row(c) or ("", ""))[1] == cont for c in m.get("countries", []))
+                if not any(there(m) for m in seen):
+                    out.append(f"no study from {cont}")
+    except Exception as e:
+        logger.warning(f"Research: the places of the papers couldn't be read ({_why(e)})")
+    yrs = [p["year"] for p in base if isinstance(p.get("year"), int)]
+    if yrs and max(yrs) <= this_year - RS_GAP_OLD:
+        out.append(f"nothing newer than {max(yrs)}")
+    designs = {p.get("design") for p in base}
+    strong = {"Meta-analysis", "Systematic review", "Scoping review", "Review", "Randomised trial", "Quasi-experimental", "Experiment"}
+    if None not in designs and not designs & strong and re.search(
+            r"\b(?:effect\w*|impact\w*|improv\w*|reduc\w*|increas\w*|prevent\w*|caus\w*|lead\w* to|work\w*|help\w*|influenc\w*)\b",
+            str(question or ""), re.I):
+        out.append("no trial or review of studies")
+    if len(base) < 3:
+        out.append(f"only {len(base)} {'paper' if len(base) == 1 else 'papers'} behind it")
+    return out
+
+
+def _rs_gaps_line(gaps):
+    """8.3: "What the evidence lacks: no study from Ghana and nothing newer than 2019." ("" when it lacks none of these)"""
+    if not gaps:
+        return ""
+    words = gaps[0] if len(gaps) == 1 else ", ".join(gaps[:-1]) + " and " + gaps[-1]
+    return "What the evidence lacks: " + words + "."
+
+
 def _rs_designs_line(out_papers):
     """6.6, round 9: what kinds of study the answer rests on (the papers it cites; all those read when it cites none), and,
     when none of them is a trial, an experiment or a review of studies, that together they show links, not causes."""
@@ -19208,8 +19366,10 @@ def _rs_result(question, years, kinds, papers, parts, evidence, stats, style="ap
     # 6.5, further: said only when the second, independent check read every sentence that stayed
     twice = " Every sentence was checked twice against its papers’ own words." if stats.get("second") and not stats.get("second_missing") else ""
     designs = _rs_designs_line(out_papers)               # 6.6, round 9: the kinds of study the answer rests on
+    gaps = _rs_gaps(question, out_papers)                # 8.3: what the evidence lacks (a gap for the person's own study)
+    lacks = _rs_gaps_line(gaps)
     limits = (f"{len(papers)} paper{'' if len(papers) == 1 else 's'}" + (f" from {min(yrs)} to {max(yrs)}" if yrs and min(yrs) != max(yrs) else f" from {yrs[0]}" if yrs else "")
-              + (f": {kinds_words}" if kinds_words else "") + ". " + (designs + " " if designs else "") + how + twice
+              + (f": {kinds_words}" if kinds_words else "") + ". " + (designs + " " if designs else "") + (lacks + " " if lacks else "") + how + twice
               + " Every quote is a paper’s own sentence, word for word. "
               + ((_v65_reg_words(stats.get("registry"), papers) + " ") if _v65_reg_words(stats.get("registry"), papers) else "")
               + "Read a paper before you rely on it.")
@@ -19225,7 +19385,7 @@ def _rs_result(question, years, kinds, papers, parts, evidence, stats, style="ap
     if counts.get("preprint"):
         limits += " Preprints are not yet peer reviewed."
     return {"v": 1, "question": question, "asked": {"years": years, "kinds": kinds}, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "style": style, "papers": out_papers, "sections": sections, "limits": limits,
+            "style": style, "papers": out_papers, "sections": sections, "limits": limits, "gaps": gaps,
             "stats": dict(stats, years=[min(yrs), max(yrs)] if yrs else None, kinds=dict(counts))}
 
 
@@ -20665,7 +20825,8 @@ chat: answer a question, explain something, talk, or write a short text (an emai
 quiz: a practice quiz from a topic, pasted notes or an attached file. params: topic (what it is on, or "the attached file"),
   count (5, 8, 12, 15, 25 or 50; default 8), style (mixed, mcq, short, tf or case; default mixed), level (mixed, easy,
   medium, hard; default mixed), audience (student or tutor; default student).
-deck: a whole slide deck drafted from a topic, from real research papers; no file needed. params: topic, group (student or tutor).
+deck: a whole slide deck drafted from a topic, from real research papers; no file needed. params: topic (keep the number of
+  slides in it when the person gave one, like "10 slides on malaria"), group (student or tutor).
 summarize: notes or an attached file turned into slides, a one-page revision sheet, a mind map, likely exam questions or
   key terms. Needs text or an attached file. params: kind (slides, sheet, map, questions or terms), audience (student, tutor
   or defence). audience is defence when the notes or the file are the person's OWN RESEARCH WORK (a proposal, a project
@@ -20684,7 +20845,7 @@ word: open or start a Word document to edit by hand. No params.
 scan: scan paper pages with the camera into a clean PDF. No params.
 studio: open Slide Studio to make or edit slides by hand. No params.
 """
-REMY_PLAN_POINTS = {"quiz": POINTS_REMY, "deck": POINTS_DECK, "summarize": POINTS_REMY, "write": POINTS_WRITE, "cite": POINTS_RESEARCH, "chat": POINTS_REMY}
+REMY_PLAN_POINTS = {"quiz": POINTS_QUIZ_MIN, "deck": POINTS_DECK, "summarize": POINTS_SUMMARY, "write": POINTS_WRITE, "cite": POINTS_RESEARCH, "chat": POINTS_CHAT}
 REMY_PLAN_SCHOLAR = {"write": "Automatic research writing", "cite": "Manual research writing"}
 REMY_PLAN_SYSTEM = (
     "You are Ramz's planner inside Academic-Home, a study app. You read what a person asks for and decide how Ramz should "
@@ -21150,7 +21311,7 @@ def slides_assist_all_endpoint():
     instruction, max_tokens = _ALL_ASSIST[action]
     instruction = instruction.replace("LANGUAGE", lang)
     try:
-        charged = _log_sage_message_and_consume(request.current_user)
+        charged = _log_sage_message_and_consume(request.current_user, POINTS_ASSIST_ALL)
     except ConversionError as e:
         return _points_reply(e)
     system = ("You are Ramz, the study assistant in Academic-Home, improving a whole presentation slide by slide. Reply with "
@@ -21574,10 +21735,11 @@ _DECK_SYSTEM = (
     "You are Ramz, the assistant in Academic-Home, writing a COMPLETE slide deck from a short request, for a {group} to present. "
     "Reply with ONE JSON object only — no preamble, no code fences: {{\"title_slide\": {{...}}, \"slides\": [...]}}.\n"
     "{title_fields}"
-    "slides: {min_slides} to {max_slides} items in teaching order: an introduction or overview first, then the content, then key "
+    "slides: {count} items in teaching order: an introduction or overview first, then the content, then key "
     "takeaways or a summary. Each item is one of:\n"
     '  {{"kind": "content", "title": "...", "bullets": [{{"text": "...", "level": 0}}], "notes": "..."}} — 3 to 5 points, each at most '
-    "16 words (level 1 for a sub-point, at most 2 on a slide);\n"
+    "16 words (level 1 for a sub-point, at most 2 on a slide); when its points are steps in order (a process, a procedure, the "
+    'stages of something, a timeline) add "list_style": "numbers" so they are numbered;\n'
     '  {{"kind": "columns", "title": "...", "left_heading": "...", "left": [...], "right_heading": "...", "right": [...], "notes": "..."}} '
     "— for a comparison, 2 to 4 points a side;\n"
     '  {{"kind": "section", "title": "...", "sub": "..."}} — a divider between big parts, only in decks of 10 or more slides.\n'
@@ -21586,6 +21748,12 @@ _DECK_SYSTEM = (
     "slide or a thank-you slide as slides — they are added for you, in their places.\n"
     "Rules: never invent statistics, dates, named studies or quotations; write in the request's own language; leave a "
     "title-slide field blank rather than inventing a course, code, lecturer or institution the request didn't mention."
+)
+_DECK_QUOTES = (
+    "\n\nQUOTES: one or two slides may be a paper's own words, for a striking finding: {\"kind\": \"quote\", \"quote\": \"one "
+    "sentence copied word for word from one abstract above, at most 35 words\", \"from\": \"that paper's exact citation key\", "
+    "\"notes\": \"...\"}. Copy the sentence exactly: never shorten it, change a word or join two sentences (one that isn't "
+    "found word for word in that abstract is taken out)."
 )
 _DECK_EVIDENCE = (
     "\n\nEVIDENCE: base the content on these real, open-access papers first. When a point uses a paper, end that point with "
@@ -21607,10 +21775,60 @@ _DECK_DRAWINGS = (
     "A slide with a drawing has at most 3 points."
 )
 _DECK_CHARTS = (
-    "\n\nCHARTS: when a paper's abstract above states real numbers worth comparing, a slide may add \"chart\": {\"chart_type\": "
+    "\n\nCHARTS (at most two in the deck): when a paper's abstract above states real numbers worth comparing, a slide may add \"chart\": {\"chart_type\": "
     "\"column\"|\"bar\"|\"line\"|\"pie\", \"title\": \"...\", \"categories\": [...], \"series\": [{\"name\": \"...\", \"values\": [numbers]}], "
     "\"from\": \"the citation key of that paper\"} — every number exactly as that abstract states it, never estimated."
 )
+
+
+_DECK_COUNT = re.compile(r"\b(\d{1,2}|" + "|".join(("three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+                                                         "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+                                                         "nineteen", "twenty")) + r")[ -]?(?:content )?slides?\b", re.I)
+_DECK_COUNT_WORDS = {w: i for i, w in enumerate(("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+                                                  "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+                                                  "eighteen", "nineteen", "twenty"))}
+
+
+def _deck_asked_count(topic, most):
+    """8.3: (the number of slides the request asks for, 3 to most, or None; the request without it, for the search)."""
+    m = _DECK_COUNT.search(str(topic or ""))
+    if not m:
+        return None, topic
+    w = m.group(1).lower()
+    n = int(w) if w.isdigit() else _DECK_COUNT_WORDS.get(w)
+    rest = (topic[:m.start()] + topic[m.end():])
+    rest = re.sub(r"^\s*(?:(?:make|create|give me|write|draft|prepare)\s+)?(?:a\s+)?(?:deck\s+)?(?:of\s+)?(?:on|about|for)?\s*", "", rest, flags=re.I)
+    rest = re.sub(r"\s+", " ", rest).strip(" ,.:;-") or topic
+    if not n:
+        return None, rest
+    return max(3, min(int(most), n)), rest
+
+
+def _deck_papers_have_numbers(sources):
+    """8.3: a paper's abstract states at least two numbers that could be compared (percentages, means, counts)."""
+    for s in sources or []:
+        if len(re.findall(r"\b\d+(?:\.\d+)?\s?(?:%|percent|per cent)", s.get("abstract") or "", re.I)) >= 2:
+            return True
+    return False
+
+
+def _deck_norm(t):
+    t = str(t or "").replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
+    return re.sub(r"\s+", " ", t).strip().strip('"').strip().lower()
+
+
+def _deck_quote(sd, sources):
+    """8.3: a quotation slide, only when its sentence is in the abstract of the paper it names, word for word: the slide
+    and the index of that paper (for the References slide); else None."""
+    q = re.sub(r"\s+", " ", str(sd.get("quote") or "")).strip().strip('"\u201c\u201d').strip()
+    key = str(sd.get("from") or "").strip()
+    i = next((k for k, x in enumerate(sources or []) if x.get("citation_key") == key), None)
+    if not q or i is None or not 6 <= len(q.split()) <= 45:
+        return None
+    if _deck_norm(q).rstrip(".") not in _deck_norm(sources[i].get("abstract") or ""):
+        return None
+    by = key.strip().strip("()").strip()
+    return {"kind": "quote", "quote": q, "by": by[:120]}, i
 
 
 def _deck_points(raw, limit=8):
@@ -21839,8 +22057,17 @@ def _parse_full_deck(raw, group, sources, style="apa", deck_max=None, topic="", 
 
     slides = []
     deck_max = deck_max or _DECK_MAX
+    quoted = set()                        # 8.3: the papers quoted, for the References slide
     for sd in (data.get("slides") or [])[:deck_max + 4]:
         if not isinstance(sd, dict):
+            continue
+        if sd.get("kind") == "quote":     # 8.3: only a paper's own sentence, word for word; at most two
+            got = _deck_quote(sd, sources) if sources and sum(1 for x in slides if x["kind"] == "quote") < 2 else None
+            if got:
+                qs, qi = got
+                qs["notes"] = keep_known_citations(clip(sd.get("notes"), 900), sources or [], style)[0]
+                slides.append(qs)
+                quoted.add(qi)
             continue
         kind = sd.get("kind") if sd.get("kind") in ("content", "columns", "section") else "content"
         title = clip(sd.get("title"), 140)
@@ -21865,8 +22092,10 @@ def _parse_full_deck(raw, group, sources, style="apa", deck_max=None, topic="", 
             continue
         per = 3 if media else 5           # big text: split rather than shrink
         chunks = [points[i:i + per] for i in range(0, len(points), per)] or [[]]
+        numbered = sd.get("list_style") == "numbers" and len(points) >= 2      # 8.3: steps in order are numbered
         for k, chunk in enumerate(chunks):
-            s = {"kind": "content", "title": title, "list_style": "bullets", "bullets": chunk, "notes": notes if k == 0 else ""}
+            s = {"kind": "content", "title": title, "list_style": "numbers" if numbered else "bullets", "bullets": chunk,
+                 "notes": notes if k == 0 else ""}
             if media and k == 0:
                 s["media"] = media
                 s["media_position"] = "right" if chunk else "full"
@@ -21874,12 +22103,16 @@ def _parse_full_deck(raw, group, sources, style="apa", deck_max=None, topic="", 
     unchecked = False
     if sources and deadline:
         unchecked = not _c45_deck_verify(slides, sources, style, topic, deadline)
-        slides = [sl for sl in slides if sl["kind"] == "section" or sl.get("media") or sl.get("bullets") or sl.get("left") or sl.get("right")]
+        slides = [sl for sl in slides if sl["kind"] in ("section", "quote") or sl.get("media") or sl.get("bullets") or sl.get("left") or sl.get("right")]
     body = slides[:deck_max]
     if not any(s["kind"] != "section" for s in body):
         raise ConversionError("Ramz couldn't write this deck — please try again, or add a bit more detail.")
     # the References slide lists the papers the slides that are left cite (not those of slides that were cut)
     cited = set()
+    if quoted:                            # 8.3: a quotation's paper, when its slide is still in the deck
+        for sl in body:
+            if sl["kind"] == "quote":
+                cited.update(i for i, x in enumerate(sources) if x.get("citation_key", "").strip("()").strip() == sl.get("by"))
     for sl in body:
         for b in (sl.get("bullets") or []) + (sl.get("left") or []) + (sl.get("right") or []):
             cited.update(keep_known_citations(b.get("text") or "", sources, style)[1])
@@ -21931,24 +22164,32 @@ def slides_draft_endpoint():
     started = time.time()
     pro = _is_pro(request.current_user)
     content_max = DECK_CONTENT_PRO if pro else DECK_CONTENT_FREE   # room for 2 section dividers on top
+    # 8.3: "10 slides on …": that many slides of content (the cover, the outline and the references come on top); the
+    # number is left out of the words the papers are searched with
+    asked, search_words = _deck_asked_count(topic, content_max)
     # Evidence first: real papers for the topic, and the request's own wishes (drawings, charts).
     try:
-        papers, _ = paper_topic_search(topic, max_results=6)
+        papers, _ = paper_topic_search(search_words, max_results=6)
     except Exception as e:
         logger.warning(f"Deck paper search failed: {_why(e)}")
         papers = []
     sources = enrich_sources(papers, "apa") if papers else []
     system = _DECK_SYSTEM.format(
         group="tutor preparing a lecture" if group == "tutor" else "student preparing a presentation or report",
-        title_fields=_DRAFT_TITLE_FIELDS[group] + _DECK_ORDER_FIELDS[group], min_slides=8, max_slides=content_max,
+        title_fields=_DRAFT_TITLE_FIELDS[group] + _DECK_ORDER_FIELDS[group],
+        count=(f"exactly {asked}" if asked else f"8 to {content_max}"),
     )
     if sources:
         system += _DECK_EVIDENCE.format(example=sources[0]["citation_key"], papers="\n".join(
             f"{s['citation_key']} {s['title']} \u2014 {s.get('venue') or 'paper'}, {s.get('year') or 'n.d.'}"
             + (f"\n    Abstract: {s['abstract'][:600]}" if s.get("abstract") else "") for s in sources))
+        if any(len((s.get("abstract") or "").split()) >= 40 for s in sources):
+            system += _DECK_QUOTES              # 8.3: a paper's own words, checked word for word (_deck_quote)
     if _DRAW_WORDS.search(topic):
         system += _DECK_DRAWINGS
-    if sources and _CHART_WORDS.search(topic):
+    # 8.3: a chart whenever a paper gives numbers worth comparing (until 8.3 only when the request asked for one); every
+    # number is still checked against that paper's abstract (_chart_from_paper)
+    if sources and (_CHART_WORDS.search(topic) or _deck_papers_have_numbers(sources)):
         system += _DECK_CHARTS
     # A whole drafted deck is real AI work, so it draws on the same RamzAI
     # messages as chatting with RamzAI: the month's allowance first, then any
@@ -22122,7 +22363,8 @@ def _apply_store_state(owner, entitled=None, refunded_pass=False, period_end=Non
                 cur.execute("UPDATE users SET remy_credits = GREATEST(COALESCE(remy_credits, 0) - %s, 0) WHERE id = %s",
                             (PAYPERUSE_MESSAGES, owner["user_id"]))
             elif entitled is False:
-                cur.execute("UPDATE users SET plan = 'free', plan_expires_at = NULL, plan_source = NULL WHERE id = %s AND plan = %s", (owner["user_id"], owner["product"]))
+                cur.execute("UPDATE users SET plan = 'free', plan_expires_at = NULL, plan_source = NULL, pass_ended_plan = plan, pass_ended_at = now() "
+                            "WHERE id = %s AND plan = %s", (owner["user_id"], owner["product"]))
             elif entitled is True:
                 # Renewed: the plan runs to the store's new period end (plus a
                 # day), never shortening a later date already there.
@@ -23444,7 +23686,7 @@ def meet_notes(cur, code):
     material = (("WHAT WAS SAID (live captions):\n" + "\n".join(said)[:40000] + "\n\n") if said else "") + \
         ("CHAT:\n" + "\n".join(lines)[:30000] if lines else "") + ("\n\nSLIDES SHOWN:\n" + "\n".join(slides) if slides else "")
     try:
-        charged = _log_sage_message_and_consume(request.current_user)
+        charged = _log_sage_message_and_consume(request.current_user, POINTS_MEET_NOTES)
     except ConversionError as e:
         raise MeetError(str(e), 429)
     system = ("You write clear meeting notes for an Academic-Home meeting called \"" + m["title"] + "\" from what was said (live "
@@ -24513,12 +24755,23 @@ def research_finish_endpoint():
 # margin of the file or only in the app, which corrections, and the spelling (theirs, British or American). An app from
 # before 7.8 asks nothing and gets 7.7's way (tracked, in the margin, every correction, the writer's spelling); in the
 # margin there is only what is to be checked, never a note about the app.
-POINTS_CORRECT = 3               # 8.2: for each CORRECT_WORDS_PER words of the work's writing (_correct_points; was 2 for any length)
+POINTS_CORRECT = 8               # 8.3: for each CORRECT_WORDS_PER words of the work's writing (_correct_points); 8.2: 3, before: 2 for any length
 # 8.2: what each action takes, told to the app (/api/paystack/config "prices") so it says it before anything is asked for
-POINTS_TOLD = {"answer": POINTS_REMY, "summary": POINTS_REMY, "quiz": POINTS_REMY, "notes": POINTS_NOTES, "word": POINTS_REMY,
-               "meeting": POINTS_REMY, "deck": POINTS_DECK, "defence": POINTS_DECK, "research_question": POINTS_ASK_RESEARCH,
-               "research_part": POINTS_WRITE, "statements": POINTS_RESEARCH, "plan": POINTS_REMY, "cite_check": POINTS_CITE_CHECK,
-               "finish": POINTS_FINISH, "correct": POINTS_CORRECT, "qual_four": POINTS_WRITE}
+POINTS_TOLD = {"answer": POINTS_CHAT, "summary": POINTS_SUMMARY, "quiz": POINTS_QUIZ_MIN, "quiz_per": POINTS_QUIZ_PER,
+               "notes": POINTS_NOTES, "word": POINTS_WORD, "word_cited": POINTS_WORD_CITED, "meeting": POINTS_MEET_NOTES,
+               "agenda": POINTS_REMY, "slides_all": POINTS_ASSIST_ALL, "deck": POINTS_DECK, "defence": POINTS_DEFENCE,
+               "research_question": POINTS_ASK_RESEARCH, "research_part": POINTS_WRITE, "statements": POINTS_RESEARCH,
+               "plan": POINTS_REMY, "cite_check": POINTS_CITE_CHECK, "finish": POINTS_FINISH, "correct": POINTS_CORRECT,
+               "qual_four": POINTS_WRITE, "full_research": RESEARCH_FULL}
+
+
+def _quiz_points(n):
+    """8.3: a quiz: POINTS_QUIZ_PER questions a point (begun), at least POINTS_QUIZ_MIN."""
+    try:
+        n = int(n or 0)
+    except (TypeError, ValueError):
+        n = 0
+    return max(POINTS_QUIZ_MIN, -(-max(0, n) // POINTS_QUIZ_PER))
 
 
 def _correct_points(words):
