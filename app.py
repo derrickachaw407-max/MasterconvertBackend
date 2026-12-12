@@ -68,6 +68,8 @@ import correct75 as _cw75                          # 7.5: Correct my work (a wor
 import results70 as _res70                        # 7.0: results, discussion, conclusion, recommendations: figures only by token
 import charts70 as _charts70                      # 7.0: the figures of a results chapter, drawn here
 import analyze80 as _az80                          # 8.0: the standard statistical tests, worked out by code (no AI)
+import money82 as _m82                             # 8.2: what AI work really costs, and the room for work nobody paid for
+import contextvars as _cv
 
 # Load LibreOffice into memory in the background as each worker starts, so
 # the first conversion after a deploy or restart isn't the slow one.
@@ -370,6 +372,19 @@ ANTHROPIC_MODEL = "claude-sonnet-5"
 # whatever a student or tutor brings to it, which is exactly the kind
 # of broad, unpredictable reasoning this model is worth spending on.
 ANTHROPIC_MODEL_STRONG = "claude-opus-5"
+# 8.2 (the owner, 12 Dec 2026, his answer "Switch chat to Sonnet 5.5"): Ramz's chat (/api/sage) runs on Claude Sonnet 5.5,
+# which costs the price of Sonnet 5 (input $2, output $10 a million tokens; a cache read $0.10) instead of Opus 5's $5 and
+# $25. Research writing and its checks are unchanged. Read on the AI service's pages first (12 Dec 2026, "What's new in
+# Claude Sonnet 5.5" and its migration guide): it thinks first when it needs to (adaptive thinking, on by default, billed
+# as output and counted in max_tokens); "thinking": {"type": "disabled"} is REFUSED (400) on it, its lowest setting is
+# {"type": "between_tools"}; the effort is output_config.effort (for chat the guide says medium or low); no temperature,
+# no prefill, no forced tool use (none of them is sent); web search (web_search_20260318) works on it; prompt caching from
+# 512 tokens. If the AI service refuses the chat's request on it (400), the chat goes back to Opus 5 by itself
+# (_chat_model) and the log says so; the server also tries it once when it starts (_chat_check).
+ANTHROPIC_MODEL_CHAT = "claude-sonnet-5-5"
+SERVER_VERSION = "8.2"          # 8.2: the server's own version (the chat's start-up check runs once for each)
+CHAT_EFFORT = "medium"
+CHAT_MAX_TOKENS = 6000          # its thinking and its words together (Opus 5 had 4000 for the words alone)
 
 # Optional — without this, Semantic Scholar's public API shares a very tight
 # anonymous rate limit across every caller on Render's IP range, which is what
@@ -470,7 +485,10 @@ RESEARCH_PLANS = PRO_PLANS        # 5.0 (the owner, 10 Nov 2026): every Scholar 
 # manual research writing). They are part of the pass's points, not a second purse: whatever isn't spent on research
 # works on every other AI feature. A pass that isn't listed has no research limit (Year; and a pass bought before 5.0
 # keeps what it was bought with).
-PASS_RESEARCH_POINTS = {"month": 0, "half": 40, "year": 100, "research": 25}
+# 8.2: research takes twice the points it did (POINTS_WRITE, POINTS_ASK_RESEARCH...), so the research points that come
+# with a plan double too: Half year still holds two full researches and Year five (40 -> 80, 100 -> 200); a full research
+# bought by itself 25 -> 45 (RESEARCH_PACK). Prices and the plans' own points don't change.
+PASS_RESEARCH_POINTS = {"month": 0, "half": 80, "year": 200, "research": 45}
 # 7.0 (the owner, 28 Nov 2026): "For scholar, I want monthly( no research) , half year( two full research), and
 # yearly(five full research). But if you want to buy a full research points(300 gh cedis) users can buy more."
 # MY READING (his to correct; said to him with the pictures): research stays counted in research points, as since 5.0.
@@ -481,7 +499,7 @@ PASS_RESEARCH_POINTS = {"month": 0, "half": 40, "year": 100, "research": 25}
 # bonus_research), by anyone with an account. A pass bought before 7.0 keeps what it was bought with
 # (paystack_payments.research_points; users.research_points NULL = no research limit until that pass ends).
 # Free is as it was (FREE_MONTH_RESEARCH beginnings a month) until he says otherwise.
-RESEARCH_FULL = 20
+RESEARCH_FULL = 40              # 8.2: was 20 (research takes twice the points)
 # 8.0.1 (the owner, 5 Dec 2026 23:19 and his answer): "add an extra 5 points to the research points the users will buy" =
 # a full research bought by itself gives 25 research points (one full research, RESEARCH_FULL, and 5 more); a payment
 # started before keeps what it was offered (paystack_payments.points / research_points)
@@ -498,16 +516,34 @@ SCHOLAR_MORE_RESEARCH = "Scholar gives you more research."
 PLAN_NAMES = {"day": "Scholar Day", "week": "Scholar Week", "month": "Scholar Month", "half": "Scholar Half Year", "semester": "Scholar Semester", "year": "Scholar Year",
               "monthly": "Scholar Month", "halfyear": "Scholar Semester", "yearly": "Scholar Year", "free": "Free"}
 # Points: the unit of AI work. A RamzAI answer, a summary or a quiz is 1; a whole deck is 3; ten cited statements are 2.
-POINTS_REMY, POINTS_DECK, POINTS_WRITE, POINTS_RESEARCH = 1, 3, 2, 2
-# 4.6: Research a question (RamzAI's Research) is 1 point (the owner, 9 Nov 2026: "1 point each time"); on Free it
-# still counts as one of the month's research writings
-POINTS_ASK_RESEARCH = 1
+# 8.2 (the owner, 12 Dec 2026, his answer "That action takes more points", then at 16:04: "Make it 1 dollar for 2
+# dollars"): every action brings in at least 2 times what it costs the AI service, counted on the cheapest point sold
+# (Year: GH₵1,200 for 780 points, about $0.12 after Paystack's fee), so an action may cost the AI service about $0.06 a
+# point. Measured on the server's own requests (12 Dec 2026): an answer, a summary, a quiz, notes or help in Word cost
+# under that, and a deck or defence slides under three times it. Research costs more: a part of a research writing about
+# $0.15 to $0.30 (Claude Opus 5 writes it on Half year and Year, then it is checked), ten statements about $0.10, Research
+# a question about $0.06 to $0.13, Finish my research about $0.12, and Correct my work (about $0.11 to $0.18 for each 3,000
+# words) and a qualitative chapter four grow with the length of the work. So:
+#   Research a question 1 -> 2; ten statements 2 -> 3; a part of a research writing 2 -> 4; Finish my research 1 -> 3;
+#   Correct my work 3 for each 3,000 words (was 2 for any length); a qualitative chapter four 4, and 1 more for each
+#   4,000 words the participants said; study notes 1 (they were free). Plans' prices and points don't change.
+POINTS_REMY, POINTS_DECK, POINTS_WRITE, POINTS_RESEARCH = 1, 3, 4, 3
+# 4.6: Research a question (RamzAI's Research) is 1 point (the owner, 9 Nov 2026: "1 point each time"); 8.2: 2
+POINTS_ASK_RESEARCH = 2
+POINTS_CITE_CHECK = 1            # 8.2: Check my citations stays 1 (it was counted as POINTS_ASK_RESEARCH)
+POINTS_FINISH = 3                # 8.2: Finish my research (was POINTS_ASK_RESEARCH, 1)
+POINTS_NOTES = 1                 # 8.2: study notes (free until 8.2)
+CORRECT_WORDS_PER = 3000         # 8.2: Correct my work takes POINTS_CORRECT for each 3,000 words of the work's writing
+QUAL_WORDS_PER_POINT = 4000      # 8.2: a qualitative chapter four takes 1 point more for each 4,000 words of transcripts
 # 4.5 (the owner, 9 Nov 2026): Free gets 5 points every calendar month (UTC), once per phone, and at most 2 of its uses
 # a month may be research writing — an automatic draft (/api/write) or a batch of statements for manual research
 # writing (/api/guide/statements). Research writing still costs its usual 2 points each.
-FREE_MONTH_POINTS = 5
+# 8.2 (the owner, 12 Dec 2026, his answer "One-time trial: 3 points"): Free gets 3 points once (once per phone, as
+# before), no longer 5 every month. users.trial_once_used counts them. What runs on the phone stays free.
+FREE_TRIAL_POINTS = 3
+FREE_MONTH_POINTS = FREE_TRIAL_POINTS   # the old name (5 a month until 8.2); the app reads it as "free_points_month"
 FREE_MONTH_RESEARCH = 0     # 8.1 (the owner, 5 Dec 2026): research tools for paid plans only; Free had 2 research uses a month
-TRIAL_POINTS = FREE_MONTH_POINTS   # the old name; older apps read "trial_points" from /api/paystack/config
+TRIAL_POINTS = FREE_TRIAL_POINTS   # the old name; older apps read "trial_points" from /api/paystack/config
 SCHOLAR_DAY_CAP = 60       # the most points any pass spends in one day (catches runaway or automated use)
 BONUS_MONTH_POINTS = 50    # a bonus month given before 5.0 works like Scholar Month (6.2: 50 points, 5 of them for research)
 # 5.0 (the owner, 10 Nov 2026, 08:44): "Inviting a friend fetches you 10 points including two research points."
@@ -1017,6 +1053,26 @@ def init_db():
                 cur.execute("INSERT INTO app_flags (name, until) VALUES ('given62', now()) ON CONFLICT (name) DO NOTHING")
             # 8.0.1: the passes the owner gives (GIFT_PASSES), each given once
             cur.execute("CREATE TABLE IF NOT EXISTS pass_gifts (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())")
+            # 8.2: what each request's AI work cost, as numbers only (money82)
+            _m82.ensure(cur)
+            # 8.2 (the owner, 12 Dec 2026: "One-time trial: 3 points"): Free's points are given once, not every month. What an
+            # account used of Free's points this month counts against them (so nobody gets more this month than before).
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_once_used INTEGER NOT NULL DEFAULT 0")
+            cur.execute("SELECT 1 FROM app_flags WHERE name = 'trial82'")
+            if not cur.fetchone():
+                cur.execute("UPDATE users SET trial_once_used = LEAST(%s, COALESCE(trial_points_used, 0)) "
+                            "WHERE free_month = date_trunc('month', now())::date", (FREE_TRIAL_POINTS,))
+                cur.execute("INSERT INTO app_flags (name, until) VALUES ('trial82', now()) ON CONFLICT (name) DO NOTHING")
+            # 8.2: research takes twice the points it did (it costs that much to run), so the research points people already
+            # have are doubled: they still pay for the same work
+            cur.execute("SELECT 1 FROM app_flags WHERE name = 'research82'")
+            if not cur.fetchone():
+                cur.execute("UPDATE users SET remy_credits = COALESCE(remy_credits, 0) + bonus_research, "
+                            "bonus_research = bonus_research * 2 WHERE bonus_research > 0")
+                cur.execute("UPDATE users SET research_points = research_points * 2, "
+                            "pass_research_given = CASE WHEN pass_research_given IS NULL THEN NULL ELSE pass_research_given * 2 END "
+                            "WHERE research_points > 0 AND plan_expires_at > now()")
+                cur.execute("INSERT INTO app_flags (name, until) VALUES ('research82', now()) ON CONFLICT (name) DO NOTHING")
             _sync_tables(cur)
             _meet_tables(cur)
         _apply_gifts(conn)
@@ -2029,17 +2085,18 @@ def _points_given(row):
     try:
         plan = effective_plan(row)
         if plan == "free":
-            return FREE_MONTH_POINTS
+            return FREE_TRIAL_POINTS
         return max(int(row.get("pass_points_given") or 0), int(row.get("pass_points") or 0))
     except Exception:
         return 0
 
 
 def _points_period(row):
-    """6.2: the pass or the month the reminders belong to: a new pass, or a new month on Free, starts them again."""
+    """6.2: the pass or the month the reminders belong to: a new pass starts them again. 8.2: Free's points are given
+    once, so their reminders belong to the trial, not to a month."""
     try:
         if effective_plan(row) == "free":
-            return "free-" + _month_start().isoformat()
+            return "free-trial"
         exp = row.get("plan_expires_at")
         given = int(row.get("pass_points_given") or 0)
         return "pass-" + (exp.isoformat() if exp else "") + "-" + str(given)
@@ -2058,16 +2115,15 @@ def _next_month_start(now=None):
 
 
 def _free_state(row):
-    """Free's month, computed, never written: (points left, research writings left, the day they come back).
-    A new month starts at zero even before the database row is reset by the next use. A phone whose free points
-    belong to another account (trial_blocked) has no free points, but may still use bought points for research
-    writing within the month's research limit."""
+    """Free's points, computed, never written: (points left, research writings left this month, the day the month's
+    research writings come back). 8.2: Free's points are a trial given once (FREE_TRIAL_POINTS, counted in
+    trial_once_used), no longer a month's. A phone whose free points belong to another account (trial_blocked) has no
+    free points, but may still use bought points."""
     get = row.get if hasattr(row, "get") else (lambda k, d=None: d)
     month = _month_start()
     same = get("free_month") == month
-    used = int(get("trial_points_used") or 0) if same else 0
     research_used = int(get("free_research_used") or 0) if same else 0
-    points_left = 0 if get("trial_blocked") else max(0, FREE_MONTH_POINTS - used)
+    points_left = 0 if get("trial_blocked") else max(0, FREE_TRIAL_POINTS - int(get("trial_once_used") or 0))
     return points_left, max(0, FREE_MONTH_RESEARCH - research_used), _next_month_start()
 
 
@@ -2165,6 +2221,7 @@ def user_row_to_dict(row):
         "trial_blocked": bool(row.get("trial_blocked")) if hasattr(row, "get") else False,
         # 4.5: Free's month — 5 points, at most 2 research writings, back on the first day of next month
         "free_points_month": FREE_MONTH_POINTS,
+        "trial_once": True,                             # 8.2: Free's points are a trial given once, not every month
         "free_research_left": _free_state(row)[1],
         "research_open": _research_plan(row),          # 8.1: research tools for paid plans only
         "free_research_month": FREE_MONTH_RESEARCH,
@@ -2698,22 +2755,271 @@ _UNCONFIRMED_OK = {"me", "verify_email", "resend_code", "change_email", "delete_
 
 
 # 3.2: what each AI call used, logged as counts with an estimated cost (USD per million tokens; web search per
-# search) so the real cost of a RamzAI answer can be checked — never anyone's words or account.
-_AI_RATES = {"claude-opus-5": (5.0, 25.0), "claude-sonnet-5": (2.0, 10.0)}
-_AI_SEARCH_COST = 0.01
-
-
+# search) so the real cost of a RamzAI answer can be checked — never anyone's words or account. 8.2: the rates are in
+# money82 (Claude Sonnet 5.5's cache reads are half Sonnet 5's), and each request's AI work is also kept as numbers in
+# ai_ledger, with the points it took and what they were sold for (see _AI_METER).
 def _log_ai_use(model, usage, feature):
     try:
-        u = usage or {}
-        cin, cout = _AI_RATES.get(model, (5.0, 25.0))
-        tin, tout = int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0)
-        cw, cr = int(u.get("cache_creation_input_tokens") or 0), int(u.get("cache_read_input_tokens") or 0)
-        searches = int((u.get("server_tool_use") or {}).get("web_search_requests") or 0)
-        cost = (tin * cin + cw * cin * 1.25 + cr * cin * 0.1 + tout * cout) / 1e6 + searches * _AI_SEARCH_COST
-        logger.info(f"AI use: {feature or '-'} {model} in={tin} cache_w={cw} cache_r={cr} out={tout} searches={searches} cost~${cost:.4f}")
+        used = _m82.usage_cost(model, usage)
+        logger.info(f"AI use: {feature or '-'} {model} in={used['in']} cache_w={used['cw']} cache_r={used['cr']} out={used['out']} "
+                    f"searches={used['searches']} cost~${used['cost']:.4f}")
+        m = _AI_METER.get()
+        if m is not None:
+            m.add(model, used, feature)
+        else:
+            # work outside a request (the start-up check of the chat's model): kept on its own
+            m = _m82.Meter("(" + str(feature or "background")[:30] + ")")
+            m.add(model, used, feature)
+            _ledger_keep(m, None)
+    except Exception as e:
+        logger.warning(f"AI use couldn't be counted: {_why(e)}")
+
+
+# 8.2 (the owner, 12 Dec 2026: "I want to profit 60% of the total points I buy from Anthropic"; then "Make it 1 dollar
+# for 2 dollars": $1 of AI is sold for $2). Each request's AI work is measured while it runs (its threads too: _CtxPool) and kept when it ends, as
+# numbers only: the action, who it was for (paid, free trial, gift, the owner...), the points it took, what those points
+# were sold for and what the AI service charges. From these the free trials' room is known (_free_ai_room).
+_AI_METER = _cv.ContextVar("ai_meter", default=None)
+# the owner's own accounts (a Render value, never in the code): their AI work is counted apart, as "your own use"
+OWNER_EMAILS = {e.strip().lower() for e in os.environ.get("OWNER_EMAILS", "").replace(";", ",").split(",") if "@" in e}
+
+
+def _env_number(name, default):
+    try:
+        v = float(str(os.environ.get(name, "") or "").strip() or default)
+        return v if v > 0 else default
+    except ValueError:
+        return default
+
+
+CEDIS_PER_USD = _env_number("CEDIS_PER_USD", _m82.CEDIS_PER_USD)    # what a dollar costs in cedis (the forex bureaus' rate)
+FREE_AI_START_USD = _env_number("FREE_AI_START_USD", 2.0)           # free trials' room before any sale has earned some
+
+
+@app.before_request
+def _meter_start():
+    if request.method == "POST":
+        rule = request.url_rule.rule if request.url_rule is not None else request.path
+        _AI_METER.set(_m82.Meter(rule))
+    else:
+        _AI_METER.set(None)
+
+
+@app.after_request
+def _meter_stream(resp):
+    """An answer sent while it is written (research, Ramz's words as they come): this Flask ends the request once when the
+    view returns and once more when the last line has gone; its AI work is kept at the second."""
+    m = _AI_METER.get()
+    if m is not None and resp.is_streamed:
+        m.waits_stream = True
+    return resp
+
+
+@app.teardown_request
+def _meter_end(_exc):
+    """The request is over (a streamed answer: when its last line went): its AI work is kept."""
+    m = _AI_METER.get()
+    if m is None:
+        return
+    if m.waits_stream:
+        m.waits_stream = False          # the lines are still to go (the work may still be running)
+        return
+    _AI_METER.set(None)
+    if m.calls or m.points:
+        _ledger_keep(m, getattr(request, "current_user", None))
+
+
+def _is_owner(row):
+    try:
+        return bool(OWNER_EMAILS) and str(row.get("email") or "").strip().lower() in OWNER_EMAILS
     except Exception:
-        pass
+        return False
+
+
+def _plan_point_usd(plan):
+    """What one point of this plan was sold for, in dollars after Paystack's fee (0: not a plan that is sold)."""
+    p = PAYSTACK_PLANS.get(plan) or PAYSTACK_PLANS.get({"monthly": "month", "halfyear": "half", "yearly": "year"}.get(plan, ""))
+    return _m82.point_usd(p[0], p[2], CEDIS_PER_USD) if p and p[2] else 0.0
+
+
+_PACK_BUYERS = {}
+
+
+def _bought_pack(user_id):
+    """Has this account paid for a full research (points that never end)? Kept a minute."""
+    hit = _PACK_BUYERS.get(user_id)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    got = False
+    try:
+        conn = get_db()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM paystack_payments WHERE user_id = %s AND plan = 'research' AND status = 'success' LIMIT 1", (user_id,))
+                got = bool(cur.fetchone())
+        finally:
+            conn.close()
+    except Exception:
+        got = False
+    _PACK_BUYERS[user_id] = (time.time(), got)
+    return got
+
+
+def _spend_kind(row, source):
+    """(who paid for points taken from `source`, the dollars each point was sold for, the plan)"""
+    try:
+        if _is_owner(row):
+            return "owner", 0.0, None
+        if source == "trial":
+            return "trial", 0.0, "free"
+        r = _with_promo(row)
+        plan = effective_plan(r)
+        if source == "pass":
+            how = r.get("plan_source")
+            if how == "gift":
+                return "gift", 0.0, plan
+            if how in ("bonus", "promo"):
+                return "invite" if how == "bonus" else "other", 0.0, plan
+            return "paid", _plan_point_usd(plan), plan
+        if source == "credit":
+            if _bought_pack(row["id"]):
+                return "paid", _plan_point_usd("research"), "research"
+            return "invite", 0.0, plan
+        return "other", 0.0, plan
+    except Exception:
+        return "other", 0.0, None
+
+
+def _meter_charge(row, points, source):
+    m = _AI_METER.get()
+    if m is None or not points:
+        return
+    kind, value, plan = _spend_kind(row, str(source or ""))
+    m.charge(points, value, kind, plan)
+
+
+def _ledger_keep(m, user):
+    """One row of ai_ledger: numbers only."""
+    try:
+        kind, plan = "other", None
+        if user is not None:
+            r = _with_promo(user)
+            plan = effective_plan(r)
+            if _is_owner(user):
+                kind = "owner"
+            elif plan == "free":
+                kind = "free"
+            elif r.get("plan_source") == "gift":
+                kind = "gift"
+            else:
+                kind = "paid"
+        row = m.row(kind, plan)
+        if user is not None and _is_owner(user):
+            row["kind"], row["value"] = "owner", 0.0
+        if not DATABASE_URL:
+            return
+        conn = get_db()
+        try:
+            with conn.cursor() as cur:
+                _m82.write(cur, row)
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"AI work couldn't be kept in the ledger: {_why(e)}")
+
+
+_ROOM = {"at": 0.0, "usd": None, "told": ""}
+
+
+def _free_ai_room():
+    """The dollars free trials (and other AI work nobody paid for) may still use: money82.room. Kept a minute."""
+    if _ROOM["usd"] is not None and time.time() - _ROOM["at"] < 60:
+        return _ROOM["usd"]
+    usd = None
+    try:
+        conn = get_db()
+        try:
+            with conn.cursor() as cur:
+                usd = _m82.room(cur, FREE_AI_START_USD)
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"The free trials' room couldn't be worked out: {_why(e)}")
+    if usd is None:
+        return float("inf")                     # never stop anyone because the database didn't answer
+    _ROOM.update(at=time.time(), usd=usd)
+    if usd <= 0:
+        _guard_tell_owner(usd)
+    return usd
+
+
+def _free_ai_paused():
+    return bool(DATABASE_URL) and _free_ai_room() <= 0
+
+
+FREE_PAUSED_WORDS = ("Ramz’s free points are resting for now: they are kept for you. Scholar Month opens Ramz straight away "
+                     "(GH₵{ghs} for {points} points).")
+
+
+def _free_paused_error():
+    month = PAYSTACK_PLANS["month"]
+    e = PointsError(FREE_PAUSED_WORDS.format(ghs=f"{month[0] // 100:.0f}", points=month[2]))
+    e.extra = dict(PointsError.extra, free_paused=True)
+    return e
+
+
+def _free_helper_gate(user):
+    """8.2: AI help that takes no points (Ramz choosing a tool, help with one slide): on Free only while the account has
+    points left, and its free points only while free trials aren't paused. Scholar always has it. None = go ahead,
+    else the answer to send."""
+    try:
+        if user is None or effective_plan(_with_promo(user)) != "free" or _is_owner(user):
+            return None
+        total, _pass, bought, trial_left = _points_state(user)[:4]
+        if total <= 0:
+            return _points_reply(_no_points_error(user, 1))
+        if not bought and trial_left > 0 and _free_ai_paused():
+            return _points_reply(_free_paused_error())
+    except Exception as e:
+        logger.warning(f"The free help check didn't run ({_why(e)}); going ahead")
+    return None
+
+
+def _guard_tell_owner(usd):
+    """The owner hears once a day while the free trials are paused."""
+    day = datetime.now(timezone.utc).date().isoformat()
+    if _ROOM.get("told") == day:
+        return
+    _ROOM["told"] = day
+    logger.warning(f"Free trials are paused: AI work nobody paid for has used its room (${usd:.2f}). Paying users are not affected.")
+
+    def go():
+        try:
+            conn = get_db()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("INSERT INTO app_flags (name, until) VALUES (%s, now()) ON CONFLICT (name) DO NOTHING RETURNING name",
+                                ("paused-told-" + day,))
+                    first = cur.fetchone()
+                conn.commit()
+            finally:
+                conn.close()
+            to = _owner_report_to()
+            if first and to and _email_ready():
+                send_email(to, "Academic-Home: free trials are paused",
+                           "AI work that nobody paid for (free trials, gifts, invites, your own tests) has used the room that paying "
+                           "users' work earned above 2 times its cost.\n\nFree trials wait until more is earned. Paying users are "
+                           "not affected.\n\nNothing here names anyone.")
+        except Exception as e:
+            logger.warning(f"The owner couldn't be told that free trials are paused: {_why(e)}")
+    _threading.Thread(target=go, daemon=True, name="paused-told").start()
+
+
+def _owner_report_to():
+    """Where the owner's reports go: OWNER_REPORT_EMAIL (a Render value), else the app's own address."""
+    to = str(os.environ.get("OWNER_REPORT_EMAIL", "") or "").strip()
+    return to if "@" in to else (EMAIL_ADDRESS if "@" in str(EMAIL_ADDRESS or "") else "")
 
 
 # 3.3.1: what people see when the AI can't answer. Never the AI service's own words — they can name this account's
@@ -2794,17 +3100,33 @@ _AI_THINK_KEPT = {}                             # model -> the time until which 
 # Year: a plain request, no tools, the default effort): the AI service's thinking page says Claude Opus 5 accepts
 # "thinking": {"type": "disabled"} at effort high or below (high is its default). RamzAI's chat is not asked to.
 AI_THINK_OFF_ON_ASK = ("claude-opus-5",)
+# 8.2: Claude Sonnet 5.5 refuses "disabled" (400); its lowest thinking setting is "between_tools", accepted at effort low,
+# medium and high. And output_config.effort is sent only to the models listed here (the chat's).
+AI_BETWEEN_TOOLS_MODELS = ("claude-sonnet-5-5",)
+AI_EFFORT_MODELS = ("claude-sonnet-5-5",)
 
 
-def _ai_tune(payload, no_think=False):
+def _ai_tune(payload, no_think=False, effort=None):
     """5.5: says, in a request, that the model answers without thinking first, where that is right: a plain request (no
-    tools) to a model that accepts it. Anything else is sent without that part, as before."""
+    tools) to a model that accepts it. Anything else is sent without that part, as before. 8.2: Claude Sonnet 5.5 is told
+    "between_tools" instead (it refuses "disabled") when its caller asks for no thinking; the chat lets it think when it
+    needs to, at the effort asked for (effort: sent only to AI_EFFORT_MODELS, and taken off when a request goes to
+    another model)."""
     model = payload.get("model")
-    if (model in AI_THINK_OFF_MODELS or (no_think and model in AI_THINK_OFF_ON_ASK)) and not payload.get("tools") \
+    if model in AI_BETWEEN_TOOLS_MODELS:
+        if no_think and _AI_THINK_KEPT.get(model, 0) <= time.time():
+            payload["thinking"] = {"type": "between_tools"}
+        else:
+            payload.pop("thinking", None)               # adaptive thinking (its default)
+    elif (model in AI_THINK_OFF_MODELS or (no_think and model in AI_THINK_OFF_ON_ASK)) and not payload.get("tools") \
             and _AI_THINK_KEPT.get(model, 0) <= time.time():
         payload["thinking"] = {"type": "disabled"}
     else:
         payload.pop("thinking", None)
+    if effort and model in AI_EFFORT_MODELS:
+        payload["output_config"] = {"effort": effort}
+    else:
+        payload.pop("output_config", None)
     return payload
 
 
@@ -2965,8 +3287,21 @@ def _ai_declined(data):
     return str((details if isinstance(details, dict) else {}).get("category") or "none")[:40]
 
 
+def _sys_text(system):
+    """8.2: a request's instructions as one text (they may be cache blocks)"""
+    if isinstance(system, list):
+        return "".join(str(b.get("text") or "") for b in system if isinstance(b, dict))
+    return str(system or "")
+
+
+def _sys_without(system, part):
+    if isinstance(system, list):
+        return [dict(b, text=str(b.get("text") or "").replace(part, "").strip()) if isinstance(b, dict) else b for b in system]
+    return str(system or "").replace(part, "").strip()
+
+
 def call_claude(system_prompt, user_message=None, max_tokens=600, use_search=False, return_meta=False, model=None, messages=None,
-                timeout=None, feature=None, on_text=None, on_search=None, no_think=False):
+                timeout=None, feature=None, on_text=None, on_search=None, no_think=False, effort=None, cache=None, system_extra=None):
     """messages, when given, is sent to the API exactly as the native
     multi-turn conversation it already is (alternating user/assistant
     turns) — the correct way to give Claude real conversational
@@ -2975,22 +3310,35 @@ def call_claude(system_prompt, user_message=None, max_tokens=600, use_search=Fal
     history handling does elsewhere in this file. Sage (the assistant
     this exists for) is a genuine back-and-forth conversation, so it
     gets the native form; user_message alone still works unchanged for
-    every existing single-shot caller."""
+    every existing single-shot caller.
+
+    8.2: effort: the model's effort (sent to AI_EFFORT_MODELS only). cache: "system" keeps system_prompt (and the house
+    style) in the AI service's prompt cache for 5 minutes, so the next request that begins the same way reads it at a
+    tenth of the price (a twentieth on Claude Sonnet 5.5) — worth it where the same instructions go out several times
+    within minutes; "all" also keeps the conversation so far (the chat). system_extra: what comes after the instructions
+    and changes from one request to the next (the person's notes, the papers): never in the cached part."""
     if not ANTHROPIC_API_KEY:
         logger.error("AI is OFF for everyone: ANTHROPIC_API_KEY isn't set on Render.")
         raise ConversionError(AI_MSG_UNAVAILABLE)
     style = _house_style()                       # 3.15: how the words must read
     if style and style not in (system_prompt or ""):
         system_prompt = (system_prompt or "") + style
+    extra = str(system_extra or "").strip()
     payload = {
         "model": model or ANTHROPIC_MODEL,
         "max_tokens": max_tokens,
-        "system": system_prompt,
+        "system": system_prompt + ("\n\n" + extra if extra else ""),
         "messages": messages if messages is not None else [{"role": "user", "content": user_message}],
     }
+    if cache in ("system", "all"):
+        # 8.2: the instructions in the prompt cache; what changes from one request to the next comes after them
+        payload["system"] = [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}] + \
+                            ([{"type": "text", "text": extra}] if extra else [])
+        if cache == "all":
+            payload["cache_control"] = {"type": "ephemeral"}     # and the conversation so far (the breakpoint moves with it)
     if use_search:
         payload["tools"] = [{"type": "web_search_20260318", "name": "web_search", "max_uses": 5}]
-    _ai_tune(payload, no_think)                  # 5.5: max_tokens is the room for the words (see AI_THINK_OFF_MODELS)
+    _ai_tune(payload, no_think, effort)          # 5.5: max_tokens is the room for the words (see AI_THINK_OFF_MODELS)
     wait = timeout or (140 if use_search else 110)
     began = time.time()
 
@@ -3033,11 +3381,11 @@ def call_claude(system_prompt, user_message=None, max_tokens=600, use_search=Fal
             break
         _log_ai_use(payload["model"], data.get("usage"), feature)
         logger.error(f"AI: the AI service declined a request (category {why}, {payload['model']}) ({feature or '-'})")
-        if attempt < 2 and THINKING_INSTRUCTION in (payload["system"] or ""):
-            payload["system"] = payload["system"].replace(THINKING_INSTRUCTION, "").strip()
+        if attempt < 2 and THINKING_INSTRUCTION in _sys_text(payload["system"]):
+            payload["system"] = _sys_without(payload["system"], THINKING_INSTRUCTION)
         elif attempt < 2 and payload["model"] != ANTHROPIC_MODEL:
             payload["model"] = ANTHROPIC_MODEL
-            _ai_tune(payload, no_think)
+            _ai_tune(payload, no_think, effort)
         else:
             logger.error(f"AI: nothing else to try: the person is asked to say it another way ({feature or '-'})")
             raise ConversionError(AI_MSG_DECLINED)
@@ -3169,6 +3517,7 @@ def search_web_sources(topic, max_results=4):
         )
         return [], f"web search returned HTTP {resp.status_code}: {resp.text[:200]}"
     data = resp.json()
+    _log_ai_use(ANTHROPIC_MODEL, data.get("usage") if isinstance(data, dict) else None, "web-sources")     # 8.2: counted too
     sources, seen = [], set()
     for block in data.get("content", []):
         if block.get("type") != "web_search_tool_result":
@@ -3386,8 +3735,40 @@ def _topic_search(text, max_results=8):
 # Scholar and Europe PMC, searched together. Nothing without a PDF link is kept; DOIs and
 # abstracts come along so each citation can be traced to the paper. Any index that fails is
 # skipped — the others still answer.
-import concurrent.futures as _futures
+import concurrent.futures as _cf
 import math as _math
+
+
+def _with_meter(fn):
+    """8.2: fn, run with the AI meter of the request that is starting it (_AI_METER), so the AI work it does in another
+    thread is counted for that request. Only the meter goes with it: the thread is otherwise as it always was (outside
+    the request)."""
+    m = _AI_METER.get()
+    if m is None:
+        return fn
+
+    def run(*a, **k):
+        token = _AI_METER.set(m)
+        try:
+            return fn(*a, **k)
+        finally:
+            _AI_METER.reset(token)
+    return run
+
+
+class _CtxPool(_cf.ThreadPoolExecutor):
+    """8.2: a thread pool whose work is counted for the request that started it (_with_meter). Everything else is the
+    standard pool."""
+
+    def submit(self, fn, /, *args, **kwargs):
+        return super().submit(_with_meter(fn), *args, **kwargs)
+
+
+_futures = type(_cf)("_futures")                    # concurrent.futures as this file uses it, with the pool above
+for _k in dir(_cf):
+    if not _k.startswith("__"):
+        setattr(_futures, _k, getattr(_cf, _k))
+_futures.ThreadPoolExecutor = _CtxPool
 
 OPENALEX_API_KEY = os.environ.get("OPENALEX_API_KEY", "").strip()
 _PAPER_TIMEOUT = 9
@@ -7595,6 +7976,10 @@ def paystack_config():
         "packs": _packs_told(), "research_full_points": RESEARCH_FULL,
         "trial_points": TRIAL_POINTS, "day_cap": SCHOLAR_DAY_CAP,
         "free_points": FREE_MONTH_POINTS, "free_research": FREE_MONTH_RESEARCH,
+        # 8.2: Free's points are a trial given once (not every month); what each action takes (the app shows it before
+        # anything is asked for); and whether free trials are paused for now
+        "trial_once": True, "prices": POINTS_TOLD, "correct_words": CORRECT_WORDS_PER, "qual_words": QUAL_WORDS_PER_POINT,
+        "free_paused": bool(DATABASE_URL) and _free_ai_paused(),
     })
 
 
@@ -8222,8 +8607,10 @@ def _log_conversion_and_consume(user_row, from_fmt, to_fmt):
 def _refund_sage_message(user_row, source="allowance", points=1, research=False, in_research=False):
     """Gives back what a request spent when it never got a reply: pass points, bought points, Free's points (and,
     for research writing, that month's research writing) or a message of the old monthly allowance; and, on a pass
-    with research points (5.0), the research points it took. Best-effort."""
-    points = max(1, int(points or 1))
+    with research points (5.0), the research points it took. Best-effort. 8.2: a spend that says how many points it took
+    (_log_sage_message_and_consume) gives back exactly those."""
+    points = max(1, int(getattr(source, "points", None) or points or 1))
+    _meter_charge(user_row, -points, source)
     conn = None
     try:
         conn = get_db()
@@ -8234,7 +8621,8 @@ def _refund_sage_message(user_row, source="allowance", points=1, research=False,
             elif source == "pass":
                 cur.execute("UPDATE users SET pass_points = pass_points + %s, day_points_used = GREATEST(day_points_used - %s, 0) WHERE id = %s", (points, points, user_row["id"]))
             elif source == "trial":
-                cur.execute("UPDATE users SET trial_points_used = GREATEST(trial_points_used - %s, 0) WHERE id = %s", (points, user_row["id"]))
+                cur.execute("UPDATE users SET trial_points_used = GREATEST(trial_points_used - %s, 0), "
+                            "trial_once_used = GREATEST(trial_once_used - %s, 0) WHERE id = %s", (points, points, user_row["id"]))
             else:
                 cur.execute("UPDATE users SET sage_messages_used = GREATEST(sage_messages_used - 1, 0) WHERE id = %s", (user_row["id"],))
             # a research writing that never arrived doesn't count against the month's research writings: on Free, and
@@ -8290,10 +8678,10 @@ def _no_points_error(row, points):
     month = PAYSTACK_PLANS["month"]
     offer = f"Scholar Month is GH₵{month[0] // 100:.0f} for {month[2]} points"
     if plan == "free":
-        back = _free_back_words()
         if row.get("trial_blocked"):
             return PointsError(f"This phone’s free points belong to another account. {offer}.")
-        return PointsError(f"You’ve used this month’s {FREE_MONTH_POINTS} free points. They come back on {back}. {offer}.")
+        # 8.2: Free's points are a trial, given once
+        return PointsError(f"You’ve used your {FREE_TRIAL_POINTS} free points. {offer}.")
     return PointsError(f"Your pass has no points left. A new pass adds its points on top: {offer}.")
 
 
@@ -8351,6 +8739,27 @@ def _free_back_words():
 
 
 def _log_sage_message_and_consume(user_row, points=1, research=False, in_research=False):
+    """8.2: spend points for one piece of AI work (_consume_points), and count them for this request (ai_ledger). On Free,
+    the free points wait while AI work nobody paid for has used its room (_free_ai_paused); points bought or earned by
+    inviting friends still work. The result also says how many points were taken, so giving them back returns exactly
+    those (_refund_sage_message)."""
+    points = max(1, int(points or 1))
+    no_trial = False
+    try:
+        no_trial = (effective_plan(_with_promo(user_row)) == "free" and not _is_owner(user_row)
+                    and _free_state(user_row)[0] > 0 and _free_ai_paused())
+    except Exception:
+        no_trial = False
+    got = _consume_points(user_row, points, research=research, in_research=in_research, no_trial=no_trial)
+    charged = got if isinstance(got, _Charged) else _Charged(str(got))
+    charged.points = points
+    if not isinstance(got, _Charged):
+        charged.bonus = 0
+    _meter_charge(user_row, points, charged)
+    return charged
+
+
+def _consume_points(user_row, points=1, research=False, in_research=False, no_trial=False):
     """Spend points for one piece of AI work, under a row lock so two requests at once can't both slip past.
     A pass's points first, then points bought on their own. On Free: the month's free points first, then bought
     points, and research writing at most FREE_MONTH_RESEARCH times a month. Any pass spends at most SCHOLAR_DAY_CAP
@@ -8413,6 +8822,8 @@ def _log_sage_message_and_consume(user_row, points=1, research=False, in_researc
                     charged.bonus = from_bonus
                     return charged
                 trial_left, research_left, _ = _free_state(row)
+                if no_trial:
+                    trial_left = 0          # 8.2: Free's points wait while the free trials' room is used (_free_ai_paused)
                 month = _month_start()
                 same = row.get("free_month") == month
                 # 8.1: Free has no research of its own; research points that never end (a full research bought by
@@ -8425,13 +8836,15 @@ def _log_sage_message_and_consume(user_row, points=1, research=False, in_researc
                     from_bonus = points
                 if trial_left + bought < points:
                     conn.rollback()
+                    if no_trial:
+                        raise _free_paused_error()
                     raise _no_points_error(row, points)
                 from_trial = min(trial_left, points)
                 used = (int(row.get("trial_points_used") or 0) if same else 0) + from_trial
                 research_used = (int(row.get("free_research_used") or 0) if same else 0) + (1 if (research and not from_bonus) else 0)
-                cur.execute("UPDATE users SET trial_points_used = %s, free_research_used = %s, free_month = %s, "
-                            "remy_credits = remy_credits - %s, bonus_research = bonus_research - %s WHERE id = %s",
-                            (used, research_used, month, points - from_trial, from_bonus, row["id"]))
+                cur.execute("UPDATE users SET trial_points_used = %s, trial_once_used = trial_once_used + %s, free_research_used = %s, "
+                            "free_month = %s, remy_credits = remy_credits - %s, bonus_research = bonus_research - %s WHERE id = %s",
+                            (used, from_trial, research_used, month, points - from_trial, from_bonus, row["id"]))
                 conn.commit()
                 charged = _Charged("trial" if from_trial else "credit")
                 charged.bonus = from_bonus
@@ -12431,19 +12844,22 @@ def sage_endpoint():
     mode = str(data.get("mode") or "").strip().lower()
     straight = mode in ("chat", "study")
     system_prompt = SAGE_STRAIGHT_PROMPT if straight else SAGE_SYSTEM_PROMPT
-    if memory_on:
-        notes = get_user_memory(user["id"])
-        if notes:
-            system_prompt += (
-                "\n\nWhat you remember about this person from earlier — use it naturally where it "
-                "genuinely helps; don't recite it back: " + "; ".join(notes))
-        system_prompt += "\n\n" + MEMORY_INSTRUCTION
     # 5.1: the person chose to study with RamzAI (the app sends mode "study"): it teaches, a step at a time
     if mode == "study":
         system_prompt += "\n\n" + STUDY_MODE_INSTRUCTION
     # 5.2 (the owner: "make the chat Ai very straightforward"): in Chat the answer itself comes first, and little else
     if mode == "chat":
         system_prompt += "\n\n" + CHAT_VERY_STRAIGHT
+    # 8.2: what changes from one person (or message) to the next comes after the instructions, which are the same for
+    # everyone in a mode and so are read from the AI service's prompt cache (call_claude's cache, system_extra)
+    system_extra = ""
+    if memory_on:
+        notes = get_user_memory(user["id"])
+        if notes:
+            system_extra += (
+                "\n\nWhat you remember about this person from earlier — use it naturally where it "
+                "genuinely helps; don't recite it back: " + "; ".join(notes))
+        system_extra += "\n\n" + MEMORY_INSTRUCTION
     # 5.0.2: RamzAI is no longer asked to write out its thinking before the answer ("How I worked it out"): since
     # November 2026 the AI service declines every request that asks its strong model for that, with an empty answer.
     # Evidence first (3.0): a question about a topic gets real open papers to ground the answer.
@@ -12458,22 +12874,13 @@ def sage_endpoint():
             logger.warning(f"Ramz's paper search failed: {_why(e)}")
             papers = []
     if papers:
-        system_prompt += "\n\n" + _remy_papers_block(papers)
+        system_extra += "\n\n" + _remy_papers_block(papers)
 
     def answer(on_text=None, on_search=None, on_step=None):
         """Ramz's answer: (what the app is sent, the HTTP status). With on_text the words are passed on while they
         are written (5.2); on_step says what is being done to an answer that is shown only when it is finished."""
         try:
-            meta = call_claude(
-                system_prompt=system_prompt,
-                messages=turns,
-                max_tokens=4000,
-                use_search=True,
-                model=ANTHROPIC_MODEL_STRONG,
-                return_meta=True,
-                feature="remy",
-                **({"on_text": on_text, "on_search": on_search} if on_text else {}),
-            )
+            meta = _chat_call(system_prompt, system_extra, turns, on_text, on_search)
             marked, pages = _c34_marked_text(meta.get("content"))
             result = marked if marked.strip() else meta["text"]
             if not (result or "").strip():
@@ -12527,6 +12934,76 @@ def sage_endpoint():
         return _sage_as_written(answer, show_words=not live_q)
     body, status = answer()
     return jsonify(body), status
+
+
+# 8.2: the chat's model (ANTHROPIC_MODEL_CHAT), unless the AI service refused a request on it: then Opus 5, as before
+# 8.2, for CHAT_FALLBACK_HOURS (and the log says so). _chat_check tries it once when the server starts.
+CHAT_FALLBACK_HOURS = 6
+_CHAT_STATE = {"off_until": 0.0, "why": ""}
+
+
+def _chat_model():
+    return ANTHROPIC_MODEL_STRONG if _CHAT_STATE["off_until"] > time.time() else ANTHROPIC_MODEL_CHAT
+
+
+def _chat_model_off(why):
+    _CHAT_STATE.update(off_until=time.time() + CHAT_FALLBACK_HOURS * 3600, why=str(why)[:200])
+    logger.error(f"Ramz's chat: the AI service refused a request on {ANTHROPIC_MODEL_CHAT} ({why}); the chat uses "
+                 f"{ANTHROPIC_MODEL_STRONG} for {CHAT_FALLBACK_HOURS} hours. Check the chat's request against the AI service's "
+                 f"page for that model.")
+
+
+def _chat_call(system_prompt, system_extra, turns, on_text=None, on_search=None):
+    """One answer of Ramz's chat (call_claude's meta): the chat's model, its effort, the prompt cache (the instructions,
+    the tools and the conversation so far). A request the AI service refuses as badly made (400) on that model goes once
+    more on Opus 5, the way 8.1 asked, so the chat never stops over a setting."""
+    stream = {"on_text": on_text, "on_search": on_search} if on_text else {}
+    model = _chat_model()
+    new = model == ANTHROPIC_MODEL_CHAT
+    try:
+        return call_claude(system_prompt=system_prompt, system_extra=system_extra, messages=turns,
+                           max_tokens=CHAT_MAX_TOKENS if new else 4000, use_search=True, model=model, return_meta=True,
+                           feature="remy", cache="all", effort=CHAT_EFFORT if new else None, **stream)
+    except _AiBadRequest as e:
+        if not new:
+            raise
+        _chat_model_off(_why(e))
+        return call_claude(system_prompt=system_prompt, system_extra=system_extra, messages=turns, max_tokens=4000, use_search=True,
+                           model=ANTHROPIC_MODEL_STRONG, return_meta=True, feature="remy", cache="all", **stream)
+
+
+def _chat_check():
+    """8.2: once for each version of the server (app_flags), a tiny question in the chat's own shape (its model, tools,
+    effort and cache), so a setting the AI service refuses is found at the start and not by a student. On a refusal the
+    chat stays on Opus 5 (_chat_model_off) and the owner is told."""
+    if not (ANTHROPIC_API_KEY and DATABASE_URL):
+        return
+    flag = "chat-check-" + SERVER_VERSION
+    try:
+        conn = get_db()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO app_flags (name, until) VALUES (%s, now()) ON CONFLICT (name) DO NOTHING RETURNING name", (flag,))
+                first = cur.fetchone()
+        finally:
+            conn.close()
+        if not first:
+            return
+        call_claude(system_prompt="You are a check of the connection. Reply with the one word OK.", messages=[{"role": "user", "content": "Reply with OK."}],
+                    max_tokens=300, use_search=True, model=ANTHROPIC_MODEL_CHAT, feature="chat-check", cache="all", effort=CHAT_EFFORT, timeout=60)
+        logger.info(f"Ramz's chat: {ANTHROPIC_MODEL_CHAT} answered the start-up check; the chat runs on it")
+    except _AiBadRequest as e:
+        _chat_model_off(_why(e))
+        to = _owner_report_to()
+        if to and _email_ready():
+            try:
+                send_email(to, "Academic-Home: Ramz's chat stayed on Opus 5",
+                           f"The AI service refused the chat's request on {ANTHROPIC_MODEL_CHAT} when the server started, so the "
+                           f"chat uses {ANTHROPIC_MODEL_STRONG} (as before 8.2). Nothing else changed. Ask Claude to look at it.")
+            except Exception:
+                pass
+    except Exception as e:
+        logger.warning(f"Ramz's chat: the start-up check didn't run ({_why(e)}); the chat goes on and changes model by itself if needed")
 
 
 _SAGE_HOLD = re.compile(r"\[[^\]\n]{0,24}$")
@@ -12626,7 +13103,8 @@ def _sage_as_written(answer, show_words=True):
                 lines.put({"error": str((body or {}).get("error") or AI_MSG_FAILED), "status": status})
             lines.put(None)
 
-    _threading.Thread(target=work, name="ramzai-answer", daemon=True).start()
+    # 8.2: in this request's context too, so the answer's AI work is counted for it (_AI_METER)
+    _threading.Thread(target=_with_meter(work), name="ramzai-answer", daemon=True).start()
 
     def run():
         while True:
@@ -13104,15 +13582,22 @@ def study_notes_endpoint():
     name, how = NOTES_KINDS[kind]
     system = NOTES_COMMON + how + (("\n\nTHE STUDENT'S REQUIREMENTS — follow them where they don't conflict with the rules above:\n<<<\n"
                                     + reqs + "\n>>>") if reqs else "")
+    # 8.2: study notes take a point, like a summary (they were free, and every one is real AI work that is paid for)
+    try:
+        charged = _log_sage_message_and_consume(request.current_user, POINTS_NOTES)
+    except ConversionError as e:
+        return _points_reply(e)
     try:
         md = call_claude(system_prompt=system, user_message="Material:\n\n" + text, max_tokens=3500, feature="notes")
     except ConversionError as e:
-        return jsonify({"error": str(e)}), 502
+        _refund_sage_message(request.current_user, charged, POINTS_NOTES)
+        return jsonify({"error": str(e) + AI_MSG_NOT_COUNTED}), 502
     md = str(md or "").strip()
     if md.startswith("```"):
         md = md.strip("`").split("\n", 1)[-1].strip()
     if not md:
-        return jsonify({"error": "The notes came back empty. Try again."}), 502
+        _refund_sage_message(request.current_user, charged, POINTS_NOTES)
+        return jsonify({"error": "The notes came back empty. Try again." + AI_MSG_NOT_COUNTED}), 502
     # 6.6: every point checked against the person's own file; what the file doesn't say goes
     rep = None
     if not _g66.is_topic_only(text):
@@ -13122,6 +13607,7 @@ def study_notes_endpoint():
             if rep["bad"]:
                 md = _g66.notes_without(md, [pts[i][0] for i in rep["bad"]], kind)
             if rep["out"] >= len(pts):
+                _refund_sage_message(request.current_user, charged, POINTS_NOTES)
                 return jsonify({"error": MAT_NOTHING}), 502
     return jsonify({"kind": kind, "name": name, "title": _notes_title(md, name), "notes": md[:30000],
                     **({"checked": _mat_public(rep), "check_note": _mat_say(rep)} if rep else {})})
@@ -15774,6 +16260,19 @@ def _free_plan_split(text):
     return before.strip(), rest[:16]
 
 
+def _write_points(results_spec):
+    """8.2: a part of a research writing takes POINTS_WRITE; a qualitative chapter four 1 point more for each
+    QUAL_WORDS_PER_POINT words the participants said or wrote (begun), since all of them are read at once to find the
+    themes (qual75.clean counts each participant's words)."""
+    try:
+        if results_spec and results_spec.get("kind") == "qual" and results_spec.get("part") == "ch4":
+            words = sum(int(p.get("words") or 0) for p in (results_spec.get("people") or []))
+            return POINTS_WRITE + -(-words // QUAL_WORDS_PER_POINT)
+    except Exception as e:
+        logger.warning(f"The points of a qualitative chapter couldn't be worked out ({_why(e)}); the usual points are taken")
+    return POINTS_WRITE
+
+
 @app.route("/api/write", methods=["POST", "OPTIONS"])
 @limiter.limit(AI_LIMIT, key_func=_account_or_ip_key)
 @auth_required
@@ -15850,7 +16349,7 @@ def write_endpoint():
         if results_spec is not None and results_spec["part"] != "ch4":
             return _free_rest_reply("The rest of these results")
     try:
-        charged_from = _log_sage_message_and_consume(request.current_user, POINTS_WRITE, research=True)
+        charged_from = _log_sage_message_and_consume(request.current_user, _write_points(results_spec), research=True)
     except ConversionError as e:
         return _points_reply(e)
     outline = parse_outline(topic)
@@ -20232,6 +20731,10 @@ def remy_plan():
     # the exchange so far, then the new message, flattened so the planner sees it in one go
     convo = "".join(("Person: " if t["role"] == "user" else "Ramz asked: ") + t["content"] + "\n" for t in turns)
     user_msg = context + (("Earlier in this exchange:\n" + convo) if convo else "") + "Person now says: " + text
+    # 8.2: on Free with no points left (or while free trials are paused), Ramz doesn't ask the AI which tool to use: the
+    # message goes to the chat, which says how to get points (the tools themselves stay free in their own tabs)
+    if _free_helper_gate(request.current_user) is not None:
+        return jsonify({"do": "chat"})
     try:
         raw = call_claude(REMY_PLAN_SYSTEM, user_msg, max_tokens=500, timeout=40, feature="plan")
     except ConversionError as e:
@@ -20754,6 +21257,9 @@ def slides_assist_endpoint():
     action = str(data.get("action") or "")
     if action not in _ASSIST_ACTIONS:
         return jsonify({"error": "Unknown request for Ramz."}), 400
+    gate = _free_helper_gate(request.current_user)      # 8.2: free help, but on Free only while there are points
+    if gate is not None:
+        return gate
     slide = data.get("slide") if isinstance(data.get("slide"), dict) else {}
     title = str(slide.get("title") or "").strip()[:200]
     points = []
@@ -23099,14 +23605,61 @@ def _once_tidy():
 
 
 def _once_tidy_loop():
-    """Every 5 minutes, so nothing is kept an hour."""
+    """Every 5 minutes, so nothing is kept an hour. 8.2: and the owner's monthly report on money and AI."""
     time.sleep(45)
     while True:
         try:
             _once_tidy()
         except Exception as e:
             logger.warning(f"once: tidy-up failed: {_why(e)}")
+        try:
+            _money_report_tick()
+        except Exception as e:
+            logger.warning(f"The monthly money report failed: {_why(e)}")
         time.sleep(300)
+
+
+def _money_report_tick(now=None, send=None):
+    """8.2: on the 1st of each month (from 07:00 Ghana time), last month's numbers go to the owner once (one server worker
+    sends it: app_flags). The ledger keeps 400 days. Returns the report's words when it was made now."""
+    now = now or datetime.now(timezone.utc)
+    if now.hour < 7 and now.day == 1:
+        return None
+    y, mo = (now.year - 1, 12) if now.month == 1 else (now.year, now.month - 1)
+    flag = f"money-report-{y}-{mo:02d}"
+    conn = get_db()
+    try:
+        conn.autocommit = False
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM ai_ledger WHERE at < now() - interval '400 days'")
+            cur.execute("SELECT MIN(at) AS first FROM ai_ledger")
+            first = (cur.fetchone() or {}).get("first")
+            if first is None or first >= _m82.month_bounds(y, mo)[1]:
+                conn.commit()
+                return None                         # nothing was counted in that month (the ledger began after it)
+            cur.execute("INSERT INTO app_flags (name, until) VALUES (%s, now()) ON CONFLICT (name) DO NOTHING RETURNING name", (flag,))
+            if not cur.fetchone():
+                conn.commit()
+                return None                         # already sent
+            num = _m82.month_numbers(cur, y, mo, CEDIS_PER_USD)
+            room = _m82.room(cur, FREE_AI_START_USD)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    subject, body = _m82.report_text(num, room, room <= 0, CEDIS_PER_USD)
+    logger.info(f"Monthly money report for {y}-{mo:02d}: money in ${num['sales_usd']:.2f}, AI ${num['cost']:.2f}")
+    to = _owner_report_to()
+    if send is None:
+        send = send_email if _email_ready() else None
+    if to and send:
+        try:
+            send(to, subject, body)
+        except Exception as e:
+            logger.warning(f"The monthly money report couldn't be emailed: {_why(e)}")
+    return body
 
 
 # ======================= 6.6, round 5: Check my citations =======================
@@ -23510,7 +24063,7 @@ def cite_check_endpoint():
     if gate:
         return gate
     try:
-        charged = _log_sage_message_and_consume(user, POINTS_ASK_RESEARCH, research=True)
+        charged = _log_sage_message_and_consume(user, POINTS_CITE_CHECK, research=True)
     except ConversionError as e:
         return _points_reply(e)
     try:
@@ -23754,7 +24307,7 @@ def cite_check_endpoint():
                                                          "still be in the paper itself, so check it there."})
     except Exception as e:
         logger.warning(f"Check my citations failed: {_why(e)}")
-        _refund_sage_message(user, charged, POINTS_ASK_RESEARCH, research=True)
+        _refund_sage_message(user, charged, POINTS_CITE_CHECK, research=True)
         return jsonify({"error": "Ramz couldn’t finish checking your citations. Please try again. This didn’t use any points."}), 502
 
 
@@ -23801,6 +24354,8 @@ def _fin_tense(sentences, deadline, strong, house):
     """[new wording or None] for each sentence: put by the writer, taken only where nothing but verbs changed"""
     out = [None] * len(sentences)
     batches = [list(range(i, min(i + FINISH_BATCH, len(sentences)))) for i in range(0, len(sentences), FINISH_BATCH)]
+    # 8.2: the same instructions go with every batch: kept in the prompt cache when there are more batches than run at once
+    cache = "system" if len(batches) > 4 else None
 
     def one(idx):
         b = [sentences[i] for i in idx]
@@ -23811,7 +24366,7 @@ def _fin_tense(sentences, deadline, strong, house):
             try:
                 raw = call_claude(system_prompt=_fin75.TENSE_SYSTEM + house, user_message=_fin75.tense_user(b), max_tokens=min(7000, 110 * len(b) + 600),
                                   use_search=False, timeout=min(70, max(10, room - 4)), feature="finish-tense",
-                                  model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong)
+                                  model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong, cache=cache)
             except Exception as e:
                 logger.warning(f"Finish my research: a batch of sentences didn't come ({_why(e)})")
                 continue
@@ -23871,7 +24426,7 @@ def research_finish_endpoint():
     if gate:
         return gate
     try:
-        charged = _log_sage_message_and_consume(user, POINTS_ASK_RESEARCH, research=True)
+        charged = _log_sage_message_and_consume(user, POINTS_FINISH, research=True)
     except ConversionError as e:
         return _points_reply(e)
     try:
@@ -23943,7 +24498,7 @@ def research_finish_endpoint():
                         "title": plan.get("title") or str(res.get("title") or "")[:300]})
     except Exception as e:
         logger.warning(f"Finish my research failed: {_why(e)}")
-        _refund_sage_message(user, charged, POINTS_ASK_RESEARCH, research=True)
+        _refund_sage_message(user, charged, POINTS_FINISH, research=True)
         return jsonify({"error": "Ramz couldn’t put your final report together just now. Please try again. This didn’t use any points."}), 502
 
 
@@ -23958,7 +24513,19 @@ def research_finish_endpoint():
 # margin of the file or only in the app, which corrections, and the spelling (theirs, British or American). An app from
 # before 7.8 asks nothing and gets 7.7's way (tracked, in the margin, every correction, the writer's spelling); in the
 # margin there is only what is to be checked, never a note about the app.
-POINTS_CORRECT = 2
+POINTS_CORRECT = 3               # 8.2: for each CORRECT_WORDS_PER words of the work's writing (_correct_points; was 2 for any length)
+# 8.2: what each action takes, told to the app (/api/paystack/config "prices") so it says it before anything is asked for
+POINTS_TOLD = {"answer": POINTS_REMY, "summary": POINTS_REMY, "quiz": POINTS_REMY, "notes": POINTS_NOTES, "word": POINTS_REMY,
+               "meeting": POINTS_REMY, "deck": POINTS_DECK, "defence": POINTS_DECK, "research_question": POINTS_ASK_RESEARCH,
+               "research_part": POINTS_WRITE, "statements": POINTS_RESEARCH, "plan": POINTS_REMY, "cite_check": POINTS_CITE_CHECK,
+               "finish": POINTS_FINISH, "correct": POINTS_CORRECT, "qual_four": POINTS_WRITE}
+
+
+def _correct_points(words):
+    """8.2: Correct my work: POINTS_CORRECT for each CORRECT_WORDS_PER words (begun) of the work's writing."""
+    return POINTS_CORRECT * max(1, -(-int(words or 0) // CORRECT_WORDS_PER))
+
+
 CORRECT_SECONDS = 170
 CORRECT_BATCH = 14
 CORRECT_MAX_BYTES = 12 * 1024 * 1024
@@ -24042,6 +24609,8 @@ def _cw_language(items, deadline, strong, house, system=None):
     """{paragraph index: [(from, to, why)]} from the writer, for [(index, text)]"""
     batches = [items[i:i + CORRECT_BATCH] for i in range(0, len(items), CORRECT_BATCH)]
     got, missed = {}, 0
+    # 8.2: the same instructions go with every batch: kept in the prompt cache when there are more batches than run at once
+    cache = "system" if len(batches) > 4 else None
 
     def one(batch):
         room = deadline - time.time()
@@ -24050,7 +24619,8 @@ def _cw_language(items, deadline, strong, house, system=None):
         msg = "\n\n".join(f"[{k + 1}] {t}" for k, (_i, t) in enumerate(batch))
         try:
             raw = call_claude(system_prompt=(system or CORRECT_SYSTEM) + house, user_message=msg, max_tokens=min(6000, 160 * len(batch) + 700), use_search=False,
-                              timeout=min(80, max(10, room - 5)), feature="correct-language", model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong)
+                              timeout=min(80, max(10, room - 5)), feature="correct-language", model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong,
+                              cache=cache)
         except Exception as e:
             logger.warning(f"Correct my work: a batch didn't come ({_why(e)})")
             return batch, None
@@ -24121,7 +24691,8 @@ def research_correct_endpoint():
         if gate:
             return gate
         try:
-            charged = _log_sage_message_and_consume(user, POINTS_CORRECT, research=True)
+            # 8.2: by the length of the work's writing (the cost of correcting it grows with it)
+            charged = _log_sage_message_and_consume(user, _correct_points(sum(len(x["text"].split()) for x in body)), research=True)
         except ConversionError as e:
             return _points_reply(e)
         strong, house = _special(user), _house_style()
@@ -24228,6 +24799,15 @@ def research_correct_endpoint():
 
 if "fake" not in os.environ.get("DATABASE_URL", "fake"):
     _threading.Thread(target=_once_tidy_loop, daemon=True, name="once-tidy").start()
+
+
+def _chat_check_later():
+    time.sleep(40)
+    _chat_check()
+
+
+if "fake" not in os.environ.get("DATABASE_URL", "fake") and os.environ.get("CHAT_CHECK", "on") != "off":
+    _threading.Thread(target=_chat_check_later, daemon=True, name="chat-check").start()
 
 
 init_db()
