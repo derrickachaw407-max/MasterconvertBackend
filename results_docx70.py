@@ -1,6 +1,6 @@
 """Academic-Home 7.0: the Word file of a research project's results and discussion (chapters four and five).
 
-The owner, 28 Nov 2026: "Make it like the attached omega 3 fatty acids document unless users have and want it their own
+The owner, 28 Nov 2026: "Make it like the attached document unless users have and want it their own
 way." His document: Times New Roman 12, double spacing, justified; a contents page and a list of tables; in chapter four,
 for each section, the paragraph that reads the table, the table's title over it ("Table 4.1: … (n=120)"), the table
 (Characteristic | Frequency (n) | Percentage (%), each question's name in bold capitals, a Total row), the line that

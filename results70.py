@@ -1,7 +1,7 @@
 """Academic-Home 7.0: writing a research project's results, discussion, conclusion and recommendations.
 
 The owner, 28 Nov 2026: "Add data analysis and results writing and also discussion to the research tools. Make it like the
-attached omega 3 fatty acids document unless users have and want it their own way."
+attached document unless users have and want it their own way."
 
 THE RULE THIS MODULE KEEPS: a figure of the person's results is never written by the writer. Every figure is counted by
 code (analysis70) and has a token ("[[a1]]"; "[[2:a1]]" when several tables are in play). The writer puts the token where

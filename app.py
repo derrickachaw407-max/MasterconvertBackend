@@ -382,7 +382,22 @@ ANTHROPIC_MODEL_STRONG = "claude-opus-5"
 # 512 tokens. If the AI service refuses the chat's request on it (400), the chat goes back to Opus 5 by itself
 # (_chat_model) and the log says so; the server also tries it once when it starts (_chat_check).
 ANTHROPIC_MODEL_CHAT = "claude-sonnet-5-5"
-SERVER_VERSION = "8.4"          # 8.2: the server's own version (the chat's start-up check runs once for each)
+# 8.5 (the owner, 13 Dec 2026 09:11: "Opus 5.5 for research writing. I say yes"): the research writing that ran on Claude
+# Opus 5 (Half year and Year: the parts of a research writing, chapter four and five, the guide, Finish my research, the
+# language of Correct my work) runs on Claude Opus 5.5. Read on the AI service's page first (13 Dec 2026, "What's new in
+# Claude Opus 5.5"): $4 / $20 a million tokens (Opus 5: $5 / $25), a cache read $0.20 (a twentieth of the input price);
+# thinking can't be disabled on it: "thinking": {"type": "disabled"} or a budget is REFUSED (400), adaptive thinking is
+# always on, billed as output and counted in max_tokens, and output_config.effort sets how much it thinks (default
+# medium; the page: "lower it where you previously disabled thinking": research writing asks for RESEARCH_EFFORT and
+# gets RESEARCH_THINK_ROOM more room); forced tool use is refused (none is sent); a declined request still comes back
+# as stop_reason "refusal". A request it refuses as badly made (400) goes once more on Opus 5, as before 8.5: when that
+# works, research writing stays on Opus 5 for RESEARCH_FALLBACK_HOURS and the log says so; a declined one goes to Opus 5
+# too. _research_check tries it once when the server starts. The chat's own fallback stays Opus 5.
+ANTHROPIC_MODEL_RESEARCH = "claude-opus-5-5"
+RESEARCH_EFFORT = "low"
+RESEARCH_THINK_ROOM = 3000
+RESEARCH_FALLBACK_HOURS = 6
+SERVER_VERSION = "8.5"          # 8.2: the server's own version (the chat's start-up check runs once for each)
 CHAT_EFFORT = "medium"
 CHAT_MAX_TOKENS = 6000          # its thinking and its words together (Opus 5 had 4000 for the words alone)
 
@@ -3194,17 +3209,27 @@ AI_THINK_OFF_ON_ASK = ("claude-opus-5",)
 # 8.2: Claude Sonnet 5.5 refuses "disabled" (400); its lowest thinking setting is "between_tools", accepted at effort low,
 # medium and high. And output_config.effort is sent only to the models listed here (the chat's).
 AI_BETWEEN_TOOLS_MODELS = ("claude-sonnet-5-5",)
-AI_EFFORT_MODELS = ("claude-sonnet-5-5",)
+AI_EFFORT_MODELS = ("claude-sonnet-5-5", "claude-opus-5-5")
+# 8.5: models whose thinking is always on (adaptive): no "thinking" part is ever sent to them, their caller's "no thinking"
+# becomes the lowest effort research writing uses, and they get RESEARCH_THINK_ROOM more room for it.
+AI_ADAPTIVE_ONLY_MODELS = ("claude-opus-5-5",)
 
 
-def _ai_tune(payload, no_think=False, effort=None):
+def _ai_tune(payload, no_think=False, effort=None, room=None):
     """5.5: says, in a request, that the model answers without thinking first, where that is right: a plain request (no
     tools) to a model that accepts it. Anything else is sent without that part, as before. 8.2: Claude Sonnet 5.5 is told
     "between_tools" instead (it refuses "disabled") when its caller asks for no thinking; the chat lets it think when it
     needs to, at the effort asked for (effort: sent only to AI_EFFORT_MODELS, and taken off when a request goes to
-    another model)."""
+    another model). 8.5: Claude Opus 5.5 always thinks (AI_ADAPTIVE_ONLY_MODELS): no "thinking" part, the effort asked
+    for or RESEARCH_EFFORT, and room (the caller's max_tokens, for the words) plus RESEARCH_THINK_ROOM; another model
+    gets the caller's room again."""
     model = payload.get("model")
-    if model in AI_BETWEEN_TOOLS_MODELS:
+    if room is not None:
+        payload["max_tokens"] = room + (RESEARCH_THINK_ROOM if model in AI_ADAPTIVE_ONLY_MODELS else 0)
+    if model in AI_ADAPTIVE_ONLY_MODELS:
+        payload.pop("thinking", None)                   # adaptive thinking, always on ("disabled" is refused)
+        effort = effort or RESEARCH_EFFORT
+    elif model in AI_BETWEEN_TOOLS_MODELS:
         if no_think and _AI_THINK_KEPT.get(model, 0) <= time.time():
             payload["thinking"] = {"type": "between_tools"}
         else:
@@ -3429,7 +3454,7 @@ def call_claude(system_prompt, user_message=None, max_tokens=600, use_search=Fal
             payload["cache_control"] = {"type": "ephemeral"}     # and the conversation so far (the breakpoint moves with it)
     if use_search:
         payload["tools"] = [{"type": "web_search_20260318", "name": "web_search", "max_uses": 5}]
-    _ai_tune(payload, no_think, effort)          # 5.5: max_tokens is the room for the words (see AI_THINK_OFF_MODELS)
+    _ai_tune(payload, no_think, effort, max_tokens)   # 5.5: max_tokens is the room for the words (see AI_THINK_OFF_MODELS)
     wait = timeout or (140 if use_search else 110)
     began = time.time()
 
@@ -3451,7 +3476,15 @@ def call_claude(system_prompt, user_message=None, max_tokens=600, use_search=Fal
         limit = limit or wait
         try:
             return once(stream, limit)
-        except _AiBadRequest:
+        except _AiBadRequest as e:
+            if payload["model"] == ANTHROPIC_MODEL_RESEARCH:
+                # 8.5: research writing's request refused as badly made on Opus 5.5: once more on Opus 5, as before 8.5.
+                # When that works, the model was the reason and research writing stays on Opus 5 for a while.
+                payload["model"] = ANTHROPIC_MODEL_STRONG
+                _ai_tune(payload, no_think, effort, max_tokens)
+                answer = once(False, limit)
+                _research_model_off(_why(e))
+                return answer
             if "thinking" not in payload:
                 raise
             payload.pop("thinking")
@@ -3475,8 +3508,9 @@ def call_claude(system_prompt, user_message=None, max_tokens=600, use_search=Fal
         if attempt < 2 and THINKING_INSTRUCTION in _sys_text(payload["system"]):
             payload["system"] = _sys_without(payload["system"], THINKING_INSTRUCTION)
         elif attempt < 2 and payload["model"] != ANTHROPIC_MODEL:
-            payload["model"] = ANTHROPIC_MODEL
-            _ai_tune(payload, no_think, effort)
+            # 8.5: research writing declined on Opus 5.5 goes to Opus 5 first (as before 8.5), then to the usual model
+            payload["model"] = ANTHROPIC_MODEL_STRONG if payload["model"] == ANTHROPIC_MODEL_RESEARCH else ANTHROPIC_MODEL
+            _ai_tune(payload, no_think, effort, max_tokens)
         else:
             logger.error(f"AI: nothing else to try: the person is asked to say it another way ({feature or '-'})")
             raise ConversionError(AI_MSG_DECLINED)
@@ -13080,6 +13114,58 @@ def _chat_call(system_prompt, system_extra, turns, on_text=None, on_search=None)
                            model=ANTHROPIC_MODEL_STRONG, return_meta=True, feature="remy", cache="all", **stream)
 
 
+# 8.5: research writing's model (ANTHROPIC_MODEL_RESEARCH), unless the AI service refused a request on it: then Opus 5,
+# as before 8.5, for RESEARCH_FALLBACK_HOURS (and the log says so). _research_check tries it once when the server starts.
+_RESEARCH_STATE = {"off_until": 0.0, "why": ""}
+
+
+def _research_model():
+    return ANTHROPIC_MODEL_STRONG if _RESEARCH_STATE["off_until"] > time.time() else ANTHROPIC_MODEL_RESEARCH
+
+
+def _research_model_off(why):
+    _RESEARCH_STATE.update(off_until=time.time() + RESEARCH_FALLBACK_HOURS * 3600, why=str(why)[:200])
+    logger.error(f"Research writing: the AI service refused a request on {ANTHROPIC_MODEL_RESEARCH} ({why}); research writing uses "
+                 f"{ANTHROPIC_MODEL_STRONG} for {RESEARCH_FALLBACK_HOURS} hours. Check the request against the AI service's page for "
+                 f"that model.")
+
+
+def _research_check():
+    """8.5: once for each version of the server (app_flags), a tiny request in research writing's own shape (its model,
+    no thinking asked for, so the lowest effort and the room for its thinking), so a setting the AI service refuses is
+    found at the start and not by a student. On a refusal research writing stays on Opus 5 and the owner is told."""
+    if not (ANTHROPIC_API_KEY and DATABASE_URL):
+        return
+    flag = "research-check-" + SERVER_VERSION
+    try:
+        conn = get_db()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO app_flags (name, until) VALUES (%s, now()) ON CONFLICT (name) DO NOTHING RETURNING name", (flag,))
+                first = cur.fetchone()
+        finally:
+            conn.close()
+        if not first:
+            return
+        model = _research_model()
+        call_claude(system_prompt="You are a check of the connection. Reply with the one word OK.", user_message="Reply with OK.",
+                    max_tokens=50, model=model, no_think=True, feature="research-check", timeout=60)
+        if _research_model() == ANTHROPIC_MODEL_RESEARCH:
+            logger.info(f"Research writing: {ANTHROPIC_MODEL_RESEARCH} answered the start-up check; research writing runs on it")
+            return
+    except Exception as e:
+        logger.warning(f"Research writing: the start-up check didn't run ({_why(e)}); research writing goes on and changes model by itself if needed")
+        return
+    to = _owner_report_to()
+    if to and _email_ready():
+        try:
+            send_email(to, "Academic-Home: research writing stayed on Opus 5",
+                       f"The AI service refused research writing's request on {ANTHROPIC_MODEL_RESEARCH} when the server started, so "
+                       f"research writing uses {ANTHROPIC_MODEL_STRONG} (as before 8.5). Nothing else changed. Ask Claude to look at it.")
+        except Exception:
+            pass
+
+
 def _chat_check():
     """8.2: once for each version of the server (app_flags), a tiny question in the chat's own shape (its model, tools,
     effort and cache), so a setting the AI service refuses is found at the start and not by a student. On a refusal the
@@ -15320,7 +15406,7 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
 
     def ask(system, user, max_tokens, feature, timeout=100):
         return _write_more(str(call_claude(system_prompt=system + house, user_message=user, max_tokens=max_tokens, use_search=False,
-                                           timeout=timeout, feature=feature, model=ANTHROPIC_MODEL_STRONG if strong else None,
+                                           timeout=timeout, feature=feature, model=_research_model() if strong else None,
                                            no_think=strong) or "").strip())[0]
 
     def plan_part(raw, system, wanted, feature, extra_text=""):
@@ -15680,7 +15766,7 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
 
 
 # ---------- 7.0 a research project's results and discussion (the owner, 28 Nov 2026: "Add data analysis and results writing
-# and also discussion to the research tools. Make it like the attached omega 3 fatty acids document unless users have and
+# and also discussion to the research tools. Make it like the attached document unless users have and
 # want it their own way.") ----------
 # One request writes one part: Chapter Four (for the respondents and for each objective a paragraph that reads its table,
 # the table, the figure), then Chapter Five (the discussion of each objective beside cited studies, the conclusion, the
@@ -15727,7 +15813,7 @@ def _res_written(make_prompt, tables, feature, strong, house, deadline, counts=F
         try:
             raw = str(call_claude(system_prompt=system + house, user_message=user if not why else user + "\n\n" + _res70.again_ask(why),
                                   max_tokens=700, use_search=False, timeout=min(50, max(10, room - 4)), feature=feature,
-                                  model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong) or "").strip()
+                                  model=_research_model() if strong else None, no_think=strong) or "").strip()
         except Exception as e:
             logger.warning(f"Results: {feature} didn't come ({_why(e)})")
             return None
@@ -15750,7 +15836,7 @@ def _q75_sub(theme, sub, n_total, title, strong, house, deadline, source="interv
         try:
             raw = str(call_claude(system_prompt=system + house, user_message=user if not why else user + "\n\nYOUR LAST ANSWER WAS NOT TAKEN: "
                                   + "; ".join(why) + ". Write it again, keeping every rule.", max_tokens=600, use_search=False,
-                                  timeout=min(45, max(10, room - 4)), feature="qual-sub", model=ANTHROPIC_MODEL_STRONG if strong else None,
+                                  timeout=min(45, max(10, room - 4)), feature="qual-sub", model=_research_model() if strong else None,
                                   no_think=strong) or "").strip()
         except Exception as e:
             logger.warning(f"Results (qualitative): a sub-theme's paragraph didn't come ({_why(e)})")
@@ -15774,7 +15860,7 @@ def _q75_themes(plan, people, strong, house, deadline, source="interviews"):
             break
         try:
             raw = str(call_claude(system_prompt=system + house, user_message=user + extra, max_tokens=7000, use_search=False,
-                                  timeout=min(110, max(20, room - 8)), feature="qual-themes", model=ANTHROPIC_MODEL_STRONG if strong else None,
+                                  timeout=min(110, max(20, room - 8)), feature="qual-themes", model=_research_model() if strong else None,
                                   no_think=strong) or "")
         except Exception as e:
             logger.warning(f"Results (qualitative): the themes didn't come ({_why(e)})")
@@ -15933,7 +16019,7 @@ def _qual_write(data, spec, style, cite_plan, CS, find_raw, note, started, free_
         try:
             raw = _write_more(str(call_claude(system_prompt=system + house, user_message="Write the parts.", max_tokens=3600, use_search=False,
                                               timeout=max(20, min(95, started + 120 - time.time())), feature="qual-discussion",
-                                              model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong) or "").strip())[0]
+                                              model=_research_model() if strong else None, no_think=strong) or "").strip())[0]
         except Exception as e:
             logger.warning(f"Results (qualitative): the discussion's cited sentences didn't come ({_why(e)})")
             raw = ""
@@ -15970,7 +16056,7 @@ def _qual_write(data, spec, style, cite_plan, CS, find_raw, note, started, free_
     try:
         recs_raw = str(call_claude(system_prompt=rsys + house, user_message="THE FINDINGS\n" + "\n".join("- " + sec["find"] for sec in obj_secs),
                                    max_tokens=900, use_search=False, timeout=max(15, min(60, deadline - time.time())), feature="qual-recs",
-                                   model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong) or "")
+                                   model=_research_model() if strong else None, no_think=strong) or "")
     except Exception as e:
         logger.warning(f"Results (qualitative): the recommendations didn't come ({_why(e)})")
         recs_raw = ""
@@ -16121,7 +16207,7 @@ def _results_write_q(data, spec, style, cite_plan, CS, find_raw, note, started, 
                 # (the findings are given in the code's plain sentences: every figure in them is the table's)
                 gist = "\n".join("- " + _an70.read_out(sec["tables"][0])[:500] for sec in obj_secs)
                 return str(call_claude(system_prompt=rsys + house, user_message="THE FINDINGS\n" + gist + "\n\nWrite the three groups.", max_tokens=900,
-                                       use_search=False, timeout=60, feature="results-recs", model=ANTHROPIC_MODEL_STRONG if strong else None,
+                                       use_search=False, timeout=60, feature="results-recs", model=_research_model() if strong else None,
                                        no_think=strong) or "")
             rjob = pool.submit(recs)
             # the papers: the study's subject, and each objective's own subject
@@ -16154,7 +16240,7 @@ def _results_write_q(data, spec, style, cite_plan, CS, find_raw, note, started, 
                 try:
                     raw = _write_more(str(call_claude(system_prompt=system + house, user_message="Write the parts.", max_tokens=3600, use_search=False,
                                                       timeout=max(20, min(95, started + 120 - time.time())), feature="results-discussion",
-                                                      model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong) or "").strip())[0]
+                                                      model=_research_model() if strong else None, no_think=strong) or "").strip())[0]
                 except Exception as e:
                     logger.warning(f"Results: the discussion's cited sentences didn't come ({_why(e)})")
                     raw = ""
@@ -16673,7 +16759,7 @@ def write_endpoint():
             elif args:
                 args = (args[0] + extra,) + tuple(args[1:])
         if strong and not kw.get("model") and not kw.get("use_search"):
-            kw["model"], kw["no_think"] = ANTHROPIC_MODEL_STRONG, True
+            kw["model"], kw["no_think"] = _research_model(), True
         return _call_claude(*args, **kw)
 
     # Continuation of a truncated previous answer — a distinct, simpler path:
@@ -17206,7 +17292,7 @@ def guide_statements():
     try:
         strong = _special(request.current_user)    # 6.2: Half year and Year: RamzAI's strongest model
         raw = call_claude(system, user, max_tokens=3200, timeout=120, feature="guide",
-                          model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong)
+                          model=_research_model() if strong else None, no_think=strong)
     except ConversionError as e:
         _refund_sage_message(request.current_user, charged_from, POINTS_RESEARCH, research=True)
         return jsonify({"error": str(e)}), 502
@@ -24882,7 +24968,7 @@ def _fin_tense(sentences, deadline, strong, house):
             try:
                 raw = call_claude(system_prompt=_fin75.TENSE_SYSTEM + house, user_message=_fin75.tense_user(b), max_tokens=min(7000, 110 * len(b) + 600),
                                   use_search=False, timeout=min(70, max(10, room - 4)), feature="finish-tense",
-                                  model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong, cache=cache)
+                                  model=_research_model() if strong else None, no_think=strong, cache=cache)
             except Exception as e:
                 logger.warning(f"Finish my research: a batch of sentences didn't come ({_why(e)})")
                 continue
@@ -24907,7 +24993,7 @@ def _fin_results_line(four_text, kind, deadline, strong, house):
         try:
             raw = str(call_claude(system_prompt=_fin75.abstract_results_system(kind) + house, user_message="CHAPTER FOUR\n" + four_text[:24000],
                                   max_tokens=700, use_search=False, timeout=min(45, max(10, room - 4)), feature="finish-abstract",
-                                  model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong) or "").strip()
+                                  model=_research_model() if strong else None, no_think=strong) or "").strip()
         except Exception as e:
             logger.warning(f"Finish my research: the abstract's results didn't come ({_why(e)})")
             break
@@ -25146,7 +25232,7 @@ def _cw_language(items, deadline, strong, house, system=None):
         msg = "\n\n".join(f"[{k + 1}] {t}" for k, (_i, t) in enumerate(batch))
         try:
             raw = call_claude(system_prompt=(system or CORRECT_SYSTEM) + house, user_message=msg, max_tokens=min(6000, 160 * len(batch) + 700), use_search=False,
-                              timeout=min(80, max(10, room - 5)), feature="correct-language", model=ANTHROPIC_MODEL_STRONG if strong else None, no_think=strong,
+                              timeout=min(80, max(10, room - 5)), feature="correct-language", model=_research_model() if strong else None, no_think=strong,
                               cache=cache)
         except Exception as e:
             logger.warning(f"Correct my work: a batch didn't come ({_why(e)})")
@@ -25331,6 +25417,7 @@ if "fake" not in os.environ.get("DATABASE_URL", "fake"):
 def _chat_check_later():
     time.sleep(40)
     _chat_check()
+    _research_check()           # 8.5
 
 
 if "fake" not in os.environ.get("DATABASE_URL", "fake") and os.environ.get("CHAT_CHECK", "on") != "off":

@@ -1,7 +1,7 @@
 """Academic-Home 7.0: data analysis for a research project's results (chapter four).
 
 The owner, 28 Nov 2026: "Add data analysis and results writing and also discussion to the research tools. Make it like the
-attached omega 3 fatty acids document unless users have and want it their own way." His document's chapter four: for the
+attached document unless users have and want it their own way." His document's chapter four: for the
 respondents and for each objective a paragraph that reads a table, the table (Frequency (n), Percentage (%), each
 question's name in bold capitals over its answers, "(n=120)" in the title, a Total row), a line that introduces the
 figure, the figure (coloured), its caption and "SOURCE: Field Data (year)".
