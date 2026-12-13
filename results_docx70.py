@@ -401,8 +401,16 @@ def _build(payload, pages):
                 p._p.append(cv._xrun(" " + tail))
             cv._xbookmark(p._p, f"ref_{i + 1}", next_id())
 
-    if fin and isinstance(fin.get("extras"), dict):
+    if isinstance(payload.get("appendix_blocks"), list) and payload["appendix_blocks"]:
+        # 8.4: the appendices as the app's preview shows them (a questionnaire made from the data, and the consent form
+        # when there is a proposal), in the same look as _appendices
+        _appendix_blocks(payload["appendix_blocks"], heading, para, just, text_w, doc)
+    elif fin and isinstance(fin.get("extras"), dict):
         _appendices(fin["extras"], title, heading, para, just, text_w, doc)
+    elif isinstance(payload.get("extras"), dict) and payload["extras"]:
+        # 8.4: results and discussion with the appendices of the proposal they belong to (the questionnaire or guide, and
+        # the consent form)
+        _appendices(payload["extras"], title, heading, para, just, text_w, doc)
 
     # ---------------------------------------------------------------- the contents and the lists, now that all is known
     if toc:
@@ -537,6 +545,69 @@ def _cell_line(cell, edge):
 
 
 _ROMAN = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII"]
+
+
+def _appendix_blocks(apps, heading, para, just, text_w, doc):
+    """8.4: appendices given as blocks ({"title", "blocks": [{"t": "centre" | "p" | "bold" | "italic" | "italic-centre" |
+    "h" | "q" | "table", …}]}, app.py's _ap83_blocks), written in _appendices' look."""
+    def small(text, bold=False, italic=False, align=WD_ALIGN_PARAGRAPH.LEFT, before=0, after_pt=6, keep=False):
+        p = para(align, spacing=1.15, before=before, after_pt=after_pt, keep=keep)
+        if text:
+            p._p.append(cv._xrun(cv._sanitize_xml_text(str(text))[:2000], bold, italic))
+        return p
+    for app in [a for a in apps if isinstance(a, dict)][:8]:
+        heading(str(app.get("title") or "")[:120], 1, new_page=True, after_pt=10)
+        first_bold = True
+        for b in [x for x in (app.get("blocks") or []) if isinstance(x, dict)][:400]:
+            t, text = b.get("t"), str(b.get("text") or "")
+            if t == "centre":
+                small(text, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, after_pt=10)
+            elif t == "p":
+                p = small("", align=just, after_pt=8)
+                if b.get("lead"):
+                    p._p.append(cv._xrun(cv._sanitize_xml_text(str(b["lead"])) + " ", True))
+                p._p.append(cv._xrun(cv._sanitize_xml_text(text)[:3000]))
+            elif t == "bold":
+                small(text, bold=True, before=6 if first_bold else 10, after_pt=3, keep=True)
+                first_bold = False
+            elif t == "h":
+                small(text, bold=True, before=3, after_pt=1, keep=True)
+            elif t == "italic":
+                small(text, italic=True, after_pt=5, keep=True)
+            elif t == "italic-centre":
+                small(text, italic=True, align=WD_ALIGN_PARAGRAPH.CENTER, before=8)
+            elif t == "q":
+                opts = [str(o) for o in (b.get("options") or [])][:12]
+                qp = small("%s.  %s" % (b.get("n") or "", text), after_pt=2 if opts or b.get("line") else 7, keep=bool(opts or b.get("line")))
+                qp.paragraph_format.left_indent = DocxInches(0.3)
+                qp.paragraph_format.first_line_indent = DocxInches(-0.3)
+                if opts:
+                    op = small("     ".join("☐ " + o for o in opts), after_pt=7)
+                    op.paragraph_format.left_indent = DocxInches(0.3)
+                elif b.get("line"):
+                    lp = small("______________________________", after_pt=7)
+                    lp.paragraph_format.left_indent = DocxInches(0.3)
+            elif t == "table":
+                head = [str(h) for h in (b.get("head") or [])][:12]
+                rows = [[str(c) for c in r][:len(head)] for r in (b.get("rows") or []) if isinstance(r, list)][:60]
+                if len(head) < 2:
+                    continue
+                k = len(head) - 2
+                ws = 0.52
+                wq = max(1.6, text_w - 0.42 - ws * k)
+                t_ = cv._prop_table(doc, [0.42, wq] + [ws] * k, len(rows) + 1, centre=True)
+                for ci, h in enumerate(head):
+                    cv._prop_cell(t_.cell(0, ci), h, bold=True, fill=cv._PROP_HEAD_FILL, width=0.42 if ci == 0 else wq if ci == 1 else ws,
+                                  align=WD_ALIGN_PARAGRAPH.LEFT if ci == 1 else WD_ALIGN_PARAGRAPH.CENTER, size=10.5, valign="center")
+                for ri, r in enumerate(rows):
+                    for ci in range(len(head)):
+                        cv._prop_cell(t_.cell(ri + 1, ci), r[ci] if ci < len(r) else "", width=0.42 if ci == 0 else wq if ci == 1 else ws,
+                                      align=WD_ALIGN_PARAGRAPH.LEFT if ci == 1 else WD_ALIGN_PARAGRAPH.CENTER, size=10.5, valign="center")
+                try:
+                    cv._prop_keep(t_)
+                except Exception:
+                    pass
+                small("", after_pt=2)
 
 
 def _appendices(extras, title, heading, para, just, text_w, doc):

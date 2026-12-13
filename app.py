@@ -382,7 +382,7 @@ ANTHROPIC_MODEL_STRONG = "claude-opus-5"
 # 512 tokens. If the AI service refuses the chat's request on it (400), the chat goes back to Opus 5 by itself
 # (_chat_model) and the log says so; the server also tries it once when it starts (_chat_check).
 ANTHROPIC_MODEL_CHAT = "claude-sonnet-5-5"
-SERVER_VERSION = "8.3"          # 8.2: the server's own version (the chat's start-up check runs once for each)
+SERVER_VERSION = "8.4"          # 8.2: the server's own version (the chat's start-up check runs once for each)
 CHAT_EFFORT = "medium"
 CHAT_MAX_TOKENS = 6000          # its thinking and its words together (Opus 5 had 4000 for the words alone)
 
@@ -20928,6 +20928,257 @@ def remy_plan():
     return jsonify(out)
 
 
+# ---------------------------------------------------------------- 8.4: a research work's appendices, for its preview
+# The owner, 12 Dec 2026 21:20: "In research results add the appendices to the work and its preview. Make it able to zoom and
+# watch a specific part of the work in preview." The app shows a research work as its Word file has it; the appendices are
+# made here the way the Word files make them (converters.proposal_to_docx for a proposal: the questionnaire or interview
+# guide, the informed consent form, the budget and the work plan; results_docx70 for results and a final report: the
+# questionnaire or guide and the consent form), from what is sent: no AI, no points, nothing kept. The consent form is made
+# from the names and the contact sent with this request alone, as for the Word file.
+AP83_ROMAN = ("I", "II", "III", "IV", "V", "VI", "VII", "VIII")
+
+
+def _ap83_extras(raw):
+    """{"instrument", "consent"} for results or a final report, from {"plan", "extras"} as the app sends them (the same
+    making as the final report's Word file)."""
+    plan = _prop.clean_plan(raw.get("plan")) if isinstance(raw.get("plan"), dict) else {}
+    ex = raw.get("extras") if isinstance(raw.get("extras"), dict) else {}
+    out = {}
+    if not plan:
+        return out
+    tool = _prop.clean_instrument(ex.get("instrument"), plan)
+    if tool:
+        out["instrument"] = tool
+    try:
+        out["consent"] = [{"h": h, "p": p_} for h, p_ in _prop.consent(plan)]
+    except Exception as e:
+        logger.warning(f"Appendices: the consent form wasn't made ({_why(e)})")
+    return out
+
+
+AP84_ABBR_SKIP = {"at", "all", "of", "the", "nor", "a", "an"}
+
+
+def _ap84_scale_heads(names):
+    """A rating scale's columns, as a questionnaire heads them: the initials of each answer ("Strongly disagree" SD), or
+    the numbers when initials would be long or the same for two answers."""
+    abbr = ["".join(w[0] for w in re.findall(r"[A-Za-z]+", n) if w.lower() not in AP84_ABBR_SKIP).upper() for n in names]
+    if all(1 <= len(a) <= 3 for a in abbr) and len(set(abbr)) == len(abbr):
+        return abbr
+    return [str(i + 1) for i in range(len(names))]
+
+
+def _ap84_data_blocks(rspec):
+    """8.4 (the owner, 12 Dec 2026 21:48: "I forgot about adding the questionaire too. Add it"): results with no
+    questionnaire from a proposal get the questionnaire their data answered: each question of the data in its order, under
+    the section of the chapter it belongs to; its answers as boxes to tick; statements rated on one scale in a table. Made
+    from the person's own questions and answers alone (their own names for them when they renamed them); nothing is
+    written for it. [] for a qualitative study or no data."""
+    if not isinstance(rspec, dict) or rspec.get("kind") == "qual":
+        return []
+    plan = rspec.get("plan") if isinstance(rspec.get("plan"), dict) else {}
+    use, _ren = _an70._apply_plan(rspec.get("vars") or [], plan)
+    use = [v for v in use if v.get("kind") in ("single", "yesno", "likert", "multi", "number") and v.get("cats")]
+    if not use:
+        return []
+    labels = plan.get("labels") if isinstance(plan.get("labels"), dict) else {}
+    objectives = [o for o in (plan.get("objectives") or []) if str(o).strip()]
+    where = plan.get("sections") if isinstance(plan.get("sections"), dict) and plan.get("sections") else _an70.suggest_sections(use, objectives)
+    where = {str(k): (_an70._int(x, 0, 50) or 0) for k, x in where.items()}
+
+    def text_of(v):
+        if str(labels.get(v["id"]) or "").strip():
+            return v["label"]                    # the person's own name for it
+        t = v.get("label") or ""
+        if _an70._HINT.sub("", str(v.get("name") or "")).strip().endswith("?") and t and not t.endswith("?"):
+            t += "?"
+        if v["kind"] == "multi":
+            t += " (tick all that apply)"
+        return t
+
+    groups = [("Background", [v for v in use if where.get(v["id"], 0) == 0])]
+    groups += [(_an70.section_title(o), [v for v in use if where.get(v["id"], 0) == k + 1]) for k, o in enumerate(objectives)]
+    groups.append(("Other Questions", [v for v in use if where.get(v["id"], 0) > len(objectives)]))
+    title = re.sub(r"\s+", " ", str(plan.get("title") or "")).strip()[:300]
+    b = [{"t": "centre", "text": title.upper()}] if title else []
+    letter = 0
+    for name, vs in groups:
+        if not vs:
+            continue
+        b.append({"t": "bold", "text": "Section %s: %s" % (chr(65 + letter), name)})
+        letter += 1
+        lik = [v["kind"] == "likert" for v in vs]
+        runs, i = [], 0
+        while i < len(vs):                       # statements rated on one scale, standing together, share a table
+            j = i
+            while lik[i] and j + 1 < len(vs) and lik[j + 1] and vs[j + 1].get("scale") == vs[i].get("scale"):
+                j += 1
+            runs.append(vs[i:j + 1])
+            i = j + 1
+        n = 0
+        for r in runs:
+            if len(r) >= 2 and r[0]["kind"] == "likert" and r[0].get("scale") in _an70._SCALE:
+                scale = _an70._SCALE[r[0]["scale"]]
+                used = sorted({p_ for v in r for p_ in (v.get("used") or [])}) or \
+                    sorted({k + 1 for v in r for c in v["cats"] for k, grp in enumerate(scale) if _an70._norm(c[0]) in grp})
+                if len(used) < 3:
+                    used = list(range(1, len(scale) + 1))
+                names = []
+                for pos in used:
+                    seen = [c[0] for v in r for c in v["cats"] if _an70._norm(c[0]) in scale[pos - 1]]
+                    nm = seen[0] if seen else scale[pos - 1][0]
+                    names.append(nm[:1].upper() + nm[1:])
+                heads = _ap84_scale_heads(names)
+                b.append({"t": "italic", "text": "Tick one box for each statement: " + ", ".join("%d = %s" % (k + 1, nm) for k, nm in enumerate(names)) + "."})
+                rows = []
+                for v in r:
+                    n += 1
+                    rows.append([str(n), text_of(v)] + [str(k + 1) for k in range(len(names))])
+                b.append({"t": "table", "head": ["No.", "Statement"] + heads, "narrow": [0] + list(range(2, 2 + len(names))), "rows": rows})
+            else:
+                for v in r:
+                    n += 1
+                    opts = [] if v["kind"] == "number" else [str(c[0]) for c in v["cats"]][:12]
+                    b.append({"t": "q", "n": n, "text": text_of(v), "options": opts, "line": False})
+    return b
+
+
+def _ap83_blocks(kind, plan, extras, complete=True, data_q=None, title=None):
+    """The appendices as blocks for the app's preview: [{"title", "blocks": [...]}], in the Word file's order and words.
+    data_q (8.4): a questionnaire made from the results' data, for results or a final report with none from a proposal."""
+    proposal = kind == "proposal"
+    title = re.sub(r"\s+", " ", str(title if title is not None else plan.get("title") or "")).strip()[:300]
+    apps = []
+
+    def add(name, blocks):
+        apps.append({"title": "APPENDIX %s: %s" % (AP83_ROMAN[len(apps)], name), "blocks": blocks})
+    tool = extras.get("instrument") if isinstance(extras.get("instrument"), dict) else None
+    if tool and isinstance(tool.get("sections"), list) and tool["sections"]:
+        guide = tool.get("kind") == "guide"
+        b = []
+        if title:
+            b.append({"t": "centre", "text": title.upper()})
+        if tool.get("intro"):
+            b.append({"t": "p", "text": str(tool["intro"])})
+        if guide:
+            for sct in [x for x in tool["sections"] if isinstance(x, dict)][:12]:
+                b.append({"t": "bold", "text": str(sct.get("title") or "")})
+                b.extend({"t": "q", "n": qi + 1, "text": str(q)} for qi, q in enumerate([x for x in (sct.get("questions") or [])][:30]))
+        else:
+            if proposal:
+                b.append({"t": "p", "lead": "Instructions:", "text": "Please tick (✓) the answer that fits you best. There are no right or wrong answers, and no name is needed."})
+            bg = [q for q in (tool.get("background") or []) if isinstance(q, dict)][:30]
+            if bg:
+                b.append({"t": "bold", "text": "Section A: Background"})
+                for qi, q in enumerate(bg):
+                    opts = [str(o) for o in (q.get("options") or [])][:12] if isinstance(q.get("options"), list) else []
+                    b.append({"t": "q", "n": qi + 1, "text": str(q.get("q") or ""), "options": opts, "line": proposal and not opts})
+            for sct in [x for x in tool["sections"] if isinstance(x, dict)][:12]:
+                scale = _conv._PROP_SCALES["frequency" if sct.get("scale") == "frequency" else "agreement"]
+                b.append({"t": "bold", "text": str(sct.get("title") or "")})
+                b.append({"t": "italic", "text": "Tick one box for each statement: " + ", ".join("%d = %s" % (i + 1, nm) for i, (_a, nm) in enumerate(scale)) + "."})
+                rows = [str(i) for i in (sct.get("items") or [])][:40]
+                b.append({"t": "table", "head": ["No.", "Statement"] + [a for a, _n in scale], "narrow": [0] + list(range(2, 2 + len(scale))),
+                          "rows": [[str(ri + 1), it] + [str(ci + 1) for ci in range(len(scale))] for ri, it in enumerate(rows)]})
+            if proposal:
+                b.append({"t": "italic-centre", "text": "Thank you for taking part."})
+        add("INTERVIEW GUIDE" if guide else "QUESTIONNAIRE", b)
+    elif data_q and not proposal:
+        add("QUESTIONNAIRE", data_q)
+    consent = [c for c in (extras.get("consent") or []) if isinstance(c, dict) and c.get("p")]
+    if consent and (complete or not proposal):
+        b = [{"t": "centre", "text": title.upper()}] if title else []
+        for c in consent[:20]:
+            if c.get("h"):
+                b.append({"t": "h", "text": str(c["h"])})
+            b.append({"t": "p", "text": str(c["p"])})
+        if proposal:
+            whos = (["parent or guardian", "child", "researcher"] if any(c.get("h") == "Assent of the child" for c in consent)
+                    else ["participant", "researcher"])
+            b.append({"t": "sign", "lines": [[("Name of %s" % w), ("Signature or mark" if w == "child" else "Signature"), "Date"] for w in whos]})
+        add("INFORMED CONSENT FORM", b)
+    if proposal:
+        bud = extras.get("budget") if isinstance(extras.get("budget"), dict) else None
+        if bud and bud.get("rows"):
+            cur = str(bud.get("currency") or "").strip()
+            unit = " (%s)" % cur if cur else ""
+            money = lambda v: "" if v is None else "{:,.2f}".format(float(v))
+            rows, heads = [], []
+            for r in [x for x in bud["rows"] if isinstance(x, dict)][:60]:
+                if r.get("head"):
+                    heads.append(len(rows))
+                    rows.append([str(r["head"]), "", "", ""])
+                else:
+                    try:
+                        tot = money(r.get("total"))
+                    except (TypeError, ValueError):
+                        tot = ""
+                    rows.append([str(r.get("item") or ""), str(r.get("qty") or ""), str(r.get("unit") or ""), tot])
+            try:
+                total = money(bud.get("total"))
+            except (TypeError, ValueError):
+                total = ""
+            b = [{"t": "table", "head": ["Item", "Quantity", "Unit cost" + unit, "Total" + unit], "rows": rows, "heads": heads,
+                  "foot": ["Total", total], "right": [2, 3]}]
+            if not bud.get("filled"):
+                b.append({"t": "italic", "text": "The amounts are left for the researcher to fill in."})
+            add("BUDGET", b)
+        g = extras.get("gantt") if isinstance(extras.get("gantt"), dict) else None
+        if g and g.get("rows") and g.get("months"):
+            months = [str(m) for m in g["months"]][:36]
+            step = max(1, -(-len(months) // 12))
+            cols = [months[i:i + step] for i in range(0, len(months), step)]
+            labels = []
+            for grp in cols:
+                a, z = grp[0].split(" "), grp[-1].split(" ")
+                lab = (a[0] + ("–" + z[0] if len(grp) > 1 else "")) if len(a) > 1 and not a[0].startswith("Month") else ("M" + a[-1] + ("–" + z[-1] if len(grp) > 1 else ""))
+                year = a[1] if len(a) > 1 and not a[0].startswith("Month") else ""
+                labels.append([lab, year])
+            rows = []
+            for r in [x for x in g["rows"] if isinstance(x, dict)][:20]:
+                try:
+                    f, to = int(r.get("from")), int(r.get("to"))
+                except (TypeError, ValueError):
+                    f, to = -1, -1
+                rows.append({"activity": str(r.get("activity") or ""), "on": [bool(f <= ci * step + step - 1 and to >= ci * step) for ci in range(len(cols))]})
+            add("WORK PLAN", [{"t": "gantt", "cols": labels, "rows": rows},
+                              {"t": "italic", "text": "A shaded box is a month in which the activity is planned." + ("" if g.get("dated") else " M1 is the first month of the study.")}])
+    return apps
+
+
+@app.route("/api/research/appendices", methods=["POST", "OPTIONS"])
+@limiter.limit("240 per hour", key_func=_account_or_ip_key)
+@auth_required
+def research_appendices_endpoint():
+    """8.4: the appendices of a proposal (kind "proposal"), of results and discussion ("results") or of a final report
+    ("final"), as their Word files have them, for the app's preview. Takes no points; keeps nothing."""
+    data = request.get_json(silent=True) or {}
+    kind = data.get("kind") if data.get("kind") in ("proposal", "results", "final") else "final"
+    has_plan = isinstance(data.get("plan"), dict) and bool(data.get("plan"))
+    if not has_plan and (kind == "proposal" or not isinstance(data.get("results"), dict)):
+        return jsonify({"appendices": []})
+    try:
+        if kind == "proposal":
+            plan = _prop.fit_methods(_prop.clean_plan(data.get("plan")))
+            extras = dict(data.get("extras")) if isinstance(data.get("extras"), dict) else {}
+            extras.pop("consent", None)
+            complete = bool(data.get("complete"))
+            if complete and plan:
+                extras["consent"] = [{"h": h, "p": p_} for h, p_ in _prop.consent(plan)]
+            return jsonify({"appendices": _ap83_blocks(kind, plan, extras, complete)})
+        plan = _prop.clean_plan(data.get("plan")) if has_plan else {}
+        extras = _ap83_extras({"plan": data.get("plan"), "extras": data.get("extras")}) if has_plan else {}
+        data_q, title = None, None
+        if not extras.get("instrument") and isinstance(data.get("results"), dict):
+            rspec = _res70.clean_spec(data["results"])
+            data_q = _ap84_data_blocks(rspec)
+            title = plan.get("title") or rspec["plan"].get("title") or ""
+        return jsonify({"appendices": _ap83_blocks(kind, plan, extras, True, data_q, title)})
+    except Exception as e:
+        logger.warning(f"Appendices for the preview weren't made ({_why(e)})")
+        return jsonify({"appendices": [], "error": "The appendices couldn’t be shown just now."})
+
+
 @app.route("/api/write/export-docx", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
@@ -20972,9 +21223,32 @@ def write_export_docx_endpoint():
                 fin = {"abstract": {k: str(fab.get(k) or "")[:3000] for k in ("introduction", "aim", "methodology", "results", "conclusion", "keywords")},
                        "early": _fin_sections(fd.get("early"), 160), "extras": fex}
                 five = [s_ for s_ in (sections or []) if isinstance(s_, dict)][:160]
+            # 8.4 (the owner, 12 Dec 2026 21:20: "In research results add the appendices to the work and its preview"): results
+            # and discussion get the appendices of the proposal they belong to (the questionnaire or interview guide, and the
+            # consent form), as the final report has them
+            rex, ablocks = None, None
+            if fin is None and isinstance(data.get("appendix"), dict):
+                rex = _ap83_extras(data["appendix"])
+            # 8.4 ("I forgot about adding the questionaire too. Add it"): with no questionnaire from a proposal, the one the
+            # data answered (_ap84_data_blocks); the consent form only from a proposal
+            had = (fin["extras"] if fin else (rex or {})) or {}
+            if not had.get("instrument") and rspec.get("kind") != "qual":
+                try:
+                    dq = _ap84_data_blocks(rspec)
+                    if dq:
+                        aplan = (_prop.clean_plan(data["appendix"].get("plan")) if fin is None and isinstance(data.get("appendix"), dict)
+                                 and isinstance(data["appendix"].get("plan"), dict) else
+                                 _prop.clean_plan((data.get("finish") or {}).get("plan")) if fin and isinstance((data.get("finish") or {}).get("plan"), dict) else {})
+                        ablocks = _ap83_blocks("final" if fin else "results", aplan, had, True, dq,
+                                               aplan.get("title") or rspec["plan"].get("title") or "")
+                        if fin:
+                            fin["extras"] = {}
+                        rex = None
+                except Exception as e:
+                    logger.warning(f"Results: the questionnaire from the data wasn't made ({_why(e)})")
             result_path = _rdocx.results_to_docx(
                 {"spec": rspec, "texts": texts, "sections": five, "references": references, "references_title": str(data.get("references_title") or "References")[:40],
-                 "finish": fin,
+                 "finish": fin, "extras": rex, "appendix_blocks": ablocks,
                  "cover": raw_r.get("cover") if isinstance(raw_r.get("cover"), dict) else None, "logo": _prop.clean_logo(raw_r.get("logo")),
                  "date": _prop.today_words(), "marks": data.get("cite_marks") if data.get("cite_marks") in NUM_MARKS + ("ieee",) else None,
                  "look": data.get("look") if isinstance(data.get("look"), dict) else None, "style": str(data.get("style") or "apa")[:20]},

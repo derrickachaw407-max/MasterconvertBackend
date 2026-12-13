@@ -166,6 +166,12 @@ PROMPT_B = _COMMON + (
     '  "budget": for a proposal, the budget: its main items and its total, as the work gives them (up to 6); "why" may be empty\n'
     '  "general_asks": 3 or 4 more questions a panel often asks about the whole study (what is new in it, what could go wrong, '
     'how the findings will be used), as [{"q": "...", "a": "...", "src": "..."}]\n'
+    '  "chart": for a finished study, the one result whose figures are best compared at a glance (the answers to one question, '
+    'or one measure across groups), as {"title": "<what is compared, at most 8 words>", "type": "bar", or "pie" only for the '
+    'shares of one whole that add up to 100, "categories": ["<each group or answer as the work names it, at most 5 words>", '
+    '...] (2 to 8 of them), "values": [<the work\'s own figure for each, in the same order, as a number>], "unit": "%" when the '
+    'figures are percentages, else "", "src": "<6 to 14 words copied exactly from the work where these figures stand>"}; '
+    'null for a proposal, or when the work gives no such figures\n'
 )
 
 
@@ -260,6 +266,117 @@ class Work:
     def figures_ok(self, text):
         """Every figure in the text is in the work. (A single digit is a count of points more often than a figure.)"""
         return all(n in self.numbers for n in _numbers(text) if len(n.replace(".", "")) > 1 or "." in n)
+
+
+# 8.4 (the owner, 13 Dec 2026: "Upgrade the existing features in the app again": slides): a finished study's defence
+# shows its main result as a chart. Every figure in it is the work's own, stated beside the name of its own bar (in one
+# sentence or one line of a table of the work), the bar nearest to it when one line names several; anything less and no
+# chart is drawn.
+_CHART_STOP = {"the", "of", "and", "or", "in", "on", "at", "to", "for", "a", "an", "with", "by", "from", "who", "that", "were",
+               "was", "are", "is", "be", "been", "their", "them", "they", "it", "its", "as", "than", "not"}
+
+
+def _chart_words(t):
+    return {w for w in re.findall(r"[a-z]{2,}", str(t or "").lower()) if w not in _CHART_STOP}
+
+
+def _chart_marks(line, cats, common):
+    """Where each bar's name stands in a line of the work: [(start, end, bar)], the whole name first (a plural too), then
+    for a bar not named whole, its own words; the longest wins where two overlap ("strongly agree" over "agree")."""
+    low = line.lower()
+    spans = []
+    for ci, c in enumerate(cats):
+        ph = re.sub(r"\s+", " ", c.lower()).strip()
+        if ph:
+            spans += [(m.start(), m.end(), ci, len(ph)) for m in re.finditer(r"(?<![a-z])" + re.escape(ph) + r"(?:e?s)?(?![a-z])", low)]
+    named = {sp[2] for sp in spans}
+    for ci, c in enumerate(cats):
+        if ci in named:
+            continue
+        for w in (_chart_words(c) - common or _chart_words(c)):
+            spans += [(m.start(), m.end(), ci, len(w)) for m in re.finditer(r"(?<![a-z])" + re.escape(w) + r"(?:e?s)?(?![a-z])", low)]
+    kept = []
+    for sp in sorted(spans, key=lambda t: (-t[3], t[0])):
+        if not any(sp[0] < k[1] and k[0] < sp[1] for k in kept):
+            kept.append(sp)
+    return sorted(kept)
+
+
+def _chart_num(t):
+    """A figure as the chart holds it: 1,250 = 1250; 25.0 = 25; 41.70 = 41.7."""
+    t = t.replace(",", "")
+    return t.rstrip("0").rstrip(".") if "." in t else t
+
+
+def _chart_bar(m, marks, direction):
+    """The bar a figure stands beside: the first name after it ("64% were female"), or the last before it ("Female 77 64.2")."""
+    if direction == "after":
+        nxt = [k for k in marks if k[0] >= m.end()]
+        return nxt[0][2] if nxt else None
+    prv = [k for k in marks if k[1] <= m.start()]
+    return prv[-1][2] if prv else None
+
+
+def read_chart(raw, work, clean=lambda t: t):
+    """The chart a finished study's results slide may have → {"type", "categories", "values", "series_name"} or None."""
+    if not isinstance(raw, dict):
+        return None
+    cats = [_words(c, 60, clean) for c in (raw.get("categories") if isinstance(raw.get("categories"), list) else [])][:8]
+    vals = []
+    for v in (raw.get("values") if isinstance(raw.get("values"), list) else [])[:8]:
+        try:
+            f = float(str(v).replace(",", "").rstrip("%"))
+        except (TypeError, ValueError):
+            return None
+        if f != f or f < 0 or f > 1e9:
+            return None
+        vals.append(f)
+    if len(cats) < 2 or len(cats) != len(vals) or not all(cats) or len({c.lower() for c in cats}) != len(cats):
+        return None
+    if not work.has(raw.get("src")):
+        return None
+    unit = "%" if str(raw.get("unit") or "").strip() == "%" else ""
+    kind = "pie" if raw.get("type") == "pie" else "bar"
+    if kind == "pie" and not (unit == "%" and 98.5 <= sum(vals) <= 101.5):
+        kind = "bar"                                   # a pie is the shares of one whole
+    lines = [x for x in re.split(r"(?<=[.!?;])\s+|\n+", work.text.replace("\t", " ")) if x.strip()]
+    common = set.intersection(*(_chart_words(c) for c in cats))
+    forms = []
+    for v in vals:
+        f = {("%d" % v) if v == int(v) else ("%g" % v)}
+        if v != int(v):
+            f.add(("%.2f" % v).rstrip("0").rstrip("."))
+        forms.append(f)
+    seen, pct = set(), set()
+    for x in lines:
+        marks = _chart_marks(x, cats, common)
+        if not marks:
+            continue
+        nums = [(m, _chart_num(m.group(1))) for m in re.finditer(r"(?<![\d.,])(\d[\d,]*(?:\.\d+)?)(?![\d])", x)]
+        for d in ("after", "before"):
+            got, clash = set(), False
+            for ci in range(len(cats)):
+                for m, n in nums:
+                    if n not in forms[ci]:
+                        continue
+                    cj = _chart_bar(m, marks, d)
+                    if cj == ci:
+                        got.add(ci)
+                    elif cj is not None and ci not in got:
+                        clash = True
+            if got and not clash:
+                seen |= got
+                pct |= {ci for ci in got for m, n in nums if n in forms[ci] and re.match(r"\s?(?:%|percent|per\s+cent)", x[m.end():], re.I)}
+    if len(seen) != len(cats):
+        return None                                    # a figure the work doesn't state beside its own bar
+    if unit == "%" and len(pct) != len(cats) and not 98.5 <= sum(vals) <= 101.5:
+        unit = ""                                      # percentages only when the work says so (or they make up a whole)
+        kind = "bar"
+    title = _words(raw.get("title"), 80, clean).rstrip(".")
+    if not work.figures_ok(title):
+        title = ""
+    return {"type": kind, "categories": cats, "values": vals,
+            "series_name": ((title or "Results") + (" (%)" if unit == "%" and "%" not in title else ""))[:90]}
 
 
 def _words(v, cap, clean):
@@ -439,6 +556,11 @@ def build(a, b, work, clean, presenters=None, title_given="", strip=_same):
                                      [[1, i] for i, r in enumerate(gap["why"]) if not r["own"]]))
         elif key in items:
             slides.append(_item_slide(items[key]))
+            if key == "results" and kind == "study":
+                chart = read_chart(b.get("chart"), work, clean)       # 8.4: the main result as a chart
+                if chart:
+                    slides.append({"header": chart["series_name"].replace(" (%)", "") or "Results in Figures", "sections": [], "bullets": [],
+                                   "icon": "", "chart": chart, "is_cta": False, "key": "results_chart"})
 
     have = set(items) | ({"literature"} if lit else set()) | ({"gap"} if gap else set())
     outline = [name for name, keys in GROUPS if any(k in have for k in keys)]
