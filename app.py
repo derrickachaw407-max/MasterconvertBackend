@@ -69,6 +69,7 @@ import results70 as _res70                        # 7.0: results, discussion, co
 import charts70 as _charts70                      # 7.0: the figures of a results chapter, drawn here
 import analyze80 as _az80                          # 8.0: the standard statistical tests, worked out by code (no AI)
 import money82 as _m82                             # 8.2: what AI work really costs, and the room for work nobody paid for
+import plan86 as _plan86                           # 8.6: Ramz's planner by rules (no AI)
 import contextvars as _cv
 
 # Load LibreOffice into memory in the background as each worker starts, so
@@ -397,7 +398,7 @@ ANTHROPIC_MODEL_RESEARCH = "claude-opus-5-5"
 RESEARCH_EFFORT = "low"
 RESEARCH_THINK_ROOM = 3000
 RESEARCH_FALLBACK_HOURS = 6
-SERVER_VERSION = "8.5"          # 8.2: the server's own version (the chat's start-up check runs once for each)
+SERVER_VERSION = "8.6"          # 8.2: the server's own version (the chat's start-up check runs once for each)
 CHAT_EFFORT = "medium"
 CHAT_MAX_TOKENS = 6000          # its thinking and its words together (Opus 5 had 4000 for the words alone)
 
@@ -19642,13 +19643,29 @@ def brief_topics():
 
 
 _BRIEF_VAGUE = re.compile(r"^(?:idk|i don'?t know|not sure|anything|something|any|whatever|help|n/?a|none|nothing|\?+|\.+|ok|okay|yes|no)$", re.I)
+# 8.6 (the owner, 14 Dec 2026: the AI only where it is needed): a topic that names its subject in a few words of its own is
+# clear, and starts at once; the AI is asked only about a short one (a word or two, which may be too wide or mean several
+# things) or one that points at something Ramz can't see ("my assignment", "chapter 3").
+_BRIEF_UNSEEN = re.compile(r"\b(?:my|the|this|our|that|his|her) (?:assignment|project|essay|chapter|topic|work|question|homework|"
+                           r"thesis|dissertation|proposal|course ?work|lecturer'?s? (?:topic|question))\b|\bchapter \d+\b", re.I)
+_BRIEF_STOP = {"a", "an", "the", "of", "in", "on", "at", "to", "for", "and", "or", "with", "among", "amongst", "between", "by",
+               "from", "its", "their", "my", "our", "your", "his", "her", "how", "what", "why", "does", "do", "is", "are", "was",
+               "were", "be", "as", "into", "about", "within", "towards", "toward", "this", "that", "these", "those", "it", "can",
+               "will", "would", "should", "could", "has", "have", "had", "which", "who", "whom", "when", "where", "than", "via"}
+
+
+def _brief_clear_by_rule(text):
+    words = re.findall(r"[^\W\d_][\w'’-]*|\d{2,}", str(text or ""))
+    own = [w for w in words if w.lower() not in _BRIEF_STOP]
+    if _BRIEF_UNSEEN.search(str(text or "")) and len(own) <= 4:
+        return False
+    return len(own) >= 3 or (len(own) == 2 and len(words) >= 3)
 
 
 @app.route("/api/brief/check", methods=["POST", "OPTIONS"])
 @limiter.limit(BRIEF_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 @research_plan_required
-@_turns("ai")
 def brief_check():
     """Is what the person typed clear enough to start from? If not: one short question to ask them, with a wide range
     of answers to tap (they can always answer in their own words instead). When the check itself can't run, the answer
@@ -19668,6 +19685,15 @@ def brief_check():
                         "ask": "Could you say a little more? A few words on the subject, the people or the place are enough.", "options": []})
     if not other and len(told) >= 2:                          # asked twice already: their words are taken as they are
         return jsonify({"clear": True})
+    if not other and _brief_clear_by_rule(text):              # 8.6: most topics: clear by rule, no AI asked
+        return jsonify({"clear": True})
+    return _brief_check_ai(text, kind, told, about, avoid, asked, other)
+
+
+@_turns("ai")
+def _brief_check_ai(text, kind, told, about, avoid, asked, other):
+    """8.6: the part of the clarity check the AI does, with a turn of the AI (the rules before it need none, so a clear
+    topic never waits while the AI is busy)"""
     range_rule = ("Give 4 to 6 short answers they could tap (each at most 9 words), as different from each other as you "
                   "can, so that together they cover the wide range of what a person could mean: different groups of people, "
                   "places, fields, levels or meanings, never several versions of one. Don't include 'other' or 'something "
@@ -19716,11 +19742,28 @@ BRIEF_REVIEW_MAX = 3            # questions at one time
 BRIEF_REVIEW_ROUNDS = 6         # answers already given in this brief: after that, RamzAI starts with what it has
 
 
+# 8.6 (the owner, 14 Dec 2026: the AI only where it is needed): the supervisor's read before the work starts (the AI) is for
+# work where a missing detail changes much: a thesis or dissertation, a proposal, a journal article, a policy brief, a report,
+# a chapter, a literature review, a long piece. A question to look up, or a shorter piece, starts as it is: the AI asked
+# nothing for most of them anyway.
+_BRIEF_STAKES = re.compile(r"\b(?:thesis|dissertation|proposal|journal|article|policy|chapter|report|project work|literature review|"
+                           r"systematic|grant|capstone|research paper|white paper|manuscript)\b", re.I)
+
+
+def _brief_review_needed(kind, b, heads):
+    if kind == "question":
+        return False
+    said = " ".join(str(b.get(k) or "") for k in ("piece", "purpose", "topic", "template", "more", "for")) + " " + " ".join(heads or [])
+    if _BRIEF_STAKES.search(said) or heads:
+        return True
+    n = re.search(r"(\d[\d,]*)\s*words", str(b.get("length") or ""))
+    return bool(n and int(n.group(1).replace(",", "") or 0) >= 3000)
+
+
 @app.route("/api/brief/review", methods=["POST", "OPTIONS"])
 @limiter.limit(BRIEF_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 @research_plan_required
-@_turns("ai")
 def brief_review():
     """Before the person confirms: Ramz reads the whole brief the way a careful supervisor or editor would, and asks
     only for what is still vital (missing, unclear or at odds), each question with a wide range of answers to tap. Most
@@ -19745,6 +19788,14 @@ def brief_review():
             answered.append((_brief_line(x.get("q"), 220), _brief_line(x.get("a"), 300) or "(skipped: don't ask again)"))
     if len(answered) >= BRIEF_REVIEW_ROUNDS:
         return jsonify({"questions": []})
+    if not _brief_review_needed(kind, b, heads):              # 8.6: a shorter piece or a question starts as it is
+        return jsonify({"questions": []})
+    return _brief_review_ai(kind, lines, heads, answered)
+
+
+@_turns("ai")
+def _brief_review_ai(kind, lines, heads, answered):
+    """8.6: the supervisor's read, by the AI, with a turn of it (only for work where a missing detail changes much)"""
     most = 2 if kind == "question" else BRIEF_REVIEW_MAX
     system = (
         "You are Ramz, the research helper in Academic-Home. A person is about to start " + BRIEF_KINDS[kind] + ". "
@@ -20906,62 +20957,13 @@ def research_endpoint():
 
 
 # ---------- 4.1 RamzAI plans before it works ----------
-REMY_PLAN_TOOLS = """
-chat: answer a question, explain something, talk, or write a short text (an email, a message, a study plan). No params.
-quiz: a practice quiz from a topic, pasted notes or an attached file. params: topic (what it is on, or "the attached file"),
-  count (5, 8, 12, 15, 25 or 50; default 8), style (mixed, mcq, short, tf or case; default mixed), level (mixed, easy,
-  medium, hard; default mixed), audience (student or tutor; default student).
-deck: a whole slide deck drafted from a topic, from real research papers; no file needed. params: topic (keep the number of
-  slides in it when the person gave one, like "10 slides on malaria"), group (student or tutor).
-summarize: notes or an attached file turned into slides, a one-page revision sheet, a mind map, likely exam questions or
-  key terms. Needs text or an attached file. params: kind (slides, sheet, map, questions or terms), audience (student, tutor
-  or defence). audience is defence when the notes or the file are the person's OWN RESEARCH WORK (a proposal, a project
-  work, a thesis or a dissertation) or they ask for defence slides: the slides then follow the choices of the work and
-  why each was made, with what to say and the questions a panel may ask.
-write: automatic research writing: Ramz drafts an essay, report or section from real papers, with citations and
-  references. params: topic, style (apa, harvard, mla or chicago; default apa), length_words (300 to 3000; default 800).
-cite: manual research writing in the Word editor: the person writes; real papers wait beside the page, one statement at a
-  time, each with its citation and reference. params: topic.
-convert: convert a file to another format. params: from_kind (docs, slides, pics, sheets, sound or video), to (the format
-  wanted, like pdf, docx, pptx, jpg, mp3, or empty).
-meeting: start an online meeting or class, with an agenda Ramz can write. params: title, minutes (30 to 300).
-focus: start the focus timer with calm sounds. params: minutes (25, 45 or 60).
-pdf: edit, sign, fill in, protect or shrink a PDF. No params.
-word: open or start a Word document to edit by hand. No params.
-scan: scan paper pages with the camera into a clean PDF. No params.
-studio: open Slide Studio to make or edit slides by hand. No params.
-"""
+# 8.6 (the owner, 14 Dec 2026: "Make sure the AI only works at where it is needed in the app"): Ramz chooses the tool and its
+# settings by rules (server/plan86.py), no longer by asking the AI first: the AI is asked only for the work itself.
 REMY_PLAN_POINTS = {"quiz": POINTS_QUIZ_MIN, "deck": POINTS_DECK, "summarize": POINTS_SUMMARY, "write": POINTS_WRITE, "cite": POINTS_RESEARCH, "chat": POINTS_CHAT}
 REMY_PLAN_SCHOLAR = {"write": "Automatic research writing", "cite": "Manual research writing"}
-REMY_PLAN_SYSTEM = (
-    "You are Ramz's planner inside Academic-Home, a study app. You read what a person asks for and decide how Ramz should "
-    "respond, in one JSON object and nothing else. You never do the task yourself.\n\nWhat the app can do:" + REMY_PLAN_TOOLS +
-    "\nAnswer with exactly one of these shapes:\n"
-    '1. {"do":"chat"} when the person asks a question, wants something explained, is talking, or wants a short text written '
-    "(an email, a message, a plan). Most messages are this.\n"
-    '2. {"do":"ask","say":"<one short question>","options":["<choice>","<choice>"],"free":true} when the task is clear but one '
-    "thing Ramz must know is missing (for a quiz, deck, essay or citing: the topic; for summarize: whether there are notes or a "
-    "file). Ask ONE question at a time, in plain words; give 2 to 4 short tappable choices when choices make sense, else an "
-    "empty list. free is true when typing an answer makes sense.\n"
-    '3. {"do":"plan","tool":"<tool>","title":"<one line: what Ramz will make>","detail":["<a choice made, in plain words>", ...],'
-    '"params":{...},"next":["<something useful to do afterwards>", ...]} when enough is known. Fill every param, using the '
-    "defaults when the person did not say; put the choices that matter in detail (1 to 3 short lines, each a choice the person "
-    "could change, such as 'For students', '8 questions' or 'APA style'; never a claim about quality, sources or what it covers). "
-    "next has 2 or 3 short things. For tools with no params use an empty object.\n"
-    '4. {"do":"suggest","say":"<one friendly line>","options":["<a concrete thing Ramz can do>", ...]} when the person is vague '
-    'about what they want ("help me study", "I have an exam on Friday", "what can you do"). Give 3 or 4 concrete, specific '
-    "options written as things the person could say.\n\n"
-    "Rules: keep every word short and plain, the way you would speak to a first-year student; never invent facts, names or "
-    "numbers; use the person's own words for the topic; write in the person's language; a file the person attached is "
-    "referred to as 'your file'. When the message continues an earlier exchange (given as history), use what was already said "
-    "and do not ask it again."
-)
-
-
 @app.route("/api/remy/plan", methods=["POST", "OPTIONS"])
 @limiter.limit("90 per hour;400 per day", key_func=_account_or_ip_key)
 @auth_required
-@_turns("ai")
 def remy_plan():
     data = request.get_json(silent=True) or {}
     text = re.sub(r"\s+", " ", str(data.get("text") or "")).strip()[:1500]
@@ -20973,21 +20975,18 @@ def remy_plan():
             turns.append({"role": t["role"], "content": str(t["content"]).strip()[:1200]})
     has_file = bool(data.get("has_file"))
     file_name = str(data.get("file_name") or "")[:120]
-    # 4.5: the names of other recent files are not used (an older app may still send them)
-    context = ("The person attached a file" + (f" called {file_name}" if file_name else "") + ".\n" if has_file else "No file is attached.\n")
-    # the exchange so far, then the new message, flattened so the planner sees it in one go
-    convo = "".join(("Person: " if t["role"] == "user" else "Ramz asked: ") + t["content"] + "\n" for t in turns)
-    user_msg = context + (("Earlier in this exchange:\n" + convo) if convo else "") + "Person now says: " + text
-    # 8.2: on Free with no points left (or while free trials are paused), Ramz doesn't ask the AI which tool to use: the
-    # message goes to the chat, which says how to get points (the tools themselves stay free in their own tabs)
-    if _free_helper_gate(request.current_user) is not None:
-        return jsonify({"do": "chat"})
+    # 8.6: the tool and its settings by rules (no AI, nothing charged); anything else goes to Ramz's chat
     try:
-        raw = call_claude(REMY_PLAN_SYSTEM, user_msg, max_tokens=500, timeout=40, feature="plan")
-    except ConversionError as e:
-        return jsonify({"do": "chat", "note": str(e)[:200]})
-    obj = _guide_json(raw) if isinstance(raw, str) else None
-    if not isinstance(obj, dict) or obj.get("do") not in ("chat", "ask", "plan", "suggest"):
+        obj = _plan86.plan(text, turns, has_file, file_name)
+    except Exception as e:
+        logger.warning(f"Ramz's planner: {_why(e)}; the message goes to the chat")
+        obj = {"do": "chat"}
+    if obj.get("do") not in ("chat", "ask", "plan", "suggest"):
+        return jsonify({"do": "chat"})
+    # 8.2: on Free with no points left (or while free trials are paused), work that needs the AI goes to the chat, which says
+    # how to get points; the tools that run without it (Convert, Scan, PDF tools, Word, Slide Studio, meetings, the focus
+    # timer) still open from here
+    if obj["do"] != "chat" and (obj["do"] != "plan" or obj.get("tool") in REMY_PLAN_POINTS) and _free_helper_gate(request.current_user) is not None:
         return jsonify({"do": "chat"})
     out = {"do": obj["do"]}
     clip = lambda v, n: re.sub(r"\s+", " ", str(v or "")).strip()[:n]
