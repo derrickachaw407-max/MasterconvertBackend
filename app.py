@@ -398,7 +398,7 @@ ANTHROPIC_MODEL_RESEARCH = "claude-opus-5-5"
 RESEARCH_EFFORT = "low"
 RESEARCH_THINK_ROOM = 3000
 RESEARCH_FALLBACK_HOURS = 6
-SERVER_VERSION = "8.6"          # 8.2: the server's own version (the chat's start-up check runs once for each)
+SERVER_VERSION = "8.7"          # 8.2: the server's own version (the chat's start-up check runs once for each)
 CHAT_EFFORT = "medium"
 CHAT_MAX_TOKENS = 6000          # its thinking and its words together (Opus 5 had 4000 for the words alone)
 
@@ -507,7 +507,10 @@ RESEARCH_PLANS = PRO_PLANS        # 5.0 (the owner, 10 Nov 2026): every Scholar 
 # 8.3 ("1 dollar for 5 dollars"): research takes two and a half times the points of 8.2, so a full research is 100 research
 # points: Half year still holds two (200 of its 310 points) and Year five (500 of its 780); bought by itself 105. The
 # plans' prices and points don't change, so the rest of a plan's points pay for everything else, at 8.3's prices too.
-PASS_RESEARCH_POINTS = {"month": 0, "half": 200, "year": 500, "research": 105}
+# 8.7 (the owner, 19 Dec 2026, his choice "Cheaper, fewer points"): Half year GH₵226.80 = 73 points, all of which may go
+# on research (not a full research: one is RESEARCH_FULL points); Year GH₵567 = 184 points, one full research of them
+# (RESEARCH_FULL); Month none, as since 7.0 (Free and Month write one Chapter One a month: FREE_CHAPTERS_MONTH).
+PASS_RESEARCH_POINTS = {"month": 0, "half": 73, "year": 100, "research": 105}
 # 7.0 (the owner, 28 Nov 2026): "For scholar, I want monthly( no research) , half year( two full research), and
 # yearly(five full research). But if you want to buy a full research points(300 gh cedis) users can buy more."
 # MY READING (his to correct; said to him with the pictures): research stays counted in research points, as since 5.0.
@@ -581,8 +584,11 @@ QUAL_WORDS_PER_POINT = 2000      # 8.3: a qualitative chapter four takes 1 point
 # writing (/api/guide/statements). Research writing still costs its usual 2 points each.
 # 8.2 (the owner, 12 Dec 2026, his answer "One-time trial: 3 points"): Free gets 3 points once (once per phone, as
 # before), no longer 5 every month. users.trial_once_used counts them. What runs on the phone stays free.
-FREE_TRIAL_POINTS = 3
-FREE_MONTH_POINTS = FREE_TRIAL_POINTS   # the old name (5 a month until 8.2); the app reads it as "free_points_month"
+# 8.7 (the owner, 19 Dec 2026 19:37: "For the rest of the Ai features, they shouldn't be free, give two free points for
+# every month"): Free gets 2 points every calendar month (UTC), once per phone as before (trial_blocked); they are
+# counted in trial_points_used for the month named by free_month. No longer 3 once (8.2).
+FREE_MONTH_POINTS = 2
+FREE_TRIAL_POINTS = FREE_MONTH_POINTS   # the old name (3 once in 8.2 to 8.6); older apps read "trial_points"
 FREE_MONTH_RESEARCH = 0     # 8.1 (the owner, 5 Dec 2026): research tools for paid plans only; Free had 2 research uses a month
 TRIAL_POINTS = FREE_TRIAL_POINTS   # the old name; older apps read "trial_points" from /api/paystack/config
 SCHOLAR_DAY_CAP = 150      # the most points any pass spends in one day (catches runaway or automated use); 8.3: 60 -> 150,
@@ -1103,6 +1109,12 @@ def init_db():
             # 8.3: the pass that ended last (its plan and when), kept when the account goes back to Free, so the app can say so
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS pass_ended_plan TEXT")
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS pass_ended_at TIMESTAMPTZ")
+            # 8.7: the first day of the month whose free Chapter One was written (FREE_CHAPTERS_MONTH)
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_ch1_at DATE")
+            # 8.7: an account without an email, and the keyed hash of the key on its phone
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_guest BOOLEAN NOT NULL DEFAULT FALSE")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS guest_key_hash TEXT")
+            cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_guest_key ON users (guest_key_hash) WHERE guest_key_hash IS NOT NULL")
             cur.execute("SELECT 1 FROM app_flags WHERE name = 'trial82'")
             if not cur.fetchone():
                 cur.execute("UPDATE users SET trial_once_used = LEAST(%s, COALESCE(trial_points_used, 0)) "
@@ -1584,7 +1596,21 @@ if os.environ.get("EMAIL_LOGIN_CHECK", "on") != "off":
     threading.Thread(target=_check_email_login, daemon=True).start()
 
 
+GUEST_DOMAIN = "@guest.invalid"     # 8.7: an account without an email; ".invalid" can never be a real address
+
+
+def _is_guest(row):
+    """8.7: an account without an email (kept by a key on its phone)."""
+    try:
+        return bool(row is not None and row.get("is_guest"))
+    except Exception:
+        return False
+
+
 def send_email(to_email, subject, body, html=None):
+    if str(to_email or "").strip().lower().endswith(GUEST_DOMAIN):
+        logger.info("Email: not sent (an account without an email)")
+        return
     if not _email_ready():
         raise ConversionError("Email sending isn't configured on the server yet")
     if BREVO_API_KEY:
@@ -1731,7 +1757,7 @@ def _active_code(user_id):
 def _verify_info(row, sent=None):
     """What the app needs to show the 'confirm your email' screen."""
     need = _needs_verification(row)
-    info = {"required": need, "email": row["email"] if row else None}
+    info = {"required": need, "email": row["email"] if row and not _is_guest(row) else None}
     if sent is not None:
         info["sent"] = sent
     return info
@@ -2172,7 +2198,7 @@ def _points_given(row):
     try:
         plan = effective_plan(row)
         if plan == "free":
-            return FREE_TRIAL_POINTS
+            return FREE_MONTH_POINTS
         return max(int(row.get("pass_points_given") or 0), int(row.get("pass_points") or 0))
     except Exception:
         return 0
@@ -2183,7 +2209,7 @@ def _points_period(row):
     once, so their reminders belong to the trial, not to a month."""
     try:
         if effective_plan(row) == "free":
-            return "free-trial"
+            return "free-" + _month_start().isoformat()     # 8.7: a month's
         exp = row.get("plan_expires_at")
         given = int(row.get("pass_points_given") or 0)
         return "pass-" + (exp.isoformat() if exp else "") + "-" + str(given)
@@ -2210,8 +2236,115 @@ def _free_state(row):
     month = _month_start()
     same = get("free_month") == month
     research_used = int(get("free_research_used") or 0) if same else 0
-    points_left = 0 if get("trial_blocked") else max(0, FREE_TRIAL_POINTS - int(get("trial_once_used") or 0))
+    # 8.7: the month's free points (FREE_MONTH_POINTS), as from 4.5 to 8.1
+    points_left = 0 if get("trial_blocked") else max(0, FREE_MONTH_POINTS - (int(get("trial_points_used") or 0) if same else 0))
     return points_left, max(0, FREE_MONTH_RESEARCH - research_used), _next_month_start()
+
+
+# 8.7 (the owner, 19 Dec 2026 19:37: "The free research should be able to do only a very complete chapter one and cover the
+# rest of the space with blurriness while informing the user to upgrade to Scholar", and his answer "Once a month"): an
+# account with no research of its own (Free, Month) writes one complete Chapter One a calendar month (UTC), taking no
+# points: a research proposal's Chapter One, or the first chapter of an automatic research writing. users.free_ch1_at is
+# the first day of the month whose Chapter One was written: set before the writing (two at once can't both have it) and
+# given back when nothing came.
+FREE_CHAPTERS_MONTH = 1
+FREE_CH1 = "free_ch1"           # what write_endpoint says it took: this month's free Chapter One, not points
+
+
+def _cedis(pesewas):
+    """8.7: a price in pesewas, as the app writes it: GH₵567, GH₵75.60, GH₵1,200."""
+    p = int(pesewas or 0)
+    return "GH₵" + (f"{p // 100:,}" if p % 100 == 0 else f"{p / 100:,.2f}")
+
+
+def _research_offer_words():
+    """8.7: what research comes with, in one plain sentence (the app shows the same, from _research_offer_told)."""
+    y, h, r = PAYSTACK_PLANS["year"], PAYSTACK_PLANS["half"], PAYSTACK_PLANS["research"]
+    return (f"Scholar Year ({_cedis(y[0])}) writes {_works_words(PASS_RESEARCH_POINTS['year'], noun=True).replace('one full', 'a whole')}; "
+            f"Half year ({_cedis(h[0])}) gives {PASS_RESEARCH_POINTS['half']} points for research parts; a full research by itself "
+            f"is {_cedis(r[0])}. Free and Month write one complete Chapter One each month.")
+
+
+def _research_offer_told():
+    """8.7: the same offer, as numbers for the app."""
+    return {"year": {"amount_ghs": PAYSTACK_PLANS["year"][0] / 100, "points": PAYSTACK_PLANS["year"][2], "research_points": PASS_RESEARCH_POINTS["year"]},
+            "half": {"amount_ghs": PAYSTACK_PLANS["half"][0] / 100, "points": PAYSTACK_PLANS["half"][2], "research_points": PASS_RESEARCH_POINTS["half"]},
+            "research": {"amount_ghs": PAYSTACK_PLANS["research"][0] / 100, "points": PAYSTACK_PLANS["research"][2]},
+            "full_points": RESEARCH_FULL, "part_points": POINTS_WRITE, "chapter_month": FREE_CHAPTERS_MONTH,
+            "chapter_back": _next_month_start().isoformat()}
+
+
+def _free_ch1_blocked(row):
+    """8.7: a Free account on a phone whose free points belong to another account has no free Chapter One either."""
+    try:
+        return bool(row is not None and row.get("trial_blocked") and effective_plan(row) == "free")
+    except Exception:
+        return False
+
+
+def _free_ch1_left(row):
+    """1 while this month's free Chapter One is still to be written (an account with no research of its own), else 0."""
+    try:
+        if row is None or _research_plan(row) or _free_ch1_blocked(row) or _is_guest(row):
+            return 0
+        return 0 if row.get("free_ch1_at") == _month_start() else FREE_CHAPTERS_MONTH
+    except Exception:
+        return 0
+
+
+def _free_ch1_take(user):
+    """Takes this month's free Chapter One in one update: True when it was still there."""
+    month = _month_start()
+    if _free_ch1_blocked(user) or _is_guest(user):
+        return False
+    try:
+        conn = get_db()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE users SET free_ch1_at = %s WHERE id = %s AND free_ch1_at IS DISTINCT FROM %s RETURNING id",
+                            (month, user["id"], month))
+                return cur.fetchone() is not None
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"This month's free Chapter One couldn't be taken: {_why(e)}")
+        return False
+
+
+def _free_ch1_give_back(user):
+    """A free Chapter One that never arrived is given back."""
+    try:
+        conn = get_db()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE users SET free_ch1_at = NULL WHERE id = %s AND free_ch1_at = %s", (user["id"], _month_start()))
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"This month's free Chapter One couldn't be given back: {_why(e)}")
+
+
+def _free_ch1_used_reply(feature, user=None):
+    if _is_guest(user):
+        return jsonify({"error": "Add your email to get your free Chapter One each month: it keeps your work safe too. "
+                                 + _research_offer_words(), "scholar_needed": True, "email_needed": True, "feature": feature,
+                        "offer": _research_offer_told()}), 402
+    if _free_ch1_blocked(user):
+        return jsonify({"error": "The free Chapter One is for one account on each phone, and this phone’s belongs to another "
+                                 "account. " + _research_offer_words(), "scholar_needed": True, "free_chapter_blocked": True,
+                        "feature": feature, "offer": _research_offer_told()}), 402
+    d = _next_month_start()
+    return jsonify({"error": f"This month’s free Chapter One is written. The next one comes on {d.day} {d.strftime('%B')}. "
+                             + _research_offer_words(), "scholar_needed": True, "free_chapter_used": True, "feature": feature,
+                    "offer": _research_offer_told()}), 402
+
+
+def _write_refund(user, charged_from):
+    """8.7: what a research writing that never arrived gives back: this month's free Chapter One, or its points."""
+    if str(charged_from) == "free_ch1":
+        _free_ch1_give_back(user)
+    else:
+        _refund_sage_message(user, charged_from, POINTS_WRITE, research=True)
 
 
 def _research_full(row):
@@ -2274,6 +2407,23 @@ def research_plan_required(fn):
     return wrapper
 
 
+def research_or_free_chapter(fn):
+    """8.7: the steps that set up a research proposal (topics, the plan, the checks, the template): open with research of
+    one's own, or while this month's free Chapter One (Free, Month) is still to be written."""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if request.method == "OPTIONS":
+            return "", 204
+        user = getattr(request, "current_user", None)
+        if user is not None and not _research_plan(user):
+            if not _free_ch1_left(user):
+                return _free_ch1_used_reply("Research proposal", user)
+            if _free_ai_paused():
+                return _points_reply(_free_paused_error())
+        return fn(*args, **kwargs)
+    return wrapper
+
+
 def _research_left(row, own=False):
     """How many points may still go on research on the running pass: a number on Month and Half year (5.0) — the
     pass's own research points plus those that never end (own=True: the pass's own only) — and None when there is no
@@ -2322,7 +2472,12 @@ def user_row_to_dict(row):
         "trial_blocked": bool(row.get("trial_blocked")) if hasattr(row, "get") else False,
         # 4.5: Free's month — 5 points, at most 2 research writings, back on the first day of next month
         "free_points_month": FREE_MONTH_POINTS,
-        "trial_once": True,                             # 8.2: Free's points are a trial given once, not every month
+        "trial_once": False,                            # 8.7: Free's points come every month again (8.2 to 8.6: once)
+        # 8.7: this month's free Chapter One (Free and Month), and when the next one comes
+        "free_chapter_left": _free_ch1_left(row),
+        "free_chapter_blocked": _free_ch1_blocked(row),
+        "free_chapter_needs_email": _is_guest(row),
+        "free_chapter_month": FREE_CHAPTERS_MONTH,
         "free_research_left": _free_state(row)[1],
         "research_open": _research_plan(row),          # 8.1: research tools for paid plans only
         "free_research_month": FREE_MONTH_RESEARCH,
@@ -2356,7 +2511,8 @@ def user_row_to_dict(row):
         "packs": _packs_told(), "research_full_points": RESEARCH_FULL,
         "id": row["id"],
         "name": row["name"],
-        "email": row["email"],
+        "email": "" if _is_guest(row) else row["email"],
+        "is_guest": _is_guest(row),                     # 8.7: an account without an email
         "plan": effective_plan(row),
         "plan_expires_at": exp.isoformat() if exp and not _pass_expired(row) else None,
         # 8.3 (the owner, 12 Dec 2026: "when a users subscription is due they can't use again. And there should be a flash of
@@ -3066,12 +3222,12 @@ def _free_ai_paused():
 
 
 FREE_PAUSED_WORDS = ("Ramz’s free points are resting for now: they are kept for you. Scholar Month opens Ramz straight away "
-                     "(GH₵{ghs} for {points} points).")
+                     "({ghs} for {points} points).")
 
 
 def _free_paused_error():
     month = PAYSTACK_PLANS["month"]
-    e = PointsError(FREE_PAUSED_WORDS.format(ghs=f"{month[0] // 100:.0f}", points=month[2]))
+    e = PointsError(FREE_PAUSED_WORDS.format(ghs=_cedis(month[0]), points=month[2]))
     e.extra = dict(PointsError.extra, free_paused=True)
     return e
 
@@ -6812,6 +6968,121 @@ def signup():
     return jsonify({"token": _token_for(row), "user": user_row_to_dict(row), "verify": _verify_info(row, sent)})
 
 
+def _guest_key_hash(key):
+    return hmac.new((SECRET_KEY or "docente").encode(), f"guest:{key}".encode(), hashlib.sha256).hexdigest()
+
+
+def _guest_by_key(key):
+    if not key or len(key) > 200:
+        return None
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM users WHERE guest_key_hash = %s AND is_guest", (_guest_key_hash(key),))
+            return cur.fetchone()
+    finally:
+        conn.close()
+
+
+@app.route("/api/auth/guest", methods=["POST", "OPTIONS"])
+@limiter.limit("10 per minute; 40 per hour; 200 per day")    # as sign-up: a class may start together on one network
+def guest_start():
+    """8.7 (the owner, 19 Dec 2026: "Make it very easy for users to use the app. Even without their email. But their
+    privacy would be limited in that case."): a new account without an email, kept by a key on the person's phone.
+    Whoever has the phone can open it, it can't be brought back if the key is lost, and nothing is ever mailed to it.
+    Free's points apply as they are (2 a month, one account on each phone); the free Chapter One needs an email."""
+    if request.method == "OPTIONS":
+        return "", 204
+    if not DATABASE_URL or not SECRET_KEY:
+        return jsonify({"error": "Accounts aren't configured on the server yet"}), 500
+    name = re.sub(r"\s+", " ", _text(_json_body().get("name")).strip())[:60] or "Guest"
+    key = secrets.token_urlsafe(32)
+    row = None
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            for _ in range(3):
+                try:
+                    cur.execute("INSERT INTO users (name, email, password_hash, referral_code, email_verified, is_guest, guest_key_hash) "
+                                "VALUES (%s, %s, NULL, %s, TRUE, TRUE, %s) RETURNING *",
+                                (name, f"guest-{secrets.token_hex(12)}{GUEST_DOMAIN}", generate_referral_code(name), _guest_key_hash(key)))
+                    row = cur.fetchone()
+                    break
+                except psycopg2.errors.UniqueViolation:
+                    conn.rollback()
+    finally:
+        conn.close()
+    if row is None:
+        return jsonify({"error": "Please try again."}), 409
+    logger.info(f"Account {row['id']} started without an email")
+    return jsonify({"token": _token_for(row), "user": user_row_to_dict(row), "guest_key": key})
+
+
+@app.route("/api/auth/guest/resume", methods=["POST", "OPTIONS"])
+@limiter.limit("30 per minute; 300 per hour")
+def guest_resume():
+    """8.7: the account without an email that this phone's key keeps, opened again (only that: never a new one)."""
+    if request.method == "OPTIONS":
+        return "", 204
+    if not DATABASE_URL or not SECRET_KEY:
+        return jsonify({"error": "Accounts aren't configured on the server yet"}), 500
+    key = _text(_json_body().get("key")).strip()
+    row = _guest_by_key(key)
+    if not row:
+        return jsonify({"error": "This phone's account without an email isn't there any more.", "gone": True}), 404
+    return jsonify({"token": _token_for(row), "user": user_row_to_dict(row), "guest_key": key})
+
+
+@app.route("/api/auth/guest/email", methods=["POST", "OPTIONS"])
+@limiter.limit("10 per hour", key_func=_account_or_ip_key)
+@auth_required
+def guest_add_email():
+    """8.7: an account without an email gets one, and a password: it becomes an ordinary account, with everything in it."""
+    user = request.current_user
+    if not _is_guest(user):
+        return jsonify({"error": "This account already has an email."}), 400
+    data = _json_body()
+    name = _text(data.get("name")).strip() or user["name"]
+    email = _text(data.get("email")).strip().lower()
+    password = _text(data.get("password"))
+    if not email or not password:
+        return jsonify({"error": "Your email and a password are both needed."}), 400
+    if len(name) > 200:
+        return jsonify({"error": "That name is too long (200 characters max)"}), 400
+    if len(email) > 254 or not _valid_new_email(email) or email.endswith(GUEST_DOMAIN):
+        return jsonify({"error": "That doesn't look like a valid email", "field": "email"}), 400
+    if len(password) < 8:
+        return jsonify({"error": "Password must be at least 8 characters", "field": "password"}), 400
+    if len(password) > 200:
+        return jsonify({"error": "That password is too long (200 characters max)", "field": "password"}), 400
+    if _weak_password(password, email, name):
+        return jsonify({"error": WEAK_PASSWORD_SAY, "weak": True, "field": "password"}), 400
+    taken = "An account with that email already exists. Sign in to it instead, or use another email."
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM users WHERE email = %s", (email,))
+            if cur.fetchone():
+                return jsonify({"error": taken, "field": "email"}), 409
+            try:
+                cur.execute("UPDATE users SET name = %s, email = %s, password_hash = %s, is_guest = FALSE, guest_key_hash = NULL, "
+                            "email_verified = %s WHERE id = %s AND is_guest RETURNING *",
+                            (name, email, _pw_hash(password), not _email_configured(), user["id"]))
+                row = cur.fetchone()
+            except psycopg2.errors.UniqueViolation:
+                conn.rollback()
+                return jsonify({"error": taken, "field": "email"}), 409
+    finally:
+        conn.close()
+    if row is None:
+        return jsonify({"error": "This account already has an email."}), 400
+    sent = None
+    if _needs_verification(row):
+        sent, _, _ = _send_verification_code(row)
+    logger.info(f"Account {row['id']} added an email")
+    return jsonify({"token": _token_for(row), "user": user_row_to_dict(row), "verify": _verify_info(row, sent)})
+
+
 @app.route("/api/auth/login", methods=["POST", "OPTIONS"])
 # 7.9: a whole class on one school network, or thousands of phones behind one mobile network's address, sign in from the
 # same address: the limit per address is wide (it stops one machine hammering), and each account is guarded on its own
@@ -7495,6 +7766,19 @@ def update_profile():
     name = _text(data.get("name")).strip()
     email = _text(data.get("email")).strip().lower()
     me_row = request.current_user
+    if _is_guest(me_row):
+        if email:
+            return jsonify({"error": "Add your email with Keep this account, in You.", "email_needed": True}), 400
+        if not name or len(name) > 200:
+            return jsonify({"error": "Please type a name (200 characters at most)."}), 400
+        conn = get_db()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE users SET name = %s WHERE id = %s RETURNING *", (name, me_row["id"]))
+                row = cur.fetchone()
+        finally:
+            conn.close()
+        return jsonify({"user": user_row_to_dict(row)})
     if not name or not email:
         return jsonify({"error": "Name and email are required"}), 400
     if len(name) > 200:
@@ -7882,16 +8166,19 @@ PAYSTACK_PLANS = {
     # 10:05), 60 of them for research (six months of Month's 10); Year unchanged, with no research limit
     # (PASS_RESEARCH_POINTS)
     # 6.2 (the owner, 15 Nov 2026): every pass halved: Month 50, Half year 310, Year 780; prices unchanged
-    "month": (16000, 30, 50),
-    "half": (48000, 182, 310),
-    "year": (120000, 365, 780),
+    # 8.7 (the owner, 19 Dec 2026: "1 dollar for 10 dollars ... month will be 75.60", his choice "Cheaper, fewer points"):
+    # each point brings in at least 10 times what the AI service costs (money82.TARGET) at the same points per feature as
+    # 8.3, so a point sells for twice 8.3's cheapest (about GH₵3.08); a pass bought before keeps what it was bought with
+    "month": (7560, 30, 24),
+    "half": (22680, 182, 73),
+    "year": (56700, 365, 184),
     # 4.1 to 4.6: no longer sold, kept so a pass bought then still applies
     "day": (2000, 1, 40),
     "week": (6000, 7, 150),
     "semester": (48000, 120, 1400),
     "points": (4000, 0, 100),
     # 7.0: a full research bought by itself (no days: points that never end, all of them usable on research)
-    "research": (30000, 0, RESEARCH_PACK),
+    "research": (32500, 0, RESEARCH_PACK),      # 8.7: GH₵300 -> GH₵325 (10 times, like the passes)
     # earlier plans: no longer sold, kept so an older payment still applies
     "monthly": (10000, 30, 400),
     "halfyear": (40000, 182, 1600),
@@ -8104,7 +8391,7 @@ def paystack_config():
         "free_points": FREE_MONTH_POINTS, "free_research": FREE_MONTH_RESEARCH,
         # 8.2: Free's points are a trial given once (not every month); what each action takes (the app shows it before
         # anything is asked for); and whether free trials are paused for now
-        "trial_once": True, "prices": POINTS_TOLD, "correct_words": CORRECT_WORDS_PER, "qual_words": QUAL_WORDS_PER_POINT,
+        "trial_once": False, "free_chapter_month": FREE_CHAPTERS_MONTH, "prices": POINTS_TOLD, "correct_words": CORRECT_WORDS_PER, "qual_words": QUAL_WORDS_PER_POINT,
         "free_paused": bool(DATABASE_URL) and _free_ai_paused(),
     })
 
@@ -8124,6 +8411,8 @@ def paystack_initialize():
     user = request.current_user
     if plan in PRO_PLANS and user.get("plan") in PRO_PLANS and _owns_store_plan(user["id"]):
         return jsonify({"error": "You already have Scholar through the App Store or Google Play; manage it there."}), 409
+    if _is_guest(user):
+        return jsonify({"error": "Add your email to pay: your receipt and your pass are kept with it.", "email_needed": True}), 400
     friend_code = _clean_code((request.get_json(silent=True) or {}).get("referral_code"))
     amount = PAYSTACK_PLANS[plan][0]
     reference = f"dct_{user['id']}_{secrets.token_hex(6)}"
@@ -8802,7 +9091,7 @@ def _points_reply(e):
 def _no_points_error(row, points):
     plan = effective_plan(row)
     month = PAYSTACK_PLANS["month"]
-    offer = f"Scholar Month is GH₵{month[0] // 100:.0f} for {month[2]} points"
+    offer = f"Scholar Month is {_cedis(month[0])} for {month[2]} points"
     if plan == "free":
         ended = _pass_ended(row)
         if ended:                   # 8.3: the pass ended, so its points and Scholar tools are locked
@@ -8811,8 +9100,8 @@ def _no_points_error(row, points):
             return e
         if row.get("trial_blocked"):
             return PointsError(f"This phone’s free points belong to another account. {offer}.")
-        # 8.2: Free's points are a trial, given once
-        return PointsError(f"You’ve used your {FREE_TRIAL_POINTS} free points. {offer}.")
+        # 8.7: Free's points come every month
+        return PointsError(f"You’ve used this month’s {FREE_MONTH_POINTS} free points. They come back on {_free_back_words()}. {offer}.")
     return PointsError(f"Your pass has no points left. A new pass adds its points on top: {offer}.")
 
 
@@ -8829,7 +9118,7 @@ class ResearchPointsError(PointsError):
 
 def _research_pack_words():
     pack = PAYSTACK_PLANS["research"]
-    return f"A full research (GH₵{pack[0] // 100:.0f}) adds {pack[2]} research points that never end."
+    return f"A full research ({_cedis(pack[0])}) adds {pack[2]} research points that never end."
 
 
 _WORKS_WORDS = ("no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
@@ -8853,9 +9142,7 @@ def _research_points_error(left, points, never_had=False):
     left = max(0, int(left or 0))
     rest = "Your other points still work on everything else in Ramz."
     if left <= 0 and never_had:
-        e = ResearchPointsError(f"Research comes with Scholar Half year ({_works_words(PASS_RESEARCH_POINTS['half'])}) and Year "
-                                f"({_works_words(PASS_RESEARCH_POINTS['year'], noun=False)}), or with a full research "
-                                f"bought by itself (GH₵{PAYSTACK_PLANS['research'][0] // 100:.0f}). " + rest)
+        e = ResearchPointsError(_research_offer_words() + " " + rest)
     elif left <= 0:
         e = ResearchPointsError("This pass’s research points are used. " + _research_pack_words() + " " + rest)
     else:
@@ -9580,7 +9867,7 @@ def _scholar_gate(user, feature, research=False):
     """A JSON answer (402) when a Scholar feature is asked for and the account can't have it now; None when it may go
     on. Research writing (research=True): as often as the points allow on Half a year and Year; on Free, Month and the
     other passes while the month's research writings last (4.7)."""
-    month = PAYSTACK_PLANS["month"][0] // 100
+    month = _cedis(PAYSTACK_PLANS["month"][0])
     ended = _pass_ended(user)
     if research:
         if _research_open(user):
@@ -9594,9 +9881,9 @@ def _scholar_gate(user, feature, research=False):
     if _is_pro(user):
         return None
     if ended:                       # 8.3
-        return jsonify({"error": f"{_ended_words(ended)} {feature} is locked now. Renew it to carry on: Scholar Month is GH₵{month:.0f}.",
+        return jsonify({"error": f"{_ended_words(ended)} {feature} is locked now. Renew it to carry on: Scholar Month is {month}.",
                         "scholar_needed": True, "feature": feature, "pass_ended": ended}), 402
-    return jsonify({"error": f"{feature} is part of Scholar. Scholar Month is GH₵{month:.0f}; everything on your phone stays free.",
+    return jsonify({"error": f"{feature} is part of Scholar. Scholar Month is {month}; everything on your phone stays free.",
                     "scholar_needed": True, "feature": feature}), 402
 
 
@@ -16379,20 +16666,43 @@ def write_figures_rule(place=""):
 FREE_PART_WORDS = 500
 FREE_PLAN_MARK = "\u27e6plan\u27e7"
 _FREE_PLAN = re.compile(r"\s*\u27e6\s*plan\s*\u27e7\s*", re.I)
-FREE_REST = "On Free, Ramz writes the plan and the first part of a research work. The rest of this work is written with Scholar."
+# 8.7 (the owner, 19 Dec 2026: "a very complete chapter one", once a month): the first chapter is written whole.
+FREE_REST = "Your Chapter One is written. The rest of this work is written with Scholar."
 FREE_PART_RULE = (
-    "\n\nTHIS PERSON IS ON FREE, WHICH WRITES ONLY THE BEGINNING OF A RESEARCH WORK. Plan the whole piece first (its "
-    "sections, in order). Then write its title line, if it has one, and only its FIRST section, whole, in at most about "
-    f"{FREE_PART_WORDS} words, with its citations, ending at the end of that section. Write no later section, no conclusion, "
-    "and no sentence about what the later sections will say. After that section write the line "
-    f"{FREE_PLAN_MARK} and then the heading of every LATER section, one per line, as it would stand in the piece, and nothing "
-    "after them.")
+    "\n\nTHIS PERSON'S PLAN WRITES ONE CHAPTER OF A RESEARCH WORK: ITS CHAPTER ONE. Plan the whole piece first (its "
+    "chapters or sections, in order). Then write its title line, if it has one, and only its FIRST chapter (for a piece "
+    "without chapters, its first main section), complete and in full: every part such a chapter normally holds (for a "
+    "research work's introduction: the background, the statement of the problem, the objectives and research questions, "
+    "the significance, the scope and limitations, and the definitions of terms, where they belong), with its citations, "
+    "ending at the end of that chapter. Write no later chapter, no conclusion, and no sentence about what the later "
+    f"chapters will say. After that chapter write the line {FREE_PLAN_MARK} and then the heading of every LATER chapter or "
+    "section, one per line, as it would stand in the piece, and nothing after them.")
+
+
+FREE_CHAPTER_TOKENS = 7000      # 8.7: a whole Chapter One (about 5,000 words at most) in one answer
+FREE_CHAPTER_WAIT = 170         # seconds: the papers are found first, and the server lets a request run 240
+
+
+def _free_first_chapter(outline):
+    """8.7: how many lines of an outline make its first chapter: the first line and every line after it with the same
+    first number (1, 1.1, 1.1.2 ... until 2). At least one."""
+    def top(sec):
+        return str(sec.get("number") or "").split(".")[0]
+    if not outline:
+        return 0
+    first, n = top(outline[0]), 1
+    while n < len(outline) and top(outline[n]) == first:
+        n += 1
+    return n
 
 
 def _free_part(user):
-    """6.2: on Free, research writing wrote only the beginning of a work. 8.1: Free has no research of its own; research
-    points that never end pay for whole works, so nothing is cut short (FREE_PART_RULE and its helpers are kept, unused)."""
-    return False
+    """8.7: an account with no research of its own (Free, Month; research points that never end are research of one's
+    own) writes one complete Chapter One a month, taking no points; the rest of the work opens with Scholar."""
+    try:
+        return user is not None and not _is_owner(user) and not _research_plan(user)
+    except Exception:
+        return False
 
 
 def _free_work_key(topic, sub):
@@ -16433,7 +16743,8 @@ def _free_work_note(user, wp):
 
 
 def _free_rest_reply(feature="The rest of this research work"):
-    return jsonify({"error": FREE_REST, "scholar_needed": True, "free_rest": True, "feature": feature}), 402
+    return jsonify({"error": FREE_REST + " " + _research_offer_words(), "scholar_needed": True, "free_rest": True,
+                    "feature": feature, "offer": _research_offer_told()}), 402
 
 
 def _free_follow(history):
@@ -16527,11 +16838,9 @@ def write_endpoint():
         if str(data.get("language") or "English").strip().lower() not in ("", "english"):
             return jsonify({"error": "The results and discussion are written in English for now."}), 400
 
-    # 4.0: Evidence-Based Writing is Scholar's, and a draft costs POINTS_WRITE — taken before any call, given back on failure
-    gate = _scholar_gate(request.current_user, "Automatic research writing", research=True)
-    if gate:
-        return gate
-    # 6.2: on Free, only the beginning of a work: its first part (a proposal: its first part too)
+    # 8.7: an account with no research of its own (Free, Month) writes one complete Chapter One a month, taking no points:
+    # a proposal's Chapter One, or the first chapter of an automatic research writing. The rest of the work opens with
+    # Scholar (the app shows it blurred, with what it would take).
     free_part = _free_part(request.current_user)
     if free_part:
         if data.get("continue_previous") or _free_follow(history):
@@ -16541,12 +16850,22 @@ def write_endpoint():
             _part = str((data.get("proposal") or {}).get("part") or "ch1")
             if _keys and _part != _keys[0]:
                 return _free_rest_reply("The rest of this proposal")
-        if results_spec is not None and results_spec["part"] != "ch4":
-            return _free_rest_reply("The rest of these results")
-    try:
-        charged_from = _log_sage_message_and_consume(request.current_user, _write_points(results_spec), research=True)
-    except ConversionError as e:
-        return _points_reply(e)
+        if results_spec is not None:
+            return _free_rest_reply("Results and discussion")
+        if _free_ai_paused():
+            return _points_reply(_free_paused_error())
+        if not _free_ch1_take(request.current_user):
+            return _free_ch1_used_reply("Automatic research writing", request.current_user)
+        charged_from = FREE_CH1
+    else:
+        # 4.0: Evidence-Based Writing is Scholar's, and a draft costs POINTS_WRITE — taken before any call, given back on failure
+        gate = _scholar_gate(request.current_user, "Automatic research writing", research=True)
+        if gate:
+            return gate
+        try:
+            charged_from = _log_sage_message_and_consume(request.current_user, _write_points(results_spec), research=True)
+        except ConversionError as e:
+            return _points_reply(e)
     outline = parse_outline(topic)
 
     # Citation style and how recent the sources must be (both optional). 5.0: a style beyond the four is made and checked
@@ -16722,14 +17041,14 @@ def write_endpoint():
                 out["free_part"] = {"rest": rest, "words": None}
             return jsonify(out)
         except ConversionError as e:
-            _refund_sage_message(request.current_user, charged_from, POINTS_WRITE, research=True)
+            _write_refund(request.current_user, charged_from)
             why = str(e).strip()
             if "nothing was taken" not in why.lower():
                 why = (why if why.endswith((".", "!", "?")) else why + ".") + " Nothing was taken for this part."
             return jsonify({"error": why}), 502
         except Exception as e:
             logger.error(f"Results: a part failed unexpectedly: {_why(e)}", exc_info=True)
-            _refund_sage_message(request.current_user, charged_from, POINTS_WRITE, research=True)
+            _write_refund(request.current_user, charged_from)
             return jsonify({"error": "Ramz couldn’t write this part just now. Please try again; nothing was taken."}), 502
     # 5.4: a research proposal: one part (its own rules for what is cited and what is the person's plan)
     if proposal_plan is not None:
@@ -16740,14 +17059,14 @@ def write_endpoint():
                 out["free_part"] = {"rest": [p["label"] for p in _prop.parts(proposal_plan)[1:]], "words": None}
             return jsonify(out)
         except ConversionError as e:
-            _refund_sage_message(request.current_user, charged_from, POINTS_WRITE, research=True)
+            _write_refund(request.current_user, charged_from)
             why = str(e).strip()
             if "nothing was taken" not in why.lower():
                 why = (why if why.endswith((".", "!", "?")) else why + ".") + " Nothing was taken for this part."
             return jsonify({"error": why}), 502
         except Exception as e:
             logger.error(f"Proposal: a part failed unexpectedly: {_why(e)}", exc_info=True)
-            _refund_sage_message(request.current_user, charged_from, POINTS_WRITE, research=True)
+            _write_refund(request.current_user, charged_from)
             return jsonify({"error": "Ramz couldn’t write this part just now. Please try again; nothing was taken."}), 502
     _call_claude = globals()["call_claude"]
 
@@ -16866,7 +17185,7 @@ def write_endpoint():
                 "truncated": cont_result["stop_reason"] == "max_tokens" or cont_more,
             }, cont_sources, cont_cited, cite_plan, given, language=data.get("language"), made_in=style))
         except ConversionError as e:
-            _refund_sage_message(request.current_user, charged_from, POINTS_WRITE, research=True)
+            _write_refund(request.current_user, charged_from)
             return jsonify({"error": str(e)}), 502
 
     try:
@@ -16875,9 +17194,10 @@ def write_endpoint():
             # Cap section count so one request can't run unbounded.
             outline = outline[:14]
             free_rest = None
-            if free_part:                         # 6.2: Free writes the first section; the others are the plan
-                free_rest = [((s.get("number") or "") + " " + (s.get("heading") or "")).strip() for s in outline[1:]]
-                outline = outline[:1]
+            if free_part:                         # 8.7: Free and Month write the whole first chapter; the others are the rest
+                _first = _free_first_chapter(outline)
+                free_rest = [((s.get("number") or "") + " " + (s.get("heading") or "")).strip() for s in outline[_first:]]
+                outline = outline[:_first]
             combined_headings = "; ".join(s["heading"] for s in outline)
             if length_words > WRITE_ONE_WORDS:
                 extra = extra_fixed          # an outline is written section by section: the "in parts" rule isn't for it
@@ -16946,7 +17266,7 @@ def write_endpoint():
                 "references": build_references_list(sources, cited_all), "references_title": CS["heading"], "source_note": note["text"], "style": style,
                 "evidence": note.get("evidence") or [],
                 "title": next((s["heading"] for s in outline if s.get("level", 1) <= 1 and s.get("heading")), None),
-                **({"free_part": {"rest": free_rest, "words": FREE_PART_WORDS}} if free_part else {}),
+                **({"free_part": {"rest": free_rest, "words": None}} if free_part else {}),
             }, sources, cited_all, cite_plan, language=data.get("language"), made_in=style))
 
         # Chat mode (history present) and simple mode (first message, no history
@@ -17054,9 +17374,10 @@ def write_endpoint():
         result = call_claude(
             system_prompt=system_prompt,
             user_message=user_message,
-            max_tokens=4000,
+            max_tokens=FREE_CHAPTER_TOKENS if free_part else 4000,     # 8.7: room for a whole Chapter One
             use_search=False,
             return_meta=True,
+            **({"timeout": FREE_CHAPTER_WAIT} if free_part else {}),
         )
         raw_text, more_to_come = _write_more(result["text"].strip())
         truncated = (result["stop_reason"] == "max_tokens" or more_to_come) and not free_part
@@ -17098,10 +17419,10 @@ def write_endpoint():
             "evidence": note.get("evidence") or [],
             "title": _topic_title(topic) if not attachment else None,
             "truncated": truncated, "noted": noted, **({"memory_full": True} if memory_full else {}),
-            **({"free_part": {"rest": free_rest or [], "words": FREE_PART_WORDS}} if free_part else {}),
+            **({"free_part": {"rest": free_rest or [], "words": None}} if free_part else {}),
         }, sources, cited, cite_plan, language=data.get("language"), made_in=style))
     except ConversionError as e:
-        _refund_sage_message(request.current_user, charged_from, POINTS_WRITE, research=True)
+        _write_refund(request.current_user, charged_from)
         return jsonify({"error": str(e)}), 502
 
 
@@ -19582,7 +19903,7 @@ def _brief_reason_problem(why):
 @app.route("/api/brief/topics", methods=["POST", "OPTIONS"])
 @limiter.limit(BRIEF_LIMIT, key_func=_account_or_ip_key)
 @auth_required
-@research_plan_required
+@research_or_free_chapter
 @_turns("ai")
 def brief_topics():
     """Someone who isn't sure what to research: five topics to choose from, from what they study, do or care about."""
@@ -19665,7 +19986,7 @@ def _brief_clear_by_rule(text):
 @app.route("/api/brief/check", methods=["POST", "OPTIONS"])
 @limiter.limit(BRIEF_LIMIT, key_func=_account_or_ip_key)
 @auth_required
-@research_plan_required
+@research_or_free_chapter
 def brief_check():
     """Is what the person typed clear enough to start from? If not: one short question to ask them, with a wide range
     of answers to tap (they can always answer in their own words instead). When the check itself can't run, the answer
@@ -19763,7 +20084,7 @@ def _brief_review_needed(kind, b, heads):
 @app.route("/api/brief/review", methods=["POST", "OPTIONS"])
 @limiter.limit(BRIEF_LIMIT, key_func=_account_or_ip_key)
 @auth_required
-@research_plan_required
+@research_or_free_chapter
 def brief_review():
     """Before the person confirms: Ramz reads the whole brief the way a careful supervisor or editor would, and asks
     only for what is still vital (missing, unclear or at odds), each question with a wide range of answers to tap. Most
@@ -19867,7 +20188,7 @@ def _plan_pick(v, table):
 @app.route("/api/brief/plan", methods=["POST", "OPTIONS"])
 @limiter.limit(BRIEF_LIMIT, key_func=_account_or_ip_key)
 @auth_required
-@research_plan_required
+@research_or_free_chapter
 @_turns("ai")
 def brief_plan():
     """A research proposal's study plan, from the topic and what the person has said so far: a formal title, the main
@@ -20012,7 +20333,7 @@ def _brief_headings(text):
 @app.route("/api/brief/template", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
-@research_plan_required
+@research_or_free_chapter
 @_turns("ai")
 def brief_template():
     """The person's own template or guide (a Word file, a PDF, slides, plain text, a photo of a page…): its headings and
@@ -20960,6 +21281,20 @@ def research_endpoint():
 # 8.6 (the owner, 14 Dec 2026: "Make sure the AI only works at where it is needed in the app"): Ramz chooses the tool and its
 # settings by rules (server/plan86.py), no longer by asking the AI first: the AI is asked only for the work itself.
 REMY_PLAN_POINTS = {"quiz": POINTS_QUIZ_MIN, "deck": POINTS_DECK, "summarize": POINTS_SUMMARY, "write": POINTS_WRITE, "cite": POINTS_RESEARCH, "chat": POINTS_CHAT}
+NOTES_PLAN_KINDS = ("sheet", "map", "questions", "terms")
+
+
+def _plan_points(tool, params):
+    """8.6.1: what the plan's work will really take, as its card says it. Until 8.6.1 a quiz's card said the least a quiz
+    takes (2) whatever its number of questions (15 questions take 5: one for each 3), and study notes (a revision sheet, a
+    mind map, key terms, exam questions: 2) said a summary's 3."""
+    if tool == "quiz":
+        return _quiz_points((params or {}).get("count") or 8)
+    if tool == "summarize" and (params or {}).get("kind") in NOTES_PLAN_KINDS:
+        return POINTS_NOTES
+    return REMY_PLAN_POINTS.get(tool, 0)
+
+
 REMY_PLAN_SCHOLAR = {"write": "Automatic research writing", "cite": "Manual research writing"}
 @app.route("/api/remy/plan", methods=["POST", "OPTIONS"])
 @limiter.limit("90 per hour;400 per day", key_func=_account_or_ip_key)
@@ -21002,7 +21337,7 @@ def remy_plan():
         out.update({"tool": tool, "title": clip(obj.get("title"), 140) or "Ramz will do this", "detail": [clip(d, 160) for d in (obj.get("detail") or []) if clip(d, 160)][:4],
                     "params": {str(k)[:30]: (clip(v, 400) if isinstance(v, str) else v) for k, v in params.items() if k},
                     "next": [clip(n, 90) for n in (obj.get("next") or []) if clip(n, 90)][:3],
-                    "points": REMY_PLAN_POINTS.get(tool, 0)})
+                    "points": _plan_points(tool, params)})
         if tool in REMY_PLAN_SCHOLAR and not _is_pro(request.current_user) and not _research_open(request.current_user):
             out["scholar"] = REMY_PLAN_SCHOLAR[tool]
     try:

@@ -1217,6 +1217,11 @@ def figure_line(t, fno=None):
 
 def intro_line(n, who="", place="", valid_note=False):
     who = re.sub(r"\s+", " ", str(who or "")).strip() or "respondents"
+    try:    # 8.6: as typed in a form ("Undergraduate students …"), lower-cased in the middle of the sentence when it is no name
+        from proposal import _mid
+        who = _mid(who) or who
+    except Exception:
+        pass
     place = re.sub(r"\s+", " ", str(place or "")).strip()
     s = "This chapter presents the results of the study using descriptive statistics, based on responses from %d %s%s." % (n, who, (" of " + place) if place else "")
     if valid_note:

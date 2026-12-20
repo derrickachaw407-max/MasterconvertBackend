@@ -119,6 +119,13 @@ _DEMONYMS = {"ghanaian": "ghana", "nigerian": "nigeria", "kenyan": "kenya", "uga
              "palestinian": "palestine", "australian": "australia", "belgian": "belgium", "swiss": "switzerland",
              "austrian": "austria", "african": "africa", "asian": "asia", "european": "europe", "latin american": "latin america",
              "caribbean": "the caribbean", "middle eastern": "middle east", "sub-saharan": "sub-saharan africa"}
+# 8.7: the words for a region's people and things ("West African" is West Africa, not only Africa)
+_DEMONYMS.update({"west african": "west africa", "east african": "east africa", "north african": "north africa",
+                  "southern african": "southern africa", "central african": "central africa",
+                  "sub-saharan african": "sub-saharan africa", "south asian": "south asia", "east asian": "east asia",
+                  "southeast asian": "southeast asia", "south-east asian": "south-east asia", "central asian": "central asia",
+                  "western european": "western europe", "eastern european": "eastern europe",
+                  "north american": "north america", "south american": "south america", "central american": "central america"})
 # (the words that are also a language's name, "English", "French", "Chinese", "Swahili"…, are never read as a place:
 # "taught in English" says nothing of England)
 # a place and its other names (any of them in the evidence is the same place)

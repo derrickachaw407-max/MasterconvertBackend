@@ -10,8 +10,8 @@ import math
 import threading
 from datetime import datetime, timezone
 
-TARGET = 5.0                    # 8.3 (the owner, 12 Dec 2026 19:35: "Now make it 1 dollar for 5 dollars"): sales are at
-                                # least 5 times what the AI service is paid (8.2: 2 times, "1 dollar for 2 dollars")
+TARGET = 10.0                   # 8.7 (the owner, 19 Dec 2026 19:37: "I want it to be 1 dollar for 10 dollars"): sales are
+                                # at least 10 times what the AI service is paid (8.3: 5 times; 8.2: 2 times)
 PAYSTACK_FEE = 0.0195           # Paystack Ghana keeps 1.95% of each payment
 CEDIS_PER_USD = 12.55           # the forex bureaus' selling rate, 7 Dec 2026 (Render: CEDIS_PER_USD changes it)
 SEARCH_USD = 0.01               # one web search: $10 per 1,000

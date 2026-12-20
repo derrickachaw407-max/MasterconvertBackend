@@ -453,6 +453,28 @@ def _fmt(n):
     return "{:,}".format(int(n))
 
 
+# 8.6 (films): who will be studied, as the person typed it in a form ("Undergraduate students living in the halls"), is
+# written into the middle of a sentence ("is estimated to be 1,200 undergraduate students ..."). Its first word is
+# lower-cased only when it is a common word and nothing after it has a capital, so names stay ("Ghanaian nurses",
+# "University of Ghana students", "Senior High School students").
+_POP_COMMON = re.compile(r"^(?:undergraduate|postgraduate|graduate|students?|pupils?|learners?|trainees?|nurses?|midwives|midwife|doctors?|"
+                         r"teachers?|lecturers?|women|men|mothers?|fathers?|parents?|adults?|adolescents?|children|youths?|young|older|"
+                         r"elderly|pregnant|patients?|clients?|residents?|people|persons?|staff|workers?|employees?|farmers?|traders?|"
+                         r"first-year|second-year|third-year|fourth-year|final-year|junior|senior|secondary|primary|basic|tertiary|"
+                         r"university|college|health|healthcare|community|all|registered|married|single|rural|urban|female|male|"
+                         r"caregivers?|carers?|households?|families|heads?|members?|users?|customers?|athletes?|drivers?|vendors?|"
+                         r"artisans?|market|school|hospital|clinic|postnatal|antenatal|nursing|medical|pharmacy|level|form|class)$")
+
+
+def _mid(who):
+    w = str(who or "").strip()
+    words = w.split()
+    if (words and words[0][:1].isupper() and words[0][1:] == words[0][1:].lower() and _POP_COMMON.match(words[0].lower())
+            and not any(x[:1].isupper() for x in words[1:])):
+        return w[:1].lower() + w[1:]
+    return w
+
+
 def sample_size(plan):
     """How many people the study needs, worked out from what the person gave. Returns a dict:
       {"method": "yamane", "N", "e", "n", "steps": [...], "text": [paragraphs]}   a known population (Yamane)
@@ -462,7 +484,7 @@ def sample_size(plan):
       {"method": "given", "n"}                                                    the person's own number
     A sample size is always rounded UP to the next whole person: rounding down would give less precision than asked."""
     design, N, e = plan.get("design") or "", plan.get("pop_size") or 0, MARGIN
-    who = plan.get("population") or "participants"
+    who = _mid(plan.get("population")) or "participants"
     if plan.get("sample_given") and not N:
         n = plan["sample_given"]
         return {"method": "given", "n": n, "text": [
