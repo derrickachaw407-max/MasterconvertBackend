@@ -51,6 +51,7 @@ def results_to_docx(payload, out_dir):
             probe = os.path.join(out_dir, "layout")
             os.makedirs(probe, exist_ok=True)
             first = os.path.join(probe, "probe.docx")
+            cv._v91_black12(doc)
             doc.save(first)
             pages = cv._laid_out_pages(first, probe, heads, caps)
         except Exception as e:
@@ -59,6 +60,7 @@ def results_to_docx(payload, out_dir):
         doc, heads, caps = _build(payload, pages)
         if any(bm not in pages for bm, _ in heads):
             cv._ask_word_to_update(doc)
+        cv._v91_black12(doc)
         doc.save(out_path)
         return out_path
     finally:

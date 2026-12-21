@@ -12827,6 +12827,29 @@ def _v65_enforce(text, request_text, sources, style, deadline, report, allow_ski
             plan[i] = ("mark", final)                # 6.7: the one it leant on went: it stands on its own, as the second check read it
             ev_for[i] = (final, cites2)
             leaned += 1
+    # 9.1 (the owner, 21 Dec 2026: a proposal's background opened with "That review screened 6,108 articles…", the review
+    # itself having been taken out): a sentence that still leans on one that went, with no standalone form the second check
+    # backed, never stands as a dead end. A bare linking word in front ("However, …", "Moreover, …") is dropped; a sentence
+    # that points back at what went ("That review…", "These findings…", "Their…") goes too, and so on down the line.
+    try:
+        order = sorted(range(len(todo)), key=lambda i: todo[i][0])
+        for pos in range(1, len(order)):
+            i, pi = order[pos], order[pos - 1]
+            if plan.get(i, ("keep", None))[0] == "cut" or plan.get(pi, ("keep", None))[0] != "cut":
+                continue
+            if text[todo[pi][1]:todo[i][0]].strip():
+                continue
+            what, val = plan.get(i, ("keep", None))
+            cur = val if what == "mark" else text[todo[i][0]:todo[i][1]]
+            if not _v67_leans(cur):
+                continue
+            plain = _v91_unlink(cur)
+            if plain and not _v67_leans(plain):
+                plan[i] = ("mark", plain)
+            else:
+                plan[i] = ("cut", "leans on a sentence that went")
+    except Exception as e:
+        logger.error(f"Citations (writing, 9.1): sentences left leaning weren't looked at ({_why(e)})")
     kept = 0
     for i in sorted(range(len(todo)), key=lambda i: -todo[i][0]):
         a, b = todo[i]
@@ -13039,6 +13062,25 @@ def _v67_leans(sentence):
     """True when a sentence leans on the one before it ("Over 56% of those students…", "These findings…", "However, …")."""
     t = _v65.bare(sentence)
     return bool(_V67_LEAN_START.search(t) or _V67_LEAN_IN.search(t))
+
+
+_V91_LINK = re.compile(
+    r"^(\W*)(?:similarly|likewise|in\s+contrast|by\s+contrast|however|moreover|furthermore|additionally|also|in\s+addition|"
+    r"consequently|therefore|thus|hence|nevertheless|nonetheless|conversely|on\s+the\s+other\s+hand|in\s+the\s+same\s+vein|"
+    r"in\s+line\s+with\s+this|as\s+a\s+result|yet)\s*,?\s+", re.I)
+
+
+def _v91_unlink(sentence):
+    """9.1: the sentence without a bare linking word in front ("However, most students…" -> "Most students…"); "" when it
+    has none."""
+    t = str(sentence or "")
+    m = _V91_LINK.match(t)
+    if not m:
+        return ""
+    rest = t[m.end():]
+    if not rest.strip():
+        return ""
+    return m.group(1) + rest[:1].upper() + rest[1:]
 
 
 def _v67_words(t):

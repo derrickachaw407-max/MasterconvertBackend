@@ -38,6 +38,10 @@ from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
+import threading as _thr91
+import voices91 as _V91
+
+_V91_NOW = _thr91.local()       # 9.1: the design a deck is being built in (its type and its Morph)
 
 
 class StudioError(Exception):
@@ -3109,12 +3113,58 @@ _PML = "http://schemas.openxmlformats.org/presentationml/2006/main"
 
 
 def _morph_transition():
-    """PowerPoint's Morph, as PowerPoint writes it: the Choice for PowerPoint 2019 and later, a Fade for the rest."""
+    """PowerPoint's Morph, as PowerPoint writes it: the Choice for PowerPoint 2019 and later, a Fade for the rest. 9.1: a
+    Morph design's own length, going by object, word or letter as the design's motion does (1.6 s by object otherwise)."""
+    m = _V91.M.get(getattr(_V91_NOW, "key", None) or "")
+    dur, opt = m["ppt"] if m else (1600, "byObject")
     return etree.fromstring(
         '<mc:AlternateContent xmlns:mc="%s" xmlns:p="%s"><mc:Choice xmlns:p159="%s" Requires="p159">'
-        '<p:transition xmlns:p14="%s" spd="slow" p14:dur="1600"><p159:morph option="byObject"/></p:transition></mc:Choice>'
+        '<p:transition xmlns:p14="%s" spd="slow" p14:dur="%d"><p159:morph option="%s"/></p:transition></mc:Choice>'
         '<mc:Fallback><p:transition spd="slow"><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>'
-        % (_MC, _PML, _P159, _P14))
+        % (_MC, _PML, _P159, _P14, int(dur), opt))
+
+
+_V91_TITLE_OLD = {"Arial Black", "Bookman Old Style", "Calibri Light", "Georgia", "Trebuchet MS"}
+_V91_BODY_OLD = {"Calibri", "Tw Cen MT", "Franklin Gothic Book"}
+
+
+def _v91_type(prs, key):
+    """9.1: the design's own type (voices91): the theme's heading and body fonts, then every run on the slides, masters
+    and layouts that was set in the old title or body font; titles in capitals, bold and spaced out where the design
+    says (as run properties, so PowerPoint keeps them editable). Plain White and anything without a voice: as it was."""
+    lk = _V91.look(key or "")
+    if not lk:
+        return
+    tf, bf, caps, bold, spc = lk
+    A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    try:
+        theme_part = prs.slide_masters[0].part.part_related_by(RT.THEME)
+        xml = theme_part.blob.decode("utf-8")
+        xml = re.sub(r'(<a:majorFont>\s*<a:latin typeface=")[^"]*(")', lambda m: m.group(1) + tf + m.group(2), xml)
+        xml = re.sub(r'(<a:minorFont>\s*<a:latin typeface=")[^"]*(")', lambda m: m.group(1) + bf + m.group(2), xml)
+        theme_part._blob = xml.encode("utf-8")
+    except Exception:
+        pass
+    els = [s._element for s in prs.slides]
+    for master in prs.slide_masters:
+        els.append(master._element)
+        els += [lay._element for lay in master.slide_layouts]
+    for el in els:
+        for latin in list(el.iter("{%s}latin" % A)):
+            face = latin.get("typeface") or ""
+            rpr = latin.getparent()
+            if face in _V91_TITLE_OLD or face == "+mj-lt":
+                if face != "+mj-lt":
+                    latin.set("typeface", tf)
+                if rpr is not None and rpr.tag in ("{%s}rPr" % A, "{%s}defRPr" % A, "{%s}endParaRPr" % A) and rpr.get("i") != "1":
+                    if caps:
+                        rpr.set("cap", "all")
+                    if bold:
+                        rpr.set("b", "1")
+                    if spc:
+                        rpr.set("spc", str(spc))
+            elif face in _V91_BODY_OLD:
+                latin.set("typeface", bf)
 
 
 def _newer_transition(kind):
@@ -3321,6 +3371,17 @@ def _finish_slides(slides, sd):
 
 
 def build_template_deck(deck, out_dir, filename="Presentation.pptx"):
+    """9.1: as _build_template_deck, with the design's own type and Morph motion (voices91) while it is built."""
+    try:
+        k = ALIASES.get((deck or {}).get("template") or "student", (deck or {}).get("template") or "student") if isinstance(deck, dict) else ""
+        t = TEMPLATES.get(k) or {}
+        _V91_NOW.key = t.get("sk") or k
+        return _build_template_deck(deck, out_dir, filename)
+    finally:
+        _V91_NOW.key = None
+
+
+def _build_template_deck(deck, out_dir, filename="Presentation.pptx"):
     """deck: {
         template: one of TEMPLATES (or "student"/"tutor"),
         logo: data URL (optional), logo_on_all_slides: bool, slide_numbers: bool,
@@ -3383,6 +3444,10 @@ def build_template_deck(deck, out_dir, filename="Presentation.pptx"):
         safe += ".pptx"
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, safe)
+    try:
+        _v91_type(prs, getattr(_V91_NOW, "key", None))
+    except Exception:
+        pass                       # (the type is a finish: the deck is never lost for it)
     prs.save(out_path)
     return out_path
 
