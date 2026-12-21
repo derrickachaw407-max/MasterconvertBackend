@@ -571,6 +571,9 @@ POINTS_DEFENCE = 6               # 8.3: defence slides from research work (was P
 POINTS_ASSIST_ALL = 2            # 8.3: help with every slide (was 1)
 POINTS_MEET_NOTES = 2            # 8.3: meeting notes (was 1); a meeting agenda stays 1
 POINTS_WORD = 1                  # Ramz in Word
+POINTS_NATURAL = 1               # 8.8: Natural writing, for each NATURAL_WORDS_PER words (begun) of the text
+NATURAL_WORDS_PER = 300
+NATURAL_MAX_WORDS = 2400
 POINTS_WORD_CITED = 3            # 8.3: Ramz in Word writing with real sources (was 1)
 # 4.6: Research a question (RamzAI's Research) is 1 point (the owner, 9 Nov 2026: "1 point each time"); 8.2: 2; 8.3: 5
 POINTS_ASK_RESEARCH = 5
@@ -10090,6 +10093,23 @@ WORD_AI_ACTIONS = {
     "translate": ("Translate TEXT into LANGUAGE. Keep its paragraph breaks, headings and lists, and every number exactly as TEXT "
                   "gives it (digits stay digits: 38.5% may be written as LANGUAGE writes a decimal, never as another number)."),
     "explain": "Explain TEXT in plain words, in 3 to 6 sentences, for a student.",
+    # 8.8 (the owner, 21 Dec 2026: "give my app a humanizer"): Natural writing. Editing help: the person's own text, made to
+    # read as a careful person writes, with every fact kept (_WF_KEEP checks it). The app never promises what a checker says.
+    "natural": ("Rewrite TEXT so it reads as a careful, skilled person writes, not like a template, keeping its meaning, its "
+                "register (academic stays academic, with its hedges such as may and suggests) and its paragraph breaks, at about "
+                "the same length. Fix the patterns named in ASK when it names any, and always these: puffed-up importance "
+                "(testament, pivotal, crucial role, enduring legacy, rich tapestry); advert words (vibrant, boasts, nestled, "
+                "groundbreaking, seamless); stock words (delve, realm, landscape for a field, intricate, multifaceted, foster, "
+                "leverage, harness, underscore, showcase, garner, utilize); a vague comment tacked onto the end of a sentence "
+                "(', highlighting the importance of...', ', ensuring...'); 'not only... but also' and 'it is not X, it is Y' "
+                "shapes; lists of three added for rhythm; vague sources such as 'experts say' or 'studies show' (keep a citation "
+                "TEXT gives; never add one); 'serves as' or 'stands as' where 'is' will do; sentences opening with Moreover, "
+                "Furthermore or Additionally; stock summary openers (In conclusion, Overall); filler (it is important to note "
+                "that, in order to, due to the fact that); dashes used as punctuation; bold or heading marks; leftover chat lines "
+                "(Certainly!, I hope this helps); and sentences all of one length or all opening the same way. Use plain, "
+                "specific words and vary how long sentences are and how they begin. Keep every fact, figure, name, date, "
+                "technical term, citation and quotation exactly as TEXT gives it, and add no fact, source, example or opinion "
+                "of your own."),
 }
 # 3.15: the world's languages, most-spoken first, then regional ones (the app's Translate lists)
 WORD_AI_LANGS = (
@@ -10102,7 +10122,7 @@ WORD_AI_LANGS = (
 # "significant", "the most", "globally", the direction turned). A rewrite that does is asked for once more, told what changed;
 # then, if it still does, it isn't shown (the point is given back). A proofreader's fix that would change a figure or a year,
 # add or take away a "not", turn a word into its opposite, or make a claim stronger is not offered.
-_WF_KEEP = {"improve", "simpler", "formal", "friendly", "fix", "paraphrase", "academic", "confident", "plain", "bullets", "prose"}
+_WF_KEEP = {"natural", "improve", "simpler", "formal", "friendly", "fix", "paraphrase", "academic", "confident", "plain", "bullets", "prose"}
 _WF_NOTHING_NEW = _WF_KEEP | {"shorter", "longer", "summarize", "explain"}
 _WF_NEG = {"not", "no", "never", "none", "nobody", "nothing", "neither", "nor", "without"}
 _WF_OPP = [("increase", "decrease"), ("increased", "decreased"), ("increases", "decreases"), ("increasing", "decreasing"),
@@ -10535,8 +10555,13 @@ def word_ai_endpoint():
     if action == "translate" and lang not in WORD_AI_LANGS:
         return jsonify({"error": "Choose a language."}), 400
     cited = action == "write" and data.get("cite") is True and not _word_plain_kind(ask)       # 7.1: with real sources
+    n_words = len(re.findall(r"\w+", text))
+    if action == "natural" and n_words > NATURAL_MAX_WORDS:
+        return jsonify({"error": f"Ramz rewrites up to {NATURAL_MAX_WORDS:,} words at a time. Check a part of it."}), 400
+    points = (POINTS_NATURAL * max(1, -(-n_words // NATURAL_WORDS_PER)) if action == "natural"     # 8.8: by its length
+              else POINTS_WORD_CITED if cited else POINTS_WORD)
     try:
-        charged = _log_sage_message_and_consume(request.current_user, POINTS_WORD_CITED if cited else POINTS_WORD)
+        charged = _log_sage_message_and_consume(request.current_user, points)
     except ConversionError as e:
         return _points_reply(e)
     if action == "proofread":
@@ -10573,7 +10598,8 @@ def word_ai_endpoint():
     if text:
         material += "TEXT:\n" + text + "\n"
     try:
-        out = call_claude(system, material, max_tokens=2600 if action in ("write", "outline", "longer", "translate") else 1600,
+        out = call_claude(system, material, max_tokens=(min(4200, 2 * n_words + 500) if action == "natural" else 2600
+                                                        if action in ("write", "outline", "longer", "translate") else 1600),
                           feature="word-" + action)
     except ConversionError as e:
         _refund_sage_message(request.current_user, charged)
@@ -10590,7 +10616,8 @@ def word_ai_endpoint():
         try:
             out2 = tidy(call_claude(system + " Your first version changed what TEXT says: " + "; ".join(probs) + ". Write it again: "
                                     "every figure, year and claim exactly as TEXT gives it (as strong or as cautious), and nothing TEXT "
-                                    "doesn't say.", material, max_tokens=2600 if action in ("write", "outline", "longer", "translate") else 1600,
+                                    "doesn't say.", material, max_tokens=(min(4200, 2 * n_words + 500) if action == "natural" else 2600
+                                                                          if action in ("write", "outline", "longer", "translate") else 1600),
                                     feature="word-" + action))
         except ConversionError:
             out2 = ""
@@ -15014,7 +15041,11 @@ STYLE_PROSE = (
     "tapestry, testament, realm, landscape (meaning a field), pivotal, crucial role, vital role, multifaceted, intricate, "
     "nuanced, underscore, foster, leverage, harness, robust, seamless, holistic, embark, navigate (meaning deal with), "
     "unlock, elevate, in today's world, fast-paced, it is important to note, it is worth noting, a wide range of, in "
-    "conclusion, overall, ultimately, and sentences that open with Moreover, Furthermore or Additionally. Don't announce "
+    "conclusion, overall, ultimately, and sentences that open with Moreover, Furthermore or Additionally. 8.8: also no "
+    "'serves as' or 'stands as' where 'is' will do, no 'testament', 'vibrant', 'boasts', 'showcase', 'garner', no 'not "
+    "only... but also' or 'it's not X, it's Y' for effect, no list of three added for rhythm, no vague comment tacked onto "
+    "the end of a sentence (', highlighting...', ', ensuring...'), and no 'experts say' or 'studies show' without the "
+    "source. Don't announce "
     "what you are about to do, don't sum up what you did, and don't end with an offer. Never leave a placeholder ([Name], "
     "[insert], XX): write the real thing or leave it out. Get every fact right, and leave out anything you are not sure of. "
     "Write every word in the language of the piece: never let a word or a character of another language or script slip "
@@ -15024,7 +15055,8 @@ STYLE_WORDS = (
     "\n\nIN THE WORDS YOU WRITE (this always applies): no dashes as punctuation (no em dash, no en dash, no spaced hyphen "
     "used as a dash: brackets, a colon or commas instead, and 'to' or a plain hyphen for a range), no emoji, no bold or "
     "italic marks (any list or heading marks the instructions above ask for are fine), no stock phrases (delve, pivotal, "
-    "crucial role, multifaceted, foster, leverage, robust, seamless, holistic, in today's world, it is important to note) "
+    "crucial role, multifaceted, foster, leverage, robust, seamless, holistic, in today's world, it is important to note, "
+    "testament, vibrant, showcase, serves as for is, not only... but also, a vague ', highlighting...' ending) "
     "and no filler. Plain, specific, accurate words, every one in the language of the piece (never a word or a character "
     "of another language or script slipping in, unless it is a name, a title, a quotation or what the person asked for)."
 )
