@@ -68,6 +68,7 @@ import correct75 as _cw75                          # 7.5: Correct my work (a wor
 import results70 as _res70                        # 7.0: results, discussion, conclusion, recommendations: figures only by token
 import charts70 as _charts70                      # 7.0: the figures of a results chapter, drawn here
 import analyze80 as _az80                          # 8.0: the standard statistical tests, worked out by code (no AI)
+import analyze90 as _az90                          # 9.0: factor analysis, two-way ANOVA, partial correlation, risk, mediation, kappa
 import money82 as _m82                             # 8.2: what AI work really costs, and the room for work nobody paid for
 import plan86 as _plan86                           # 8.6: Ramz's planner by rules (no AI)
 import contextvars as _cv
@@ -1903,7 +1904,8 @@ def _security_mail(row, kind, to=None, extra=""):
 def _login_code_email(name, code, why):
     first = (str(name or "").strip().split() or ["there"])[0]
     reason = ("Someone typed a wrong password for your account several times, so signing in needs this code too."
-              if why == "throttle" else "Two-step sign-in is on for your account.")
+              if why == "throttle" else "You asked to sign in with a code instead of your password." if why == "email"
+              else "Two-step sign-in is on for your account.")
     text = (f"Hi {first},\n\nYour Academic-Home sign-in code is:\n\n    {code}\n\nIt expires in {LOGIN_CODE_MINUTES} minutes. "
             f"{reason}\n\nIf you weren't signing in, don't share this code: someone may know your password. Change it in "
             "Academic-Home (Your account, Sign-in and security).\n\n— Academic-Home")
@@ -2512,6 +2514,7 @@ def user_row_to_dict(row):
                       "name": PLAN_NAMES.get(k, "Points")} for k, v in PAYSTACK_PLANS.items() if k in PAYSTACK_ON_SALE},
         # 7.0: what is sold beside the passes (a full research), and how many research points one full research is
         "packs": _packs_told(), "research_full_points": RESEARCH_FULL,
+        "handout_ready": bool(_HANDOUT),                # 9.0: the research handout can be opened and sold
         "id": row["id"],
         "name": row["name"],
         "email": "" if _is_guest(row) else row["email"],
@@ -7189,6 +7192,8 @@ def login_code():
                                 "expired": not left}), 400
             cur.execute("DELETE FROM login_codes WHERE user_id = %s", (lc["user_id"],))
             cur.execute("DELETE FROM auth_events WHERE user_id = %s AND kind = 'pw_wrong'", (lc["user_id"],))
+            if lc["why"] == "email":                     # 9.0: the code came to this address, so the address is confirmed
+                cur.execute("UPDATE users SET email_verified = TRUE WHERE id = %s", (lc["user_id"],))
             if lc["why"] == "two_step" and data.get("remember") is True and lc.get("device_hash"):
                 cur.execute("INSERT INTO trusted_devices (user_id, device_hash) VALUES (%s, %s) "
                             "ON CONFLICT (user_id, device_hash) DO UPDATE SET created_at = now()", (lc["user_id"], lc["device_hash"]))
@@ -7236,6 +7241,39 @@ def login_code_resend():
         msg, status, wait = err
         return jsonify({"error": msg, "retry_after": wait}), status
     return jsonify({"sent": True, "email": _mask_email(row["email"]), "retry_after": LOGIN_CODE_RESEND_S})
+
+
+@app.route("/api/auth/email-code", methods=["POST", "OPTIONS"])
+@limiter.limit("10 per minute; 60 per hour")
+def email_code_start():
+    """9.0 (the owner, 21 Dec 2026: "upgrade the apps OTP and sign up and login system"): sign in with a 6-digit code sent
+    to the account's email, without the password. The code is finished at /api/auth/login-code, as any sign-in code is.
+    An account with two-step sign-in on still needs its password (the code alone would be one step, not two)."""
+    if request.method == "OPTIONS":
+        return "", 204
+    if not DATABASE_URL or not SECRET_KEY:
+        return jsonify({"error": "Accounts aren't configured on the server yet"}), 500
+    email = _text(_json_body().get("email")).strip().lower()
+    if not email or len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        return jsonify({"error": "Type the email address of your account.", "field": "email"}), 400
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM users WHERE email = %s", (email,))
+            row = cur.fetchone()
+    finally:
+        conn.close()
+    if not row or _is_guest(row):
+        return jsonify({"error": "No account uses that email. Check it for typos, or create an account.", "no_account": True, "field": "email"}), 404
+    if row.get("two_step"):
+        return jsonify({"error": "Two-step sign-in is on for this account, so signing in needs your password. A code follows it.",
+                        "password_needed": True}), 409
+    ticket, err = _send_login_code(row, "email", _device_hash(request.headers.get("X-Device", "")))
+    if err:
+        msg, status, wait = err
+        return jsonify({"error": msg, "retry_after": wait}), status
+    return jsonify({"sent": True, "ticket": ticket, "why": "email", "email": _mask_email(row["email"]),
+                    "minutes": LOGIN_CODE_MINUTES, "retry_after": LOGIN_CODE_RESEND_S})
 
 
 @app.route("/api/auth/forgot-password", methods=["POST", "OPTIONS"])
@@ -8189,6 +8227,11 @@ PAYSTACK_PLANS = {
     "yearly": (30000, 365, 3000),
 }
 PAYSTACK_ON_SALE = ("month", "half", "year")
+# 9.0 (the owner, 21 Dec 2026: "write a properly structured and organized research handout in chapters ... For users to
+# buy them for 98.90 Ghana cedis"): the research handout, bought once and kept (no days, no points)
+HANDOUT_PRICE = 9890
+PAYSTACK_PLANS["handout"] = (HANDOUT_PRICE, 0, 0)
+PLAN_NAMES["handout"] = "Research handout"
 # 7.0: what is sold beside the passes. Told to the app under "packs", not "plans": an app from before 7.0 lists every
 # entry of "plans" as a pass.
 PAYSTACK_PACKS = ("research",)
@@ -8409,9 +8452,13 @@ def paystack_initialize():
     if _from_store_app():
         return jsonify({"error": "In the Academic-Home app from a store, Scholar is bought through the App Store or Google Play."}), 403
     plan = str((request.get_json(silent=True) or {}).get("plan") or "")
-    if plan not in PAYSTACK_ON_SALE and plan not in PAYSTACK_PACKS:
+    if plan not in PAYSTACK_ON_SALE and plan not in PAYSTACK_PACKS and plan != "handout":
         return jsonify({"error": "Choose a Scholar pass (Month, Half year or Year) or a full research."}), 400
     user = request.current_user
+    if plan == "handout" and not _HANDOUT:
+        return jsonify({"error": "The research handout isn't on sale just yet. Please try again later."}), 503
+    if plan == "handout" and _handout_owned(user):
+        return jsonify({"error": "You already have the research handout. Open it from Research.", "owned": True}), 409
     if plan in PRO_PLANS and user.get("plan") in PRO_PLANS and _owns_store_plan(user["id"]):
         return jsonify({"error": "You already have Scholar through the App Store or Google Play; manage it there."}), 409
     if _is_guest(user):
@@ -8432,7 +8479,7 @@ def paystack_initialize():
     try:
         data = _paystack_call("POST", "/transaction/initialize", {
             "email": user["email"], "amount": amount, "currency": "GHS", "reference": reference,
-            "callback_url": f"{FRONTEND_URL.rstrip('/')}/?paystack=return",
+            "callback_url": f"{FRONTEND_URL.rstrip('/')}/?paystack=return" + ("&for=handout" if plan == "handout" else ""),
             "metadata": {"user_id": user["id"], "plan": plan,
                          "custom_fields": [{"display_name": "Academic-Home plan", "variable_name": "plan", "value": plan}]},
         })
@@ -8526,6 +8573,87 @@ def paystack_payments():
     return jsonify({"payments": [{
         "reference": r["reference"], "plan": r["plan"], "amount_ghs": r["amount"] / 100, "status": r["status"],
         "created_at": r["created_at"].isoformat() if r["created_at"] else None} for r in rows]})
+
+
+# ---------- 9.0: the research handout ----------
+HANDOUT_KEY = os.environ.get("HANDOUT_KEY", "").strip()
+
+
+def _handout_text():
+    """The handout's text. This repository is public, so the handout is kept in it locked (handout/research-handout.enc,
+    Fernet: AES with an HMAC) and the key is a Render setting, HANDOUT_KEY: only the server reads it, and only buyers get
+    the text. (A plain handout/research-handout.md is read instead when there is one: for local tests; it is never
+    committed, see .gitignore.)"""
+    base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "handout")
+    plain = os.path.join(base, "research-handout.md")
+    if os.path.exists(plain):
+        with open(plain, encoding="utf-8") as fh:
+            return fh.read()
+    if not HANDOUT_KEY:
+        logger.warning("Handout: HANDOUT_KEY isn't set on Render, so the research handout can't be opened or sold yet.")
+        return None
+    try:
+        from cryptography.fernet import Fernet
+        with open(os.path.join(base, "research-handout.enc"), "rb") as fh:
+            return Fernet(HANDOUT_KEY.encode()).decrypt(fh.read()).decode("utf-8")
+    except Exception as e:
+        logger.warning(f"Handout: couldn't unlock the research handout ({e.__class__.__name__}). Check HANDOUT_KEY on Render.")
+        return None
+
+
+def _handout_parts():
+    """the handout: its title, subtitle and parts (each a "# " heading and its text)"""
+    text = _handout_text()
+    if not text:
+        return None
+    title, subtitle, parts, cur = "", "", [], None
+    for line in text.splitlines():
+        if line.startswith("# "):
+            if not title:
+                title = line[2:].strip()
+                continue
+            cur = {"title": line[2:].strip(), "lines": []}
+            parts.append(cur)
+        elif cur is None:
+            if line.startswith("## ") and not subtitle:
+                subtitle = line[3:].strip()
+        else:
+            cur["lines"].append(line)
+    return {"title": title, "subtitle": subtitle,
+            "parts": [{"title": p["title"], "md": "\n".join(p["lines"]).strip()} for p in parts]}
+
+
+_HANDOUT = _handout_parts()
+
+
+def _handout_owned(user):
+    if not user:
+        return False
+    if _is_owner(user):
+        return True
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM paystack_payments WHERE user_id = %s AND plan = 'handout' AND status = 'success' LIMIT 1", (user["id"],))
+            return cur.fetchone() is not None
+    finally:
+        conn.close()
+
+
+@app.route("/api/handout", methods=["GET", "OPTIONS"])
+@limiter.limit(LIGHT_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+def handout_get():
+    """The research handout for whoever bought it; otherwise what it holds and its price (402)."""
+    if not _HANDOUT:
+        return jsonify({"error": "The research handout isn't ready yet. Please check back soon."}), 503
+    info = {"title": _HANDOUT["title"], "subtitle": _HANDOUT["subtitle"], "price_ghs": HANDOUT_PRICE / 100,
+            "contents": [p["title"] for p in _HANDOUT["parts"]], "pay": _paystack_on() and not _from_store_app()}
+    if not _handout_owned(request.current_user):
+        return jsonify(dict(info, owned=False)), 402
+    r = jsonify(dict(info, owned=True, parts=_HANDOUT["parts"]))
+    r.headers["Cache-Control"] = "no-store"
+    return r
 
 
 @app.route("/api/paystack/sync", methods=["POST", "OPTIONS"])
@@ -17458,6 +17586,28 @@ def write_endpoint():
         return jsonify({"error": str(e)}), 502
 
 
+# 9.0: the kinds of writing manual research writing plans, and the structure each usually follows
+GUIDE_KINDS = {
+    "essay": "introduction, the argument in themed sections, conclusion.",
+    "research proposal": "background, problem statement, aim, objectives and questions, short literature review and gap, methodology (design, population, sampling and sample size, instruments, validity and reliability, data collection, analysis plan, ethics), work plan.",
+    "whole project or thesis": "Chapter One introduction (background, problem, objectives, questions, significance, scope), Chapter Two literature review (concepts, theory, empirical studies, framework, gap), Chapter Three methodology, Chapter Four results, Chapter Five discussion, conclusion and recommendations.",
+    "chapter one (introduction)": "background narrowing from wide to the setting, statement of the problem, purpose, objectives, research questions, hypotheses where tested, significance, scope, limitations, definition of terms.",
+    "literature review": "conceptual review of the key ideas, theoretical framework, empirical review by theme or objective, conceptual framework, summary and gap.",
+    "methodology": "research approach and design, study area, population, sampling technique, sample size and its formula, instruments, pre-test, validity, reliability, data collection procedure, data analysis plan, ethical considerations.",
+    "results": "response rate, respondents' characteristics, results for each objective in order, hypothesis tests.",
+    "discussion": "each main finding against earlier studies (agreeing and disagreeing), explanations, implications, limitations.",
+    "conclusion and recommendations": "summary of the study, conclusions answering each question, recommendations tied to findings with who should act, further research.",
+    "abstract": "purpose, methods, main results, conclusion.",
+    "systematic review": "rationale and question (PICO or PEO), eligibility criteria, search strategy and databases, screening (PRISMA), quality appraisal, data extraction, synthesis, findings by theme, strength of evidence, gaps.",
+    "case study": "the case and its context, why it was chosen, sources of evidence, analysis by theme, lessons and transferability.",
+    "lab or experiment report": "aim and hypothesis, materials and methods, results, discussion of errors and meaning, conclusion.",
+    "policy brief": "the problem in brief, evidence, options with their costs and effects, recommendations.",
+    "journal article": "introduction with the gap, methods, results, discussion, conclusion (IMRaD).",
+    "concept note": "background, problem, objectives, approach, expected outcomes, budget outline.",
+}
+GUIDE_LONG = {"research proposal", "whole project or thesis", "methodology", "systematic review", "literature review"}
+
+
 # ---------- 4.0 Guided citing: statements with real references, one tap at a time ----------
 GUIDE_STATEMENTS = 10          # suggestions in one batch
 GUIDE_PAPERS = 12              # real papers searched for one batch
@@ -17500,16 +17650,27 @@ def guide_outline():
         charged_from = _log_sage_message_and_consume(request.current_user, POINTS_REMY, in_research=True)
     except ConversionError as e:
         return _points_reply(e)
+    # 9.0 (the owner, 21 Dec 2026: "Make the scope and abilities of the research options very very wide"): the kind of
+    # writing, the research design and the field shape the plan (a methodology chapter gets its design, population,
+    # sampling, instruments, validity, analysis and ethics; a literature review its theories and gap; and so on)
+    design = _guide_clip(data.get("design"), 60)
+    field = _guide_clip(data.get("field"), 80)
+    shape = GUIDE_KINDS.get(kind.lower())
+    most = 12 if kind.lower() in GUIDE_LONG else 8
     system = ("You help a researcher plan a piece of academic writing. Reply with one JSON object only, no code fences: "
-              '{"subtopics": [{"title": "...", "why": "..."}]}. Give 5 to 8 subtopics in the order the writing should run '
+              '{"subtopics": [{"title": "...", "why": "..."}]}. Give 5 to %d subtopics in the order the writing should run '
               "(background and definitions first, then the body, then gaps or implications). Each title is a heading of 2 to "
               "8 words in sentence case; each why is one sentence (at most 18 words) on what that part should establish. "
-              "Write in the topic's language. Never invent studies, numbers or names.")
+              "Write in the topic's language. Never invent studies, numbers or names." % most
+              + (" Follow the usual structure of this kind of writing: %s" % shape if shape else "")
+              + (" The study's design is %s: make the plan fit it." % design if design else "")
+              + (" The field is %s: use its usual terms." % field if field else ""))
     try:
         context = _guide_clip(data.get("context"), 700)      # 5.0: who it is for, as the person said before starting
         lang = re.sub(r"[^\w\s\-’'()]", "", str(data.get("language") or "")).strip()[:40]
         raw = call_claude(system + (f" Write the titles and the whys in {lang}." if lang and lang.lower() not in ("english", "en") else ""),
-                          f"Topic: {topic}\nKind of writing: {kind}" + (f"\nWritten for: {context}" if context else ""),
+                          f"Topic: {topic}\nKind of writing: {kind}" + (f"\nResearch design: {design}" if design else "")
+                          + (f"\nField: {field}" if field else "") + (f"\nWritten for: {context}" if context else ""),
                           max_tokens=900, feature="guide")
     except ConversionError as e:
         _refund_sage_message(request.current_user, charged_from, POINTS_REMY, in_research=True)
@@ -17522,7 +17683,7 @@ def guide_outline():
     if not subs:
         _refund_sage_message(request.current_user, charged_from, POINTS_REMY, in_research=True)
         return jsonify({"error": "Ramz couldn't outline that — try a few more words about the topic."}), 502
-    return jsonify({"topic": topic, "subtopics": subs[:8]})
+    return jsonify({"topic": topic, "subtopics": subs[:most]})
 
 
 def _c45_pick_papers(papers, known):
