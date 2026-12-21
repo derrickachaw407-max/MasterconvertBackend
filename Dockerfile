@@ -33,6 +33,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # the build by being missing from this list.
 # 3.15: and the JSON files (songs.json: the songs for Study music, edit it to change them)
 COPY *.py *.json ./
+COPY handout ./handout
 
 # 7.0: the server and every helper program it starts (LibreOffice, ffmpeg, the readers) run as an ordinary user, not
 # as root, and the server's own files are not theirs to change: a file that managed to take over a helper could then
