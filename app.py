@@ -509,7 +509,7 @@ RESEARCH_PLANS = PRO_PLANS        # 5.0 (the owner, 10 Nov 2026): every Scholar 
 # points: Half year still holds two (200 of its 310 points) and Year five (500 of its 780); bought by itself 105. The
 # plans' prices and points don't change, so the rest of a plan's points pay for everything else, at 8.3's prices too.
 # 8.7 (the owner, 19 Dec 2026, his choice "Cheaper, fewer points"): Half year GH₵226.80 = 73 points, all of which may go
-# on research (not a full research: one is RESEARCH_FULL points); Year GH₵567 = 184 points, one full research of them
+# on research (not a full research: one is RESEARCH_FULL points); Year GH₵567 = 184 points (9.2: GH₵450 = 146), one full research of them
 # (RESEARCH_FULL); Month none, as since 7.0 (Free and Month write one Chapter One a month: FREE_CHAPTERS_MONTH).
 PASS_RESEARCH_POINTS = {"month": 0, "half": 73, "year": 100, "research": 105}
 # 7.0 (the owner, 28 Nov 2026): "For scholar, I want monthly( no research) , half year( two full research), and
@@ -2515,6 +2515,7 @@ def user_row_to_dict(row):
         # 7.0: what is sold beside the passes (a full research), and how many research points one full research is
         "packs": _packs_told(), "research_full_points": RESEARCH_FULL,
         "handout_ready": bool(_HANDOUT),                # 9.0: the research handout can be opened and sold
+        "is_owner": _is_owner(row),                     # 9.2: can read the answer ratings (OWNER_EMAILS)
         "id": row["id"],
         "name": row["name"],
         "email": "" if _is_guest(row) else row["email"],
@@ -8212,7 +8213,10 @@ PAYSTACK_PLANS = {
     # 8.3, so a point sells for twice 8.3's cheapest (about GH₵3.08); a pass bought before keeps what it was bought with
     "month": (7560, 30, 24),
     "half": (22680, 182, 73),
-    "year": (56700, 365, 184),
+    # 9.2 (the owner, 21 Dec 2026: "Lower Year", then "GH₵450, 146 points"): Year cost more a day (GH₵1.55) than Half
+    # year (GH₵1.25); now about GH₵1.23 a day, and still the cheapest point (GH₵3.082, just above 8.7's 567/184 = 3.0815),
+    # so every point still brings in TARGET times its cost. A Year bought before keeps its 184 points.
+    "year": (45000, 365, 146),
     # 4.1 to 4.6: no longer sold, kept so a pass bought then still applies
     "day": (2000, 1, 40),
     "week": (6000, 7, 150),
@@ -8652,6 +8656,76 @@ def handout_get():
     if not _handout_owned(request.current_user):
         return jsonify(dict(info, owned=False)), 402
     r = jsonify(dict(info, owned=True, parts=_HANDOUT["parts"]))
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+# 9.2 (the owner, 21 Dec 2026: "Upgrade the entire app thoroughly"; shortlist item 7): people rate Ramz's answers as
+# Helpful or Not helpful, so the owner can see what to fix. One rating per person per answer (rating it again changes
+# it). Kept: the rating, an optional reason from a short list, the kind of answer, and the answer's first 600
+# characters (not the question). The owner's accounts are the ones in OWNER_EMAILS (_is_owner); the summary never
+# says who rated.
+FEEDBACK_REASONS = ("wrong", "long", "missed", "unclear", "other")
+FEEDBACK_KINDS = ("chat", "research", "writing", "slides", "quiz", "other")
+
+
+def _feedback_table(cur):
+    cur.execute("CREATE TABLE IF NOT EXISTS answer_feedback (user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, "
+                "answer_hash TEXT NOT NULL, rating SMALLINT NOT NULL, reason TEXT, kind TEXT NOT NULL DEFAULT 'chat', "
+                "answer TEXT NOT NULL, at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (user_id, answer_hash))")
+
+
+@app.route("/api/feedback", methods=["POST", "OPTIONS"])
+@limiter.limit("120 per hour", key_func=_account_or_ip_key)
+@auth_required
+def feedback_post():
+    d = request.get_json(silent=True) or {}
+    rating, answer = d.get("rating"), d.get("answer")
+    reason, kind = d.get("reason") or None, d.get("kind") or "chat"
+    if isinstance(rating, bool) or rating not in (1, -1):
+        return jsonify({"error": "Choose Helpful or Not helpful."}), 400
+    if not isinstance(answer, str) or not answer.strip():
+        return jsonify({"error": "That answer couldn't be found."}), 400
+    if reason is not None and (rating != -1 or reason not in FEEDBACK_REASONS):
+        return jsonify({"error": "Choose one of the reasons shown."}), 400
+    if kind not in FEEDBACK_KINDS:
+        kind = "other"
+    text = answer.strip()
+    h = hashlib.sha256(text.encode("utf-8", "ignore")).hexdigest()[:32]
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            _feedback_table(cur)
+            cur.execute("INSERT INTO answer_feedback (user_id, answer_hash, rating, reason, kind, answer) VALUES (%s, %s, %s, %s, %s, %s) "
+                        "ON CONFLICT (user_id, answer_hash) DO UPDATE SET rating = EXCLUDED.rating, reason = EXCLUDED.reason, at = now()",
+                        (request.current_user["id"], h, rating, reason, kind, text[:600]))
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/feedback/summary", methods=["GET", "OPTIONS"])
+@limiter.limit(LIGHT_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+def feedback_summary():
+    if not _is_owner(request.current_user):
+        return jsonify({"error": "Only the app's owner can read the ratings."}), 403
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            _feedback_table(cur)
+            cur.execute("SELECT COUNT(*) FILTER (WHERE rating = 1) AS up, COUNT(*) FILTER (WHERE rating = -1) AS down FROM answer_feedback "
+                        "WHERE at > now() - interval '90 days'")
+            t = cur.fetchone()
+            cur.execute("SELECT reason, COUNT(*) AS n FROM answer_feedback WHERE rating = -1 AND reason IS NOT NULL "
+                        "AND at > now() - interval '90 days' GROUP BY reason")
+            reasons = {r["reason"]: r["n"] for r in cur.fetchall()}
+            cur.execute("SELECT kind, reason, answer, at FROM answer_feedback WHERE rating = -1 ORDER BY at DESC LIMIT 50")
+            recent = [{"kind": r["kind"], "reason": r["reason"], "answer": r["answer"], "at": r["at"].isoformat()} for r in cur.fetchall()]
+    finally:
+        conn.close()
+    r = jsonify({"helpful": t["up"], "not_helpful": t["down"], "reasons": reasons, "recent": recent, "days": 90})
     r.headers["Cache-Control"] = "no-store"
     return r
 
