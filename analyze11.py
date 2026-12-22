@@ -521,8 +521,8 @@ def _meta(spec, cols):
     iv = lambda c: "[%s, %s]" % (show(c[0]), show(c[1]))
     sig = r["p_hk"] < .05
     het = "very different" if r["i2"] >= 75 else "quite different" if r["i2"] >= 50 else "somewhat different" if r["i2"] >= 25 else "much alike"
-    apa = "A random-effects meta-analysis of %d studies gave an average %s of %s, 95%% CI %s, %s (Hartung–Knapp). The studies’ results varied, Q(%d) = %s, %s, I² = %s%%, τ² = %s." % (
-        r["k"], word, show(r["est"]), iv(r["ci_hk"]), p_eq(r["p_hk"]), r["df"], num(r["q"]), p_eq(r["p_q"]), num(r["i2"], 1), num(r["tau2"], 3))
+    apa = "A random-effects meta-analysis of %d studies gave an average %s of %s, 95%% CI %s, %s (Hartung–Knapp). The studies’ results were %s, Q(%d) = %s, %s, I² = %s%%, τ² = %s." % (
+        r["k"], word, show(r["est"]), iv(r["ci_hk"]), p_eq(r["p_hk"]), het, r["df"], num(r["q"]), p_eq(r["p_q"]), num(r["i2"], 1), num(r["tau2"], 3))
     if r.get("pi"):
         apa += " The 95%% prediction interval was %s." % iv(r["pi"])
     plain = ["Put together, the studies’ average %s is %s, likely between %s and %s%s." % (word, show(r["est"]), show(r["ci_hk"][0]), show(r["ci_hk"][1]), "" if sig else ", which includes no effect (%s)" % none),

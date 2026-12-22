@@ -188,7 +188,7 @@ st, r = call("/api/surveys/advice", {"guide": ["Do you like your job?", "Tell me
 check("a closed interview question is pointed out", st == 200 and bool(r.get("advice")), (st, r))
 
 # ---- how sure a report is: more and better papers must never be rated lower, and four small ones are never "strong"
-paper = lambda n, design, people, answer="yes": {"n": n, "design": design, "people": people, "answer": answer, "read": "full", "year": 2024, "cited": True}
+paper = lambda n, design, people, answer="yes": {"n": n, "design": design, "people": people, "answer": answer, "read": "paper", "year": 2024, "cited": True}
 level = {}
 for name, ps in {"4 surveys": [paper(i, "Survey", "60 students") for i in range(1, 5)], "4 reviews of trials": [paper(i, "Meta-analysis", "4,000 people") for i in range(1, 5)]}.items():
     st, r = call("/api/research/sure", {"question": "Does practice testing improve exam marks?", "papers": ps, "stats": {}}, None, TOKEN)

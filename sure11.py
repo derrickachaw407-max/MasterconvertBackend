@@ -240,6 +240,8 @@ def analysis(res, look=None):
         sig = (f.get("p") or 1) < .05
         score = 3 if k >= 10 and sig else 2 if k >= 5 or (k >= 3 and sig) else 1
         why.append(say("{k} studies were put together.", k=k))
+        if k < 10 and sig:
+            why.append(say("It would take ten or more that agree to be quite sure."))
         if (f.get("i2") or 0) >= 50:
             down.append((1, say("The studies differ from each other more than chance explains.")))
         if not sig:
