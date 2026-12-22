@@ -427,7 +427,8 @@ def pool(ys, vs, level=.95):
     t = t_q(.975, k - 1)
     out = {"k": k, "fixed": fixed, "fixed_se": math.sqrt(1 / sw), "q": q, "df": k - 1, "p_q": float(p_chi2(q, k - 1)), "tau2": tau2, "i2": max(0.0, 100.0 * (q - (k - 1)) / q) if q > 0 else 0.0,
            "est": est, "se": se, "ci": [est - Z95 * se, est + Z95 * se], "p": p_z(est / se), "se_hk": seh, "ci_hk": [est - t * seh, est + t * seh], "p_hk": float(p_t(est / seh, k - 1)), "weights": [100 * a / s for a in ws]}
-    if k >= 3:                                                      # where a new study's own result would likely fall (Higgins et al. 2009)
+    if k >= 5:                                                      # where a new study's own result would likely fall (Higgins et al. 2009); from
+        # five studies on (Cochrane Handbook 10.10.4: with fewer it "can be very problematic")
         h = t_q(.975, k - 2) * math.sqrt(tau2 + seh * seh)
         out["pi"] = [est - h, est + h]
     return out

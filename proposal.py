@@ -475,7 +475,7 @@ def _mid(who):
     return w
 
 
-DEFF = 1.5                # 11: people drawn in whole groups are alike, so more are needed (Kish's design effect)
+DEFF = 1.5                # 11: people drawn in whole groups are alike, so more are needed (Kish's design effect; the WHO's STEPS manual, part 2, asks for 1.5)
 
 
 def sample_size(plan):

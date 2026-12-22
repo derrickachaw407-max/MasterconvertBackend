@@ -8,7 +8,7 @@ What is looked for is what the handbooks agree on: one thing at a time, no push 
 neither overlap nor leave a gap and are even on both sides, a way out of private questions, short and clear words, consent.
 (Krosnick & Presser 2010, Question and questionnaire design, in Handbook of Survey Research; Dillman, Smyth & Christian 2014,
 Internet, Phone, Mail, and Mixed-Mode Surveys; Pew Research Center, Writing Survey Questions; for interviews, Kallio et al. 2016,
-J. Adv. Nursing 72, 2954-2965.) It is advice: nothing is changed or stopped, and "fix" is a change the person can take with one press.
+J. Adv. Nursing 72, 2954-2965; for length, Revilla & Höhne 2020, Int. J. Market Research 62, 538-545.) It is advice: nothing is changed or stopped, and "fix" is a change the person can take with one press.
 English is looked at most closely; ranges, private questions, length and consent are looked at in every language of the app.
 """
 import re
@@ -211,8 +211,8 @@ def survey_advice(form):
     if rated >= 10 and not turned:
         add("one way", None, say("All {n} statements are worded the same way, so someone who agrees with everything looks like a strong yes.", n=rated), None, say("Word two or three of them the other way round, and turn their scores before you add them up."))
     m = minutes(form)
-    if m > 12:
-        add("time", None, say("This survey takes about {m} minutes. Past about 12, more people stop before the end.", m=m), None, say("Take out what you won’t use in your results."))
+    if m > 15:                                       # (Revilla & Höhne 2020: asked, people call 10 to 15 minutes best and 20 to 25 the most)
+        add("time", None, say("This survey takes about {m} minutes. Most people say 10 to 15 minutes is best and 20 to 25 is the most they would give.", m=m), None, say("Take out what you won’t use in your results."))
     if not str((form or {}).get("consent") or "").strip():
         add("no consent", None, say("There are no consent words before the first question."), {"consent": CONSENT}, say("Say what the study is about, that answering is their choice, that they can stop, and how answers are kept."))
     return out[:60]
