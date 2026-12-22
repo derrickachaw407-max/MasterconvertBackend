@@ -195,7 +195,7 @@ def places_ok(sentence, evidence):
 # ---- the world
 _WORLD_CLAIM = re.compile(r"\b(?:global(?:ly)?|world-?wide|around the (?:world|globe)|across the (?:world|globe)|in the world|"
                           r"the world over|internationally|across (?:many|most|all) countries|in (?:many|most) countries|"
-                          r"the world's)\b", re.I)
+                          r"the world's|every\s?where|anywhere|all\s+over\s+the\s+(?:world|globe))\b", re.I)
 _WORLD_EVID = re.compile(r"\b(?:global(?:ly)?|world-?wide|world|international(?:ly)?|(?:\d+|many|several|multiple|all|low-|middle-|"
                          r"high-|\w+-income)\s*countries|nations|multi-?country|cross-?national|across countries)\b", re.I)
 
@@ -339,6 +339,10 @@ def groups_ok(sentence, papers_text):
     for g in groups(bare(sentence)):
         if g in have or any(x in have for x in _GROUP_ALSO.get(g, ())):
             continue
+        return False
+    # 11: "adults" of a study of pupils, and of children only when the paper has children
+    if re.search(r"(?<!young\s)(?<!older\s)\badults?\b", bare(sentence), re.I) and have & {"children", "students", "adolescents"} and not re.search(
+            r"\b(?:adult\w*|undergraduate\w*|university|college|men|women|parents?|mothers?|fathers?|teachers?|nurses?|workers?|patients?|aged\s+(?:1[89]|[2-9]\d))\b", str(papers_text or ""), re.I):
         return False
     return True
 
@@ -602,7 +606,8 @@ def _dir_pairs(text):
             other = [x for x in words[k + 1:k + 6] if x not in _STOPW and len(x) >= 3 and not re.fullmatch(_DIR_ANY, x)]
             if other:
                 out.add((d, "than:" + "_".join(x[:6] for x in other[:2])))     # ("than in the wet season": "wet season")
-            continue
+            if re.fullmatch(r"higher|lower|more|less|fewer|greater|better|worse|earlier|later|poorer", w):
+                continue                                         # (11: "improved reading more than usual teaching" still says that reading improved)
         after = [x for x in words[i + 1:i + 4] if x not in _STOPW and len(x) > 3 and not re.fullmatch(_DIR_ANY, x)]
         before = [x for x in words[max(0, i - 3):i] if x not in _STOPW and len(x) > 3 and not re.fullmatch(_DIR_ANY, x)]
         for x in (after[:1] + before[-1:]):
@@ -1911,6 +1916,67 @@ def current_ok(sentence, pub_years=(), this_year=None):
     return not ys or max(ys) >= this_year - RECENT_YEARS
 
 
+# ---- 11: more ways to say that one thing makes another happen, a share "explained" that the paper never gave, and a finding of
+# nothing said as a link or as proof that there is none (tests/truth/test_claims11.py: 10 of 26 such sentences got through)
+_CAUSE_CLAIM3 = re.compile(
+    r"\bma(?:kes?|de|king)\s+(?:[\w'’-]+\s+){1,5}?(?:fail\w*|struggl\w*|drop|fall|rise|perform|sleep|feel|do|get|become|lose|gain|more|less|worse|better|lower|higher|ill|sick|happier|healthier)\b"
+    r"|\bwould\s+(?:\w+\s+)?(?:cut|reduce|lower|raise|improve|prevent|stop|increase|end|boost|protect|save|halve|double)\b|\b(?:doubles?|triples?|halves?)\s+(?!the\s+(?:number|size|amount)\b)(?=[a-z])"
+    r"|\bbecause\b|\bthanks\s+to\b|\bowing\s+to\b|\b(?:is|are|was|were)\s+due\s+to\b"
+    r"|\bwill\s+(?:[\w'’-]+\s+){0,5}?(?:fall|rise|drop|improve|suffer|decline|increase|decrease|fail|succeed|worsen|do\s+(?:better|worse)|get\s+(?:better|worse|higher|lower))\b"
+    r"|\b(?:the\s+|a\s+|as\s+a\s+)?(?:direct\s+)?(?:result|consequence|outcome|product)\s+of\b|\b(?:results?|resulted|stems?|stemmed|arises?|arose)\s+from\b"
+    r"|\b(?:leads?|led|leading|pushes|pushed|drives?|drove|forces?|forced)\s+(?:[\w'’-]+\s+){1,5}?(?:to|into)\s+(?!the\s+(?:conclusion|question|idea|view)\b|(?:conclude|believe|suggest|think|ask)\b)", re.I)
+_NOT_CAUSE3 = re.compile(r"\b(?:the\s+)?results?\s+of\s+(?:the|this|these|a|an|that|our|their|one|two|three|several|\d+)\s+(?:\w+\s+){0,3}?(?:study|studies|survey|surveys|trial|trials|review|reviews|test|tests|"
+                         r"analysis|analyses|interviews?|research|meta-analys\w+|regression)\b|\b(?:results?|data|findings?|evidence)\s+from\b|\bresults?\s+from\s+(?:the|this|a|an|\d+)\b", re.I)
+_VAR_SAID = re.compile(r"\b(?:explain\w*|account(?:s|ed|ing)?\s+for(?=[^.;]{0,40}?\bof\s+(?:the\s+)?(?:total\s+)?(?:variance|variation|variability|differences?|change)\b))\s+"
+                       r"(?:about\s+|around\s+|some\s+|only\s+|nearly\s+|almost\s+|over\s+)?(\d+(?:\.\d+)?)\s?(?:%|per\s?cent)\s+of\b", re.I)
+_VAR_EVID = re.compile(r"\b(?:variance|variation|variability|explain\w*|account\w*\s+for)\b|R\s?²|R\s?\^?2\b|R-?squared", re.I)
+_LINK_SAID = re.compile(r"\b(?:associat(?:ed|ion)|link(?:s|ed)?|correlat(?:ed|es|ion)|relat(?:ed|ionship)|predict(?:s|ed)?|tied|goes?\s+with|went\s+with)\b", re.I)
+_NONE_SAID = re.compile(r"\b(?:do|does|did)\s+not\s+(?:affect|influence|change|increase|reduce|improve|matter|alter|impact|harm|help|lower|raise)\b|\b(?:do|does|did)n['’]t\s+(?:affect|influence|change|matter|harm|help)\b|"
+                        r"\b(?:has|have|had|with)\s+no\s+(?:real\s+|direct\s+|measurable\s+)?(?:effect|impact|influence|bearing)\b|\bmakes?\s+no\s+difference\b|\bmade\s+no\s+difference\b", re.I)
+
+
+_GAP_SAID = re.compile(r"\b(?:had|have|has|showed|shows?|reported|scored|were|was|are|is|felt|did)\s+(?:\w+\s+){0,2}?(?:lower|higher|more|less|fewer|better|worse|greater|smaller)\b", re.I)
+_MAIN = re.compile(r"\bthe\s+(?:main|chief|primary|principal|number\s+one|top|key|biggest|greatest|leading)\s+(?:worry|worries|reasons?|causes?|problems?|concerns?|barriers?|factors?|challenges?|sources?|drivers?|obstacles?|needs?)\b", re.I)
+_MAIN_EVID = re.compile(r"\b(?:main|chief|primary|principal|most|top|key|biggest|greatest|leading|major|commonest|largest|foremost|predominant\w*)\b", re.I)
+
+
+def main_ok(sentence, quoted):
+    """"the main worry" only where a paper ranks it (many having it doesn't)"""
+    return not _MAIN.search(bare(sentence)) or bool(_MAIN_EVID.search(str(quoted or "")))
+
+
+def cause3_ok(sentence, quoted):
+    t = _NOT_CAUSE3.sub(" ", bare(sentence))
+    if not _unhedged(_CAUSE_CLAIM3, t):
+        return True
+    q = _NOT_CAUSE3.sub(" ", str(quoted or ""))
+    return bool(_CAUSE_EVID.search(q)) or not (_LINK_EVID.search(q) or _OBSERVED.search(q))
+
+
+def variance_ok(sentence, quoted):
+    """"explains 21% of the differences" only where a paper gives a share of the variance: r = .21 is not 21%"""
+    m = _VAR_SAID.search(bare(sentence))
+    if not m:
+        return True
+    q = str(quoted or "")
+    return bool(_VAR_EVID.search(q)) and bool(re.search(r"(?<![\d.])" + re.escape(m.group(1)) + r"\s?(?:%|per\s?cent)|0?\." + re.escape(m.group(1).replace(".", "").zfill(2)) + r"(?!\d)", q))
+
+
+def null_ok(sentence, quoted):
+    """papers whose finding was only "not significant" back neither "is linked to" nor "has no effect": not finding a link is not
+    finding that there is none (Altman & Bland 1995, BMJ 311, 485)"""
+    q = str(quoted or "")
+    pos, neg = _sig_said(q, with_p=True)
+    if not neg or pos:
+        return True
+    s = bare(sentence)
+    if _NONE_SAID.search(s) and not _NONE_SAID.search(q):
+        return False
+    if _GAP_SAID.search(s) and not _NEGATED.search(s) and not _HEDGE.search(s):
+        return False
+    return not (_LINK_SAID.search(s) and not _NEGATED.search(s) and not _HEDGE.search(s))
+
+
 def claim_problems(sentence, quoted, papers_text, n_papers, pub_years=(), all_text=None, this_year=None):
     """What a sentence says that its papers don't (empty when nothing): quoted = the papers' sentences that back it
     (the checker named them), papers_text = what those papers say of their OWN study (their titles and every sentence
@@ -1954,8 +2020,14 @@ def claim_problems(sentence, quoted, papers_text, n_papers, pub_years=(), all_te
         out.append("scale")
     if not ratio_ok(sentence, quoted or papers_text):
         out.append("share")
-    if not cause2_ok(sentence, quoted or papers_text) and "cause" not in out:
+    if not (cause2_ok(sentence, quoted or papers_text) and cause3_ok(sentence, quoted or papers_text)) and "cause" not in out:
         out.append("cause")
+    if "superlative" not in out and not main_ok(sentence, quoted or papers_text):
+        out.append("superlative")
+    if not variance_ok(sentence, quoted or papers_text):
+        out.append("measure")
+    if "significance" not in out and not null_ok(sentence, quoted or papers_text):
+        out.append("significance")
     if not hedge_ok(sentence, quoted or papers_text):
         out.append("hedge")
     if not recent_ok(sentence, pub_years, this_year):
