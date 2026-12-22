@@ -54,7 +54,7 @@ with conn.cursor() as cur:
 conn.commit(); conn.close()
 # the handout
 r = c.get("/api/handout", headers=H)
-d = r.get_json(); ok(r.status_code == 402 and d["price_ghs"] == 98.9 and len(d["contents"]) == 16 and "parts" not in d, "handout locked %s %s" % (r.status_code, d.get("contents", [])[:3]))
+d = r.get_json(); ok(r.status_code == 402 and d["price_ghs"] == 98.9 and len(d["contents"]) == 17 and "parts" not in d, "handout locked %s %s" % (r.status_code, d.get("contents", [])[:3]))
 calls = []
 def fake_paystack(method, path, payload=None, timeout=20):
     calls.append((method, path, payload))
@@ -71,7 +71,11 @@ r = c.post("/api/paystack/verify", json={"reference": ref}, headers=H)
 ok(r.status_code == 200 and r.get_json()["status"] == "success", "payment verified %s" % r.get_json())
 pts = r.get_json()["user"].get("points")
 r = c.get("/api/handout", headers=H)
-d = r.get_json(); ok(r.status_code == 200 and d["owned"] and len(d["parts"]) == 16 and d["parts"][1]["title"].startswith("Part 1"), "handout opens")
+d = r.get_json(); ok(r.status_code == 200 and d["owned"] and len(d["parts"]) == 17 and d["parts"][1]["title"] == "Academic-Home at each step" and d["parts"][2]["title"].startswith("Part 1"), "handout opens")
+# 9.3: the handout shows the app; its pictures are the web app's own files (/handout/*.webp), made with made-up data
+import re as _re
+pics = _re.findall(r"!\[([^\]]+)\]\((/handout/[a-z-]+\.webp)\)", d["parts"][1]["md"])
+ok(len(pics) == 5 and all(c for c, _ in pics), "the app part has 5 pictures, each with a caption %s" % pics)
 ok("Yamane" in json.dumps(d), "chapters hold their text")
 r = c.post("/api/paystack/initialize", json={"plan": "handout"}, headers=H)
 ok(r.status_code == 409, "not sold twice")
