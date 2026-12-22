@@ -174,6 +174,24 @@ def _advise(add, q, kind, opts):
         add("no way out", qid, say("“{q}” is private, and there is no way not to answer it. People may leave the survey, or say something untrue.", q=t[:120]), {"options": list(opts) + ["Prefer not to say"]}, say("Add “Prefer not to say”."))
 
 
+def tidy_form(raw):
+    """a survey's form as a person is still writing it (unfinished questions and all), cut to size: only what is looked at"""
+    line = lambda v, cap: re.sub(r"\s+", " ", str(v if v is not None else "")).strip()[:cap]
+    secs = []
+    for s in (raw.get("sections") if isinstance(raw.get("sections"), list) else [])[:40]:
+        if not isinstance(s, dict):
+            continue
+        qs = []
+        for q in (s.get("questions") if isinstance(s.get("questions"), list) else [])[:200]:
+            if not isinstance(q, dict) or not line(q.get("text"), 600):
+                continue
+            opts = [line(o, 160) for o in (q.get("options") if isinstance(q.get("options"), list) else [])[:60]]
+            qs.append({"id": line(q.get("id"), 40), "type": line(q.get("type"), 12), "text": line(q.get("text"), 600), "options": opts, "scale": line(q.get("scale"), 40),
+                       "show": [k for k in q["show"] if isinstance(k, int)][:60] if isinstance(q.get("show"), list) else None})
+        secs.append({"title": line(s.get("title"), 160), "scale": line(s.get("scale"), 40), "questions": qs})
+    return {"title": line(raw.get("title"), 200), "intro": line(raw.get("intro"), 1200), "consent": line(raw.get("consent"), 2400), "sections": secs}
+
+
 def survey_advice(form):
     out = []
 

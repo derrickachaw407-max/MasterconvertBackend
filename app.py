@@ -69,6 +69,12 @@ import results70 as _res70                        # 7.0: results, discussion, co
 import charts70 as _charts70                      # 7.0: the figures of a results chapter, drawn here
 import analyze80 as _az80                          # 8.0: the standard statistical tests, worked out by code (no AI)
 import analyze90 as _az90                          # 9.0: factor analysis, two-way ANOVA, partial correlation, risk, mediation, kappa
+import analyze11 as _az11                          # 11: agreement of raters, equivalence, ANCOVA, accuracy, meta-analysis, survival
+import check11 as _ck11                            # 11: what to look at in a file of answers before any test
+import design11 as _ds11                           # 11: survey and interview questions that would spoil a study
+import power11 as _pw11                            # 11: how many people a study needs, for each kind of question
+import search11 as _search11                       # 11: the words a paper search is made of, in any language
+import sure11 as _sure11                           # 11: how sure a result is, and why
 import money82 as _m82                             # 8.2: what AI work really costs, and the room for work nobody paid for
 import plan86 as _plan86                           # 8.6: Ramz's planner by rules (no AI)
 import contextvars as _cv
@@ -4007,7 +4013,7 @@ def _search_topic(text):
 
 def _worth_searching(query):
     q = (query or "").strip()
-    return len(q) >= 3 and not _SMALL_TALK.match(q) and bool(re.search(r"[A-Za-z]{2,}", q))
+    return len(q) >= (3 if q.isascii() else 2) and not _SMALL_TALK.match(q) and _search11.worth(q)      # (11: in any alphabet)
 
 
 def _topic_search(text, max_results=8):
@@ -4071,15 +4077,14 @@ _PAPER_STOP = set((
 
 
 def _paper_terms(q):
-    """The words that carry a query's meaning (no small words, plural -s dropped)."""
-    out = []
-    for w in re.findall(r"[a-z][a-z\-]{2,}", str(q or "").lower()):
-        if w in _PAPER_STOP:
-            continue
-        w = w[:-1] if len(w) > 4 and w.endswith("s") and not w.endswith("ss") else w
-        if w not in out:
-            out.append(w)
-    return out[:14]
+    """The words that carry a query's meaning (no small words, plural -s dropped); in any language (11, server/search11.py)."""
+    return _search11.terms(q)
+
+
+def _english_words(question):
+    """11: a question in another language, as search words in English ("" for an English one, or when Ramz doesn't answer: the
+    search then runs on the person's own words alone). Part of the work already paid for."""
+    return _search11.english(question, lambda a, b: _lang_ask(a, b, 90, timeout=8))
 
 
 def _oa_abstract(inv):
@@ -4503,19 +4508,22 @@ def _same_work(a, b):
     return len(ta) >= 25 and ta not in _GENERIC_TITLES
 
 
-def _rank_papers(papers, query):
+def _rank_papers(papers, query, also=""):
     """Most relevant first: how many of the query's words the title and abstract share, then
     having an abstract (something to ground a sentence in), then being recent and well cited."""
     terms = _paper_terms(query)
+    terms_en = _paper_terms(also)
     year_now = datetime.now(timezone.utc).year
 
     def score(p):
         rank = p.get("_rank", 0)
         title = (p["title"] or "").lower()
         abstract = (p.get("abstract") or "").lower()
-        hit_t = sum(1 for t in terms if t in title)
-        hit_a = sum(1 for t in terms if t in abstract)
-        cover = (hit_t + 0.5 * hit_a) / max(1, len(terms))
+        def cover_of(words):
+            hit_t = sum(1 for t in words if t in title)
+            hit_a = sum(1 for t in words if t in abstract)
+            return (hit_t + 0.5 * hit_a) / max(1, len(words))
+        cover = max(cover_of(terms), cover_of(terms_en))
         recent = 1.0 if (p.get("year") or 0) >= year_now - 5 else 0.5 if (p.get("year") or 0) >= year_now - 10 else 0
         return cover * 6 + (1.2 if p.get("abstract") else 0) + recent + min(_math.log10((p.get("cites") or 0) + 1), 3) * 0.3 - rank * 0.04
 
@@ -4604,10 +4612,11 @@ def _v65_registry(papers, budget=8.0):
     return kept, reg
 
 
-def search_papers(query, max_results=8, since=None, check_links=True, kinds=None, stats=None, until=None, registry=True):
+def search_papers(query, max_results=8, since=None, check_links=True, kinds=None, stats=None, until=None, registry=True, also=""):
     """Real, downloadable papers for a topic: [{title, authors, year, venue, doi, pdf, url,
     abstract, ...}] most relevant first, and a reason when there are none. kinds (4.6, Research): the kinds of work
-    asked for, passed to the indexes that can filter by them. stats (a dict, optional) gets how many different papers
+    asked for, passed to the indexes that can filter by them. also (11): the same search in English words, for a question
+    in another language: each index is asked both, and both sets of words tell what is relevant. stats (a dict, optional) gets how many different papers
     the indexes found ("found") and which indexes found any ("from"). since / until (5.0): the first and the last
     year of publication wanted."""
     query = re.sub(r"\s+", " ", str(query or "")).strip()
@@ -4615,14 +4624,24 @@ def search_papers(query, max_results=8, since=None, check_links=True, kinds=None
         return [], "no topic"
     order = (("OpenAlex", _openalex_papers), ("Semantic Scholar", _s2_papers), ("Europe PMC", _epmc_papers))
     got, why = {}, []
-    with _futures.ThreadPoolExecutor(max_workers=3) as pool:
+    with _futures.ThreadPoolExecutor(max_workers=6 if also else 3) as pool:
         more = dict(({"kinds": list(kinds)} if kinds else {}), **({"until": until} if until else {}))
         jobs = {name: pool.submit(fn, query, max_results, since, **more) for name, fn in order}
+        more_jobs = {name: pool.submit(fn, also, max_results, since, **more) for name, fn in order} if also else {}
         for name, _ in order:
-            try:
-                papers, diag = jobs[name].result(timeout=_PAPER_TIMEOUT * 2 + 3)
-            except Exception as e:
-                papers, diag = [], f"{name} failed: {e.__class__.__name__}"
+            papers, diag, down = [], None, []
+            for job in (jobs[name], more_jobs.get(name)):
+                if job is None:
+                    continue
+                try:
+                    some, diag_ = job.result(timeout=_PAPER_TIMEOUT * 2 + 3)
+                except Exception as e:
+                    some, diag_ = [], f"{name} failed: {e.__class__.__name__}"
+                papers += some
+                diag = diag or diag_
+                down.append(bool(diag_) and not some)
+            if stats is not None and down and all(down):
+                stats.setdefault("silent", []).append(name)      # (11: an index that didn't answer is said in the search record)
             for i, p in enumerate(papers):
                 p["_rank"] = i          # its place in that index's own relevance order
             got[name] = papers
@@ -4665,6 +4684,8 @@ def search_papers(query, max_results=8, since=None, check_links=True, kinds=None
         stats["from"] = [name for name, _ in order if got.get(name)]
         # 6.6, round 2: the search record (what was searched, where, and what became of what was found)
         stats["query"] = query
+        if also:
+            stats["also"] = also
         stats["by_source"] = {name: len(got.get(name) or []) for name, _ in order}
         stats["duplicates"] = len(found) - len(merged)
     n0 = len(merged)
@@ -4679,7 +4700,7 @@ def search_papers(query, max_results=8, since=None, check_links=True, kinds=None
     if stats is not None:
         stats["out_years"] = n0 - n1
         stats["out_kinds"] = n1 - len(merged)
-    ranked = _rank_papers(merged, query)[: max_results * 2]
+    ranked = _rank_papers(merged, query, also)[: max_results * 2]
     if check_links and ranked:
         alive = {}
         with _futures.ThreadPoolExecutor(max_workers=8) as pool:
@@ -4728,7 +4749,10 @@ def paper_topic_search(text, max_results=8, since=None, until=None, kinds=None, 
     query = _search_topic(text)
     if not _worth_searching(query):
         return [], "not a topic"
-    return search_papers(query, max_results=max_results, since=since, stats=stats, **({"until": until} if until else {}),
+    also = _english_words(query)                       # 11: a topic in another language is looked for in English too
+    if not query.isascii() or also:
+        query = " ".join(_paper_terms(query)[:8]) or query
+    return search_papers(query, max_results=max_results, since=since, stats=stats, **({"also": also} if also else {}), **({"until": until} if until else {}),
                          **({"kinds": kinds} if kinds else {}))
 
 
@@ -18770,6 +18794,17 @@ def _rs_pick(found, library, question, kinds, since, until=None, counts=None):
                 and not _RS_PROTOCOL.search(p.get("title") or "") and not _RS_PROTOCOL_TEXT.search(text_of(p)[:400]))
 
     need = 2 if len(terms) >= 3 else 1
+    # 11: a paper that shares at most one of the question's words (their endings aside) gives its place to one that shares more
+    stems = _rs_stems(terms)
+
+    def on_topic(p):
+        hay = ((p.get("title") or "") + " " + text_of(p)[:4000]).lower()
+        return sum(1 for t in stems if t in hay) >= 2
+    if len(terms) >= 4:
+        near = [p for p in found if on_topic(p)]
+        if sum(1 for p in near if usable(p)) >= RS_MIN_PAPERS * 2:
+            counts["off_topic"] = len(found) - len(near)
+            found = near
     picked = []
     for p in library:
         if p["kind"] != "mine" and p["kind"] not in kinds:
@@ -19978,7 +20013,7 @@ def _rs_search_record(stats, papers, result, kinds, since, until, this_year):
                         (f"{unconfirmed} whose details couldn\u2019t be confirmed" if unconfirmed else ""),
                         (f"{rest} less relevant to the question" if rest else "")) if x]
     lines = [f"Searched on {now.day} {months[now.month - 1]} {now.year}" + (f" in {', '.join(where[:-1]) + ' and ' + where[-1] if len(where) > 1 else ''.join(where)}" if where else "")
-             + (f" for: \u201c{st.get('query')}\u201d." if st.get("query") else "."),
+             + (f" for: \u201c{st.get('query')}\u201d" + (f" and, in English, \u201c{st.get('also')}\u201d" if st.get("also") else "") + "." if st.get("query") else "."),
              "Asked for: " + (kinds_said + ", " if kinds_said else "") + years_said + ".",
              f"Found {plural(found, 'different paper', 'different papers')}" + (f" ({dup} more {'was the same paper' if dup == 1 else 'were the same papers'} found twice)." if dup else ".")]
     if left:
@@ -19988,6 +20023,13 @@ def _rs_search_record(stats, papers, result, kinds, since, until, this_year):
                          (f"{pub} found as {'a preprint' if pub == 1 else 'preprints'} and read as the published {'paper' if pub == 1 else 'papers'}" if pub else "")) if x]
     lines.append(f"Read: {plural(len(papers), 'paper', 'papers')}" + (f" ({'; '.join(paren)})" if paren else "")
                  + (f", {len(mine)} of them from your library" if mine else "") + f". Cited in the report: {cited}.")
+    # 11: what a search like this one leaves out, said every time
+    silent = [x for x in (st.get("silent") or []) if x in ("OpenAlex", "Semantic Scholar", "Europe PMC")]
+    if silent:
+        lines.append(f"Not answering at the time: {' and '.join(silent)}. Searching again later may find more.")
+    if st.get("own_words_only"):
+        lines.append("Searched in your question\u2019s own language only, so papers written in English may be missing.")
+    lines.append("Not searched: papers that can\u2019t be read for free, and works these indexes don\u2019t list. For a thesis or a full review, search your library\u2019s databases too.")
     return {"lines": lines, "date": now.date().isoformat(), "where": where, "query": st.get("query") or "", "found": found,
             "duplicates": dup, "left_out": {"years_or_kinds": out_fit, "no_copy": no_copy, "no_abstract": no_abs, "plan": plan,
                                             "retracted": retracted, "concern": concern, "unconfirmed": unconfirmed, "less_relevant": rest},
@@ -20101,7 +20143,15 @@ def _rs_result(question, years, kinds, papers, parts, evidence, stats, style="ap
                   + (", and the first pages of your PDFs," if counts.get("mine") else "") + " not the whole papers, so read a paper before you rely on it.")
     if counts.get("preprint"):
         limits += " Preprints are not yet peer reviewed."
-    return {"v": 1, "question": question, "asked": {"years": years, "kinds": kinds}, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    sure = None                                          # 11: how sure the answer is, why, what was checked and what couldn't be
+    if full:
+        try:
+            for op in out_papers:
+                op["sure"] = _sure11.paper(op)
+            sure = _sure11.research(question, out_papers, dict(stats, gaps=gaps), datetime.now(timezone.utc).year)
+        except Exception as e:                           # (a fault here never stops the research)
+            logger.error(f"Research: how sure it is couldn't be worked out ({_why(e)})")
+    return {"v": 1, "question": question, **({"sure": sure} if sure else {}), "asked": {"years": years, "kinds": kinds}, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "style": style, "papers": out_papers, "sections": sections, "limits": limits, "gaps": gaps,
             "stats": dict(stats, years=[min(yrs), max(yrs)] if yrs else None, kinds=dict(counts))}
 
@@ -20683,6 +20733,15 @@ ANALYSIS_WHY = {"personal": "it names or identifies people", "not a question": "
                 "too many questions": "the file has more questions than can be read at once"}
 
 
+def _ck11_look(headers, rows, as_is=None):
+    """11: what to look at in a file of answers before any test (server/check11.py); never stops the reading of it"""
+    try:
+        return _ck11.look(headers, rows, as_is)[:80]
+    except Exception as e:
+        logger.error(f"Analysis: the file couldn't be looked over ({_why(e)})")
+        return []
+
+
 @app.route("/api/analysis/read", methods=["POST", "OPTIONS"])
 @limiter.limit(HEAVY_LIMIT, key_func=_account_or_ip_key)
 @auth_required
@@ -20702,7 +20761,12 @@ def analysis_read():
                 objectives = []
             headers, rows = _an70.read_table(raw, f.filename)
             del raw
-            vars_, left, cross = _an70.variables(headers, rows)
+            try:
+                as_is = json.loads(request.form.get("as_is") or "[]")
+            except ValueError:
+                as_is = []
+            vars_, left, cross = _an70.variables(headers, rows, as_is=as_is)
+            look = _ck11_look(headers, rows, as_is)
             n = len(rows)
             del rows
             problems = []
@@ -20717,7 +20781,7 @@ def analysis_read():
             if not vars_:
                 return jsonify({"error": "Ramz couldn’t read those counts. Write one question to a line, like this: Sex: Male 42, Female 78",
                                 "problems": problems[:20]}), 422
-            left, cross, name = [], {}, ""
+            left, cross, name, look = [], {}, "", []
             n = max(v["n"] for v in vars_)
     except _an70.DataError as e:
         return jsonify({"error": str(e)}), 422
@@ -20729,7 +20793,7 @@ def analysis_read():
         where = _an70.suggest_sections(vars_, objectives)
     except Exception:
         where = {v["id"]: 0 for v in vars_}
-    return jsonify({"name": name, "n": n, "vars": vars_, "cross": cross, "sections": where, "problems": problems[:20],
+    return jsonify({"name": name, "n": n, "vars": vars_, "cross": cross, "sections": where, "problems": problems[:20], "look": look,
                     "left": [{"label": lab, "why": ANALYSIS_WHY.get(why, why)} for lab, why in left][:60]})
 
 
@@ -20780,14 +20844,15 @@ def analysis_columns_endpoint():
     rating scale is scored, the scores the person made (never the rows)."""
     try:
         headers, rows, spec, name = _az80_input()
-        cols = _az80.columns(headers, rows, {k: spec.get(k) for k in ("points", "as_number", "scores")})
-        _, left, _ = _an70.variables(headers, rows, with_cross=False)
+        cols = _az80.columns(headers, rows, {k: spec.get(k) for k in ("points", "as_number", "scores", "as_is")})
+        _, left, _ = _an70.variables(headers, rows, with_cross=False, as_is=spec.get("as_is"))
+        look = _ck11_look(headers, rows, spec.get("as_is"))
     except (_an70.DataError, _az80.AnalysisError) as e:
         return jsonify({"error": str(e)}), 422
     except Exception as e:
         logger.error(f"Analysis 8.0: a file couldn't be read: {_why(e)}", exc_info=True)
         return jsonify({"error": "Academic-Home couldn’t read that file. Save it as .xlsx or .csv and try again."}), 422
-    r = jsonify({"name": name, "n": len(rows), "columns": _az80.summary(cols),
+    r = jsonify({"name": name, "n": len(rows), "columns": _az80.summary(cols), "look": look, "look_sum": _ck11.summary(look),
                  "left": [{"label": lab, "why": ANALYSIS_WHY.get(why, why)} for lab, why in left if why != "not a question" or lab not in {c["label"] for c in cols.values()}][:60]})
     r.headers["Cache-Control"] = "no-store"
     return r
@@ -20813,6 +20878,49 @@ def analysis_test_endpoint():
     r = jsonify(res)
     r.headers["Cache-Control"] = "no-store"
     return r
+
+
+@app.route("/api/analysis/size", methods=["POST", "OPTIONS"])
+@limiter.limit(ANALYSIS_TEST_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+@research_plan_required
+@_turns("files")
+def analysis_size_endpoint():
+    """11: how many people a study needs, for its own kind of question (server/power11.size), worked out by code: the number, the
+    steps, what it means in plain words, the sentence for chapter three. {"kind": "two_means", "d": .5, …} -> the answer"""
+    data = request.get_json(silent=True) or {}
+    try:
+        res = _pw11.size(data.get("spec") if isinstance(data.get("spec"), dict) else data)
+    except _pw11.SizeError as e:
+        return jsonify({"error": str(e)}), 422
+    except Exception as e:
+        logger.error(f"Sample size: couldn't be worked out: {_why(e)}", exc_info=True)
+        return jsonify({"error": "That couldn’t be worked out. Check what you typed, then try again."}), 422
+    return jsonify(res)
+
+
+@app.route("/api/surveys/advice", methods=["POST", "OPTIONS"])
+@limiter.limit(ANALYSIS_TEST_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+@research_plan_required
+def survey_advice_endpoint():
+    """11: questions that would spoil a study, pointed out while they can still be changed (server/design11.py): a survey's form as
+    the app holds it, a proposal's questionnaire, or an interview guide. Code only; nothing is kept or changed."""
+    data = request.get_json(silent=True) or {}
+    try:
+        if isinstance(data.get("guide"), list):
+            qs = [_sv75._line(q.get("text") if isinstance(q, dict) else q, 400) for q in data["guide"][:60]]
+            return jsonify({"advice": _ds11.guide_advice([q for q in qs if q]), "minutes": None})
+        form = _sv75.from_instrument(data["instrument"], str(data.get("title") or "Survey")) if isinstance(data.get("instrument"), dict) else data.get("form")
+        if not isinstance(form, dict) or not isinstance(form.get("sections"), list):
+            return jsonify({"error": "There are no questions to look at yet."}), 422
+        form = _ds11.tidy_form(form)
+        return jsonify({"advice": _ds11.survey_advice(form), "minutes": _ds11.minutes(form), "form": form if data.get("instrument") else None})
+    except _sv75.SurveyError as e:
+        return jsonify({"error": str(e)}), 422
+    except Exception as e:
+        logger.error(f"Survey advice: couldn't be worked out: {_why(e)}", exc_info=True)
+        return jsonify({"error": "The questions couldn’t be looked at just now. Please try again."}), 500
 
 
 @app.route("/api/analysis/word", methods=["POST", "OPTIONS"])
@@ -21126,6 +21234,7 @@ def survey_read_endpoint(sid):
     try:
         heads, rows = _sv75.table(_sv_form(row), answers)
         vars_, left, cross = _an70.variables(heads, rows)
+        look = _ck11_look(heads, rows)
     except _an70.DataError as e:
         return jsonify({"error": str(e)}), 422
     objectives = [re.sub(r"\s+", " ", str(o)).strip()[:400] for o in (data.get("objectives") if isinstance(data.get("objectives"), list) else []) if str(o).strip()][:8]
@@ -21133,7 +21242,7 @@ def survey_read_endpoint(sid):
         where = _an70.suggest_sections(vars_, objectives)
     except Exception:
         where = {v["id"]: 0 for v in vars_}
-    return jsonify({"name": (row["form"] or {}).get("title", "Survey")[:120], "n": len(rows), "vars": vars_, "cross": cross, "sections": where, "problems": [],
+    return jsonify({"name": (row["form"] or {}).get("title", "Survey")[:120], "n": len(rows), "vars": vars_, "cross": cross, "sections": where, "problems": [], "look": look,
                     "left": [{"label": lab, "why": ANALYSIS_WHY.get(why, why)} for lab, why in left][:60], "survey": sid})
 
 
@@ -21421,12 +21530,20 @@ def research_endpoint():
             since = year_from or ((this_year - years + 1) if years else None)
             terms = _paper_terms(question)
             query = " ".join(terms[:8]) if len(terms) >= 2 else _search_topic(question)
-            fs = pool.submit(search_papers, query, 24, since, True, kinds, stats, **({"until": until} if until else {}))
+            also = ""
+            if not _search11.is_english(question):     # 11: a question in any language also reaches the papers written in English
+                fq = pool.submit(_english_words, question)
+                yield from waiting({fq})
+                also = fq.result()
+                if not also:
+                    stats["own_words_only"] = True
+            asked = (question + " " + also).strip()     # (the words that say what a paper is about)
+            fs = pool.submit(search_papers, query, 24, since, True, kinds, stats, **({"until": until} if until else {}), **({"also": also} if also else {}))
             yield from waiting({fs})
             found, diag = fs.result()
             yield line({"step": "search", "state": "done", "found": stats.get("found", len(found)), "from": stats.get("from", [])})
             yield line({"step": "keep", "state": "now"})
-            papers = _rs_pick(found, library, question, kinds, since, until, counts=stats.setdefault("pick", {}))
+            papers = _rs_pick(found, library, asked, kinds, since, until, counts=stats.setdefault("pick", {}))
             if len(papers) < RS_MIN_PAPERS:
                 if not found and diag and _RS_DOWN.search(diag):
                     msg = "The paper search services aren’t answering right now. Please try again in a few minutes."
@@ -21442,7 +21559,7 @@ def research_endpoint():
             # where it is free to open; one that can't be keeps its abstract, and the person is told how many were read
             if full:
                 yield line({"step": "read", "state": "now"})
-                fr = pool.submit(_rs_read_papers, papers, question, min(time.time() + RS_READ_SECONDS, deadline - 150))
+                fr = pool.submit(_rs_read_papers, papers, asked, min(time.time() + RS_READ_SECONDS, deadline - 150))
                 yield from waiting({fr})
                 try:
                     read = fr.result()

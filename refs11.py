@@ -132,7 +132,7 @@ SEE = (r"(?:see\s+also|see|e\.g\.,?|cf\.?|also|for\s+example,?|for\s+instance,?|
        r"por\s+ex\.,?|voir\s+(?:aussi|également)|voir|par\s+ex(?:\.|emple),?|vgl\.|siehe|انظر(?:\s+أيضا)?|مثل|参见|见|如|देखें)")
 
 # ---------------------------------------------------------------- which language the writing is in (to say what could not be checked)
-_STOPS = {"en": "the of and to in is that for was with are were this from have not they their been which",
+_STOPS = {"en": "the of and to in is that for was with are were this from have not they their been which what how does do did why who when can among between than by an as at it or on be has",
           "es": "el la los las de que y en un una por con para del se no es su al lo como más pero sus",
           "fr": "le la les des et en un une du est que pour dans qui sur par au pas plus ce sont avec cette",
           "pt": "o os as de que e em um uma do da para com não por mais dos das se na no ao como foi são",
