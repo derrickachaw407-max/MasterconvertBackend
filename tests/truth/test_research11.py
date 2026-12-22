@@ -1,5 +1,6 @@
 """Ask a research question, end to end, with made-up paper indexes: which papers are read, for whom, and how sure the answer is said to
 be. The server's own functions are run as they are (slice_app.py); no network, no AI. Run: python tests/truth/test_research11.py"""
+import json
 import re
 import unicodedata
 
@@ -135,6 +136,13 @@ a1, a2 = again(r1), again(r2)
 ok((a1.get("sure") or {}).get("level") == s1.get("level") and s1, "an old report of four trials gets the rating a new one gets", a1)
 ok((a2.get("sure") or {}).get("level") == s2.get("level") and s2, "so does one of two small surveys", a2)
 ok([p.get("sure") for p in a1.get("papers") or []] == [p.get("sure") for p in r1["papers"]] and a1.get("papers"), "and so does each paper", a1)
+told = [{"n": i, "design": None, "people": "", "answer": "yes", "read": "abstract", "cited": True, "year": 2020} for i in range(1, 5)]
+a3, a4 = again({"papers": told}), again({"papers": told[:3] + [dict(told[3], design="Survey")]})
+ok((a3.get("sure") or {}).get("level") in ("none", "low") and "asked or watched" not in json.dumps(a3), "papers that don't say how they were done: weak, and nothing is claimed of what they did", a3)
+ok((a4.get("sure") or {}).get("level") in ("none", "low") and "that say how they were done" in json.dumps(a4), "when one of four says so, only that one is spoken of", a4)
+a5 = again({"papers": [dict(t, design="randomised trial", people="300 students") for t in told]})
+a6 = again({"papers": [dict(t, design="Randomised trial", people="300 students") for t in told]})
+ok(a5 == a6 and "set groups by chance" in json.dumps(a5), "a kind of study written without its capital letter is still known, and rated the same", (a5, a6))
 bad = part("research_sure_endpoint", request=Asked({"papers": "x"}), jsonify=lambda d: d)
 try:
     r = bad.research_sure_endpoint()

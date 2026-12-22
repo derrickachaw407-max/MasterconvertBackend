@@ -58,8 +58,16 @@ def _n_people(p):
     return int(re.sub(r"[,\s]", "", m.group(1)))
 
 
+_DESIGN_OF = {k.lower(): k for k in DESIGNS if k}
+
+
+def _design(p):
+    """the kind of study by the name this file knows it by; None when the name isn't one of them"""
+    return _DESIGN_OF.get(str(p.get("design") or "").strip().lower())
+
+
 def paper(p):
-    pts, words = DESIGNS.get(p.get("design"), DESIGNS[None])
+    pts, words = DESIGNS[_design(p)]
     out = [say(words)]
     n = _n_people(p)
     if n is not None and n < 50:
@@ -68,7 +76,7 @@ def paper(p):
         out.append(say("It is a preprint: no other researchers had checked it before it was put online."))
     if p.get("read") == "abstract":
         out.append(say("Only its abstract was read, because the paper itself couldn’t be opened."))
-    return {"show": {4: "strong", 3: "middle", 2: "middle", 1: "light"}[pts] if p.get("design") else "unknown", "why": texts(out), "why_t": out}
+    return {"show": {4: "strong", 3: "middle", 2: "middle", 1: "light"}[pts] if _design(p) else "unknown", "why": texts(out), "why_t": out}
 
 
 def _out(kind, score, why, checked, unchecked):
@@ -85,7 +93,7 @@ def research(question, papers, stats=None, year=None):
     q = str(question or "")
     lived = bool(_LIVED.search(q)) and not _CAUSE.search(q)
     cause = bool(_CAUSE.search(q))
-    d = [p.get("design") for p in base]
+    d = [_design(p) for p in base]
     n = len(base)
     top = [x for x in d if DESIGNS.get(x, DESIGNS[None])[0] == 4]
     mid = [x for x in d if DESIGNS.get(x, DESIGNS[None])[0] == 3]
@@ -104,11 +112,14 @@ def research(question, papers, stats=None, year=None):
                            one="1 of the {m} papers is a trial that set groups by chance, or a careful review of studies: the kinds that can best show whether something works.", n=len(top), m=n))
         elif mid:
             why.append(say("None of the papers is a trial that set groups by chance, but {n} followed people over time or tried something.", one="None of the papers is a trial that set groups by chance, but 1 followed people over time or tried something.", n=len(mid)))
-        else:
+        elif d.count(None) == 0:
             why.append(say("None of the papers can show cause: they asked or watched people, so they show what goes together, not what makes it happen."))
+        elif d.count(None) < n:
+            why.append(say("None of the papers that say how they were done can show cause: they asked or watched people, so they show what goes together, not what makes it happen."))
     else:
         score = 3 if len([x for x in top if x != "Randomised trial"]) >= 2 else 2 if len(asked) + len(mid) + len(top) >= 2 else 1
-        why.append(say("{n} of the {m} papers are of a kind that can answer this question.", one="1 of the {m} papers is of a kind that can answer this question.", n=len(asked) + len(mid) + len(top), m=n))
+        if d.count(None) < n:
+            why.append(say("{n} of the {m} papers are of a kind that can answer this question.", one="1 of the {m} papers is of a kind that can answer this question.", n=len(asked) + len(mid) + len(top), m=n))
     unknown = d.count(None)
     if unknown and unknown >= n / 2.0:
         down.append((1, say("{n} of the {m} papers’ abstracts don’t say how the study was done.", one="The paper’s abstract doesn’t say how the study was done." if n == 1 else "1 of the {m} papers’ abstracts doesn’t say how the study was done.", n=unknown, m=n)))

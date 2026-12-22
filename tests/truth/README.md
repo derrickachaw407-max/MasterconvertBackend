@@ -10,16 +10,25 @@ every arrangement counted one by one, numpy's linear algebra, or made-up studies
 No network, no database, no AI, no cost. `slice_app.py` takes the functions a test needs out of `app.py` as they are, so a
 research question can be run end to end without starting the server.
 
+Two more checks sit beside these and need more than the above:
+
+    python tests/truth/cross_scipy.py 200            # the app's sums beside SciPy's and statsmodels' (pip install scipy statsmodels)
+    python tests/test_research11_routes.py           # files as people save them, through a running test copy (tests/local_server.py)
+
+On 22 December 2026 the first compared 16,949 figures of 52 kinds on 200 made-up data sets; the largest gap was 0.0000005.
+The second passed 61 of 61: commas, semicolons with decimal commas, tabs, older Western letters, Excel and Arabic numbers all
+give the same answer, and the same file asked twice does too.
+
 ## First scores (22 December 2026)
 
 | | right | asked |
 |---|---|---|
-| Version 10.0 (commit ad7fc67) | 193 | 412 |
+| Version 10.0 (commit ad7fc67) | 196 | 427 |
 | Version 11, first sight of the held-out claim sentences | 16 of 24 overclaims caught, 16 of 16 fair sentences kept | |
-| Version 11 | 412 | 412 |
+| Version 11 | 427 | 427 |
 
 About half of 10.0's misses were wrong results, and the rest were checks or methods it did not have. The tests were
-written before each fix (AGENTS.md, rule 3), so 412 of 412 says that what was found is fixed. It does not say that nothing
+written before each fix (AGENTS.md, rule 3), so 427 of 427 says that what was found is fixed. It does not say that nothing
 else is wrong: `test_claims11b.py` shows how new sentences fare at first sight (two in three), and that is the fairer
 picture of the claim checks. When you change a rule, write new sentences first and keep their first score here.
 
