@@ -147,7 +147,7 @@ def _raters(spec, cols):
     gap = r["icc31"] is not None and r["icc31"] - one > .15
     return {"test": "icc", "name": TESTS["icc"], "why": ["Several raters scored the same cases: the intraclass correlation shows how far their scores agree, not only whether they rise together."],
             "assumptions": [], "n": n, "warnings": few + (["The raters rank the cases alike but some score higher than others all along. Agree on how to score before you use one rater’s scores alone."] if gap else []),
-            "apa": apa, "plain": ["One rater’s score can be relied on to a %s degree (ICC = %s)." % (_icc_word(one), nolead(one)),
+            "apa": apa, "plain": ["How far one rater’s score can be relied on: %s (ICC = %s)." % (_icc_word(one), nolead(one)),
                                   "The average of all %d raters is %s (ICC = %s): use it if every case was scored by all of them." % (len(cs), _icc_word(r["icc2k"]), nolead(r["icc2k"]))],
             "tables": [_table("Intraclass correlation of %d raters" % len(cs), ["Use of the scores", "Form", "ICC [95% CI]"],
                               [["One rater’s score, absolute agreement", "ICC(2,1)", txt(one, ci)], ["One rater’s score, consistency only", "ICC(3,1)", nolead(r["icc31"])],

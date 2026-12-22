@@ -106,4 +106,39 @@ ok(s1.get("level") == "high", "four agreeing trials with 800 people: strong", s1
 ok(s2.get("level") in ("none", "low"), "two small surveys that disagree: weak or too little to tell", s2)
 ok(bool(s1.get("why") and s1.get("checked") and s1.get("unchecked")), "it says why, what was checked and what could not be", s1)
 ok(all((p.get("sure") or {}).get("why") for p in r1["papers"]), "each paper says what its kind of study can show", [p.get("sure") for p in r1["papers"]][:1])
+
+tool("Ask a research question: reports made before this version")
+
+
+class Asked:
+    """the request the app sends for an old report"""
+    def __init__(self, body):
+        self.body = body
+
+    def get_json(self, silent=False):
+        return self.body
+
+
+def again(res, question=EN, **more):
+    """what the app keeps of a report, sent back to be rated"""
+    ps = [dict({k: p.get(k) for k in ("n", "design", "people", "kind", "answer", "read", "cited", "year")}, **more) for p in res["papers"]]
+    st = res.get("stats") or {}
+    B = part("research_sure_endpoint", request=Asked({"question": question, "papers": ps, "stats": {"gaps": st.get("gaps"), "second": st.get("second"), "second_missing": st.get("second_missing"), "registry": bool(st.get("registry"))}}), jsonify=lambda d: d)
+    try:
+        got = B.research_sure_endpoint()
+    except Exception as e:
+        got = {"error": "%s: %s" % (e.__class__.__name__, e)}
+    return got if isinstance(got, dict) else {"error": got}
+
+
+a1, a2 = again(r1), again(r2)
+ok((a1.get("sure") or {}).get("level") == s1.get("level") and s1, "an old report of four trials gets the rating a new one gets", a1)
+ok((a2.get("sure") or {}).get("level") == s2.get("level") and s2, "so does one of two small surveys", a2)
+ok([p.get("sure") for p in a1.get("papers") or []] == [p.get("sure") for p in r1["papers"]] and a1.get("papers"), "and so does each paper", a1)
+bad = part("research_sure_endpoint", request=Asked({"papers": "x"}), jsonify=lambda d: d)
+try:
+    r = bad.research_sure_endpoint()
+except Exception as e:
+    r = e
+ok(isinstance(r, tuple) and r[1] == 422, "a request with no papers is turned away, not a crash", r)
 end()

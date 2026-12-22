@@ -20879,6 +20879,28 @@ def analysis_test_endpoint():
     return r
 
 
+@app.route("/api/research/sure", methods=["POST", "OPTIONS"])
+@limiter.limit(ANALYSIS_TEST_LIMIT, key_func=_account_or_ip_key)
+@auth_required
+def research_sure_endpoint():
+    """11: how sure an answer is (server/sure11.py), for a report made before reports carried it. The app sends back what the
+    report says of its papers (their design, people, year, answer), never their words; code only, nothing is kept."""
+    data = request.get_json(silent=True) or {}
+    word = lambda v, cap: re.sub(r"\s+", " ", str(v if isinstance(v, (str, int, float)) else "")).strip()[:cap]
+    papers = []
+    for p in (data.get("papers") if isinstance(data.get("papers"), list) else [])[:80]:
+        if isinstance(p, dict):
+            papers.append({"n": p["n"] if isinstance(p.get("n"), int) else 0, "design": word(p.get("design"), 60) or None, "people": word(p.get("people"), 200), "kind": word(p.get("kind"), 20),
+                           "answer": word(p.get("answer"), 12), "read": word(p.get("read"), 12), "cited": p.get("cited") is not False, "year": p["year"] if isinstance(p.get("year"), int) else None})
+    if not papers:
+        return jsonify({"error": "There are no papers to look at."}), 422
+    st = data.get("stats") if isinstance(data.get("stats"), dict) else {}
+    stats = {"gaps": [word(g, 80) for g in (st.get("gaps") if isinstance(st.get("gaps"), list) else [])[:12]], "second": bool(st.get("second")), "second_missing": bool(st.get("second_missing")), "registry": bool(st.get("registry"))}
+    if stats["registry"]:
+        stats["registry"] = {"asked": 1}
+    return jsonify({"sure": _sure11.research(word(data.get("question"), 600), papers, stats, datetime.now(timezone.utc).year), "papers": [{"n": p["n"], "sure": _sure11.paper(p)} for p in papers]})
+
+
 @app.route("/api/surveys/advice", methods=["POST", "OPTIONS"])
 @limiter.limit(ANALYSIS_TEST_LIMIT, key_func=_account_or_ip_key)
 @auth_required
