@@ -15,6 +15,7 @@ predictor); Kish (1965), Survey Sampling (design effect); Guest, Bunce & Johnson
 (2022), Soc. Sci. Med. 292, 114523 (interviews). Held to Cohen's table in tests/truth/test_size11.py.
 """
 import math
+import re
 
 import dist11 as D
 from words11 import say
@@ -300,3 +301,42 @@ def check_plan(n, objectives, design="", N=None):
             how, thing, sym, _g2(es) if es else "–", full, format(need["n"], ","))
         tip = say("{n} people have an 80% chance of showing only a {w} {t}. A medium one needs {m}. Ask more people if you can, or say so in your limits.", n=n, w=how, t=thing, m=need["n"])
     return {"kind": kind, "n": n, "need": need["n"], "detect": es, "ok": ok, "say": tip["say"], "say_t": tip, "words": words}
+
+
+# ---------------------------------------------------------------- the number of people a writing plans, and the number it counts
+_N = r"(\d{1,3}(?:[,\u00a0\u202f ]\d{3})+|\d{2,6})(?![\d%]|\s*%|[.,]\d)"
+_PEOPLE = (r"(?:respondents?|participants?|students?|pupils?|learners?|teachers?|lecturers?|nurses?|patients?|clients?|workers?|employees?|staff|households?|farmers?|traders?|"
+           r"women|men|mothers?|adults?|children|people|persons?|customers?|users?|managers?|residents?|interviewees?|informants?|subjects?|cases|questionnaires?|schools?)")
+_PLANS = (re.compile(r"\b(?:sample\s+size|sample)\s+(?:(?:was|is|were|will\s+be|to\s+be|has\s+been|had\s+been)\s+)?(?:(?:calculated|computed|determined|estimated|set|fixed|rounded(?:\s+up)?|"
+                     r"increased|raised|brought)\s+)?(?:of|was|is|=|as|at|to|to\s+be|will\s+be|compris(?:es|ed|ing)|consist(?:ed|s|ing)\s+of|includ(?:ed|es|ing))?\s*(?:n\s*=\s*|about\s+|approximately\s+)?" + _N, re.I),
+          re.compile(r"\bn\s*=\s*" + _N, re.I),
+          re.compile(r"\ba\s+(?:total\s+)?(?:sample\s+)?of\s+" + _N, re.I),
+          re.compile(_N + r"\s+(?:\w+\s+){0,2}?" + _PEOPLE + r"\s+(?:as\s+(?:its|the|a|our)\s+sample|(?:were|was|will\s+be|are|have\s+been)\s+(?:randomly\s+|purposively\s+)?(?:sampled|selected|recruited|chosen))", re.I),
+          re.compile(r"\b(?:raised|increased|rounded(?:\s+up)?|brought(?:\s+up)?|adjusted|inflated)\s+to\s+" + _N, re.I),
+          re.compile(r"\bof\s+(?:the\s+)?[\d,]{2,9}\s[^.;]{0,60}?,\s*" + _N + r"\s+(?:were|was|will\s+be|are)\s+(?:\w+ly\s+)?(?:sampled|selected|recruited|chosen|drawn)", re.I),
+          re.compile(r"\b(?:will\s+)?(?:sampled?|recruit(?:ed)?|selected?|surve(?:y|yed))\s+(?:a\s+total\s+of\s+)?" + _N + r"\s+(?:\w+\s+){0,2}?" + _PEOPLE, re.I))
+_SENT_OUT = re.compile(r"\b(?:distributed|issued|sent|given\s+out|handed\s+out|administered|shared|invited|approached|planned)\b", re.I)
+_COUNTS = re.compile(r"\b(?:of\s+the\s+|all\s+(?:the\s+)?|a\s+total\s+of\s+)?" + _N + r"\s+(?:\w+\s+){0,1}?" + _PEOPLE + r"\b", re.I)
+
+
+def whole(t):
+    """"1,200", "1 200" -> 1200"""
+    return int(re.sub(r"\D", "", str(t)))
+
+
+def planned(text):
+    """the number of people a text plans to sample: the last one it gives, None when it gives none (11: "1,200" was read as
+    nothing at all, and "384 respondents as its sample" too)"""
+    hits = [(m.start(1), whole(m.group(1))) for rx in _PLANS for m in rx.finditer(str(text or ""))]
+    return max(hits)[1] if hits else None
+
+
+def counted(text):
+    """every number of people a text says took part (not the ones only sent a questionnaire)"""
+    out = []
+    for sent in re.split(r"(?<=[.!?])\s+", str(text or "")):
+        for m in _COUNTS.finditer(sent):
+            if not _SENT_OUT.search(sent[m.end():m.end() + 40]):
+                out.append(whole(m.group(1)))
+        out += [whole(m.group(1)) for m in re.finditer(r"\((?:N|n)\s*=\s*" + _N + r"\)", sent)]
+    return out

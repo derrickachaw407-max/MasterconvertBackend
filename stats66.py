@@ -671,14 +671,50 @@ def _coef_notes(s, counted):
 # a share of people can't be more than 100% ("112% of students"; a rise of 112% can be)
 _WORDNUM = {"three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11}
 _SCALE_N = re.compile(r"\b(?P<n>\d{1,2}|three|four|five|six|seven|eight|nine|ten|eleven)[\s-]*points?\s+(?:likert[\s-]*(?:type\s+)?)?(?:rating\s+)?scales?\b", re.I)
-_SCALE_RANGE = re.compile(r"\b(?:scale|scored|rated|ranging|ranged|range)\b[^.;]{0,30}?\bfrom\s+(?P<a>[01])\s*(?:\([^)]{1,30}\)\s*)?to\s+(?P<b>\d{1,2})\b"
+_SCALE_RANGE = re.compile(r"\b(?:scale|scored|rated|ranging|ranged|range|items?|questions?|statements?)\b[^.;]{0,30}?\bfrom\s+(?P<a>[01])\s*(?:\([^)]{1,30}\)\s*)?to\s+(?P<b>\d{1,2})\b"
                           r"|\bscale\s+of\s+(?P<c>[01])\s*(?:-|\u2013|to)\s*(?P<d>\d{1,2})\b|\b(?P<e>[01])\s*(?:-|\u2013)\s*(?P<f>\d{1,2})\s+(?:likert\s+)?scale\b", re.I)
 _MEAN = re.compile(r"(?:(?<![A-Za-z])M\s*=\s*|\bmean\s+(?:score\s+|rating\s+|value\s+)?(?:of\s+|was\s+|=\s*|:\s*)|\bmean\s*=\s*)(?P<v>-?\d*\.?\d+)(?!\d|\.\d)"
-                   r"(?!\s*(?:years?|yrs?|months?|weeks?|days?|hours?|hrs?|minutes?|mins?|kg|g\b|cm|mm|m\b|%|kcal|times|points?\s+(?:higher|lower)))", re.I)
+                   r"(?!\s*(?:years?|yrs?|months?|weeks?|days?|hours?|hrs?|minutes?|mins?|kg|g\b|cm|mm|m\b|%|kcal|times|points?\s+(?:higher|lower)|(?:\w+\s+)?(?:participants|students|pupils|teachers|nurses|patients|respondents|people|adults|children|women|men)\b))", re.I)
 _SD_ANY = re.compile(r"(?<![A-Za-z])(?:SD|s\.d\.|standard\s+deviation)\s*(?:of|=|:)?\s*(?:=\s*)?(?P<v>\d*\.?\d+)", re.I)
 _SHARE_OVER = re.compile(r"(?<![\d.,])(?P<v>\d{3,}(?:\.\d+)?)\s?%\s+of\s+(?:the\s+|all\s+)?(?:[\w-]+\s+){0,2}?(?:students|participants|respondents|patients|"
                          r"nurses|people|persons|children|women|men|adults|pupils|teachers|households|users|mothers|workers|learners|"
                          r"infants|girls|boys|cases)\b", re.I)
+
+
+# 11: "The mean score on the 5-point scale was 5.8": the mean's own words between it and its figure (a total of many items isn't
+# held to one item's range)
+_MEAN_LONG = re.compile(r"\bmean\s+(?:score|rating|response|answer|value|level)s?\b[^.;,=]{1,90}?\b(?:was|is|were|of|at)\s+(?P<v>-?\d*\.?\d+)(?!\d|\.\d)"
+                        r"(?!\s*(?:years?|yrs?|months?|weeks?|days?|hours?|hrs?|minutes?|mins?|kg|g\b|cm|mm|m\b|%|kcal|times|points?\s+(?:higher|lower)|participants|students|respondents|people))", re.I)
+_TOTAL = re.compile(r"\b(?:total|sum|summed|items|\d+[\s-]item|composite|overall\s+score|subscales?|out\s+of\s+\d+|per\s*cent)\b", re.I)
+# 11: the mean of whole-number answers to one question is a whole number divided by how many answered: 25 people can give
+# 3.44 or 3.48, never 3.47 (the GRIM test: Brown & Heathers, 2017). Said only of one item, or a rating, in whole numbers.
+_ONE_ITEM = re.compile(r"\b(?:one|single|a|an|the|this|that|each|first|second|third)\s+(?:survey\s+|single\s+)?(?:item|question|statement)\b|\bitem\s+\d+\b|\bsingle-item\b", re.I)
+_N_SAID = re.compile(r"(?<![A-Za-z])[Nn]\s*=\s*(?P<n>\d{1,4})\b(?![.,]\d)")
+
+
+def grim(mean, n, items=1):
+    """True when a mean written as `mean` (text, with its decimals) can come from n people's whole-number answers"""
+    d = _dec(str(mean))
+    v, g = float(mean), n * max(1, items)
+    k = v * g
+    return any(abs(round(j / g + e, d) - v) < 1e-9 for j in (int(k) - 1, int(k), int(k) + 1, int(k) + 2) for e in (1e-9, -1e-9))
+
+
+def _grim_notes(s, sc):
+    if not sc or not _ONE_ITEM.search(s) or re.search(r"\b(?:weighted|adjusted|average\s+of|half|visual\s+analog)\b", s, re.I) or _TOTAL.search(s):
+        return []
+    ns = [int(m.group("n")) for m in _N_SAID.finditer(s)]
+    means = [m.group("v") for m in list(_MEAN.finditer(s)) + list(_MEAN_LONG.finditer(s))]
+    if len(ns) != 1 or len(set(means)) != 1:
+        return []
+    n, v = ns[0], means[0]
+    d = _dec(v)
+    if d < 2 or not 2 <= n < 10 ** d or grim(v, n):       # (with one decimal, or a hundred people and two, any mean can be)
+        return []
+    k = int(float(v) * n)
+    lo, hi = f"{k / n:.{d}f}", f"{(k + 1) / n:.{d}f}"
+    return [{"note": f"{v} can’t be the mean of {n} whole-number answers: {n} answers can give {lo} or {hi}. Check the mean, and whether all {n} answered.",
+             "kind": "value", "decision": False}]
 
 
 def _scale_of(s):
@@ -703,7 +739,9 @@ def _scale_notes(s):
     if sc:
         lo, hi = sc
         top = (hi - lo) / 2.0
-        for m in _MEAN.finditer(s):
+        near = list(_MEAN.finditer(s))
+        far = [] if _TOTAL.search(s) else [m for m in _MEAN_LONG.finditer(s) if not any(m.start("v") == x.start("v") for x in near)]
+        for m in near + far:
             try:
                 v = float(m.group("v"))
             except ValueError:
@@ -719,6 +757,7 @@ def _scale_notes(s):
                 if w > top * 1.1 + 0.05:        # (half the range is the most it can be; a little more for a small sample)
                     notes.append({"note": f"On a {lo}–{hi} scale a standard deviation can’t be more than about {top:g} (it is written {sd.group('v')}).",
                                   "kind": "value", "decision": False})
+        notes += _grim_notes(s, sc)
     for m in _SHARE_OVER.finditer(s):
         try:
             v = float(m.group("v"))
@@ -9274,9 +9313,26 @@ def times_table_check(text):
 
 
 
+# 11: "t(48) = 2,10, p = 0,001": most of the world writes a decimal with a comma, and each was read as two numbers (p = 0). Only a
+# text that shows it writes them so is read so: one figure after = < or > with a comma and one or two digits, or "0,…", and
+# none with a point there.
+_COMMA_DEC = re.compile(r"[=<>≤≥]\s*[-−–]?\s?(?:\d{0,4},\d{1,2}(?!\d)|0?,\d{3,4}(?!\d))")
+_POINT_DEC = re.compile(r"[=<>≤≥]\s*[-−–]?\s?\d*\.\d")
+_DF_PAIR = re.compile(r"(?<=[A-Za-zχ²])\s?\(\s*\d+\s*,\s*\d+\s*\)")
+
+
+def points(text):
+    """the text with its decimal commas as points, one character for one (the text itself when it doesn't write them so)"""
+    t = str(text or "")
+    if not _COMMA_DEC.search(t) or _POINT_DEC.search(t):
+        return t
+    keep = [m.span() for m in _DF_PAIR.finditer(t)]
+    return re.sub(r"(?<=\d),(?=\d)|(?<=[=<>≤≥]\s),(?=\d)|(?<=[=<>≤≥]),(?=\d)", lambda m: m.group(0) if any(a <= m.start() < b for a, b in keep) else ".", t)
+
+
 def problems(sentence):
     """What one sentence's own figures get wrong: [{"note", "kind", "decision"}] (empty when nothing)."""
-    s = _clean(sentence)
+    s = _clean(points(sentence))
     counted = [0]
     return (_test_notes(s, counted) + _coef_notes(s, counted) + _range_notes(s) + _ci_notes(s) + _pct_notes(s) + _split_notes(s) + _order_notes(s)
             + _scale_notes(s) + _variance_notes(s) + _strength_notes(s) + _effect_notes(s) + _direction_notes(s)
@@ -9285,6 +9341,7 @@ def problems(sentence):
 
 def check(text):
     """The writing's statistics: ([{"s": the sentence, "note", "kind", "decision"}], how many tests were worked out again)."""
+    own, text = str(text or ""), points(text)
     out, seen = [], set()
     counted = [0]
     for sent in sentences(text):
@@ -9508,6 +9565,11 @@ def check(text):
         out += times_table_check(text)
     except Exception as e:
         _fault("odds multiples", e)
+    if own != text:                                 # (what is shown is what the writer wrote, commas and all)
+        for x in out:
+            at = text.find(x["s"])
+            if at >= 0:
+                x["s"] = own[at:at + len(x["s"])]
     return out, counted[0]
 
 

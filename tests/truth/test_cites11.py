@@ -39,6 +39,74 @@ for lang, (text, n) in LANG.items():
     m, rs = pairs(text)
     ok(len(rs) == n and len(m) == n and all(m.values()), "a list headed in %s is read, and its citations matched" % lang, "%d entries read, matched: %s" % (len(rs), m))
 
+tool("Citations: names in every alphabet, old works, dates and places")
+
+
+def refs_of(text, style="apa"):
+    body, refs = C.split_writing(text)
+    rs = [C.read_reference(r, i) for i, r in enumerate(refs)]
+    try:
+        found = C.find_citations(body, C.is_numbered(rs), None, rs)
+    except TypeError:                                   # (the version before this one reads no list here)
+        found = C.find_citations(body, C.is_numbered(rs))
+    return [(c["text"], c.get("ref"), bool(c.get("maybe"))) for c in C.match(found, rs, style)], rs
+
+
+AR = """النوم مهم للطلاب (أحمد ومحمد، ٢٠٢١). ويرى حسن (2019) أن السهر ضار، وأيده آخرون (علي وآخرون، 2020؛ سالم، 2018).
+
+المراجع
+أحمد، س.، ومحمد، ك. (2021). النوم والدراسة. مجلة التربية، 3(1)، 1-9.
+حسن، ع. (2019). السهر وأثره. مجلة الصحة، 2(2)، 10-20.
+علي، م.، وسعيد، ن.، وخالد، ر. (2020). عادات النوم. مجلة التربية، 4(1)، 30-40."""
+got, rs = refs_of(AR)
+ok([r for _t, r, _m in got] == [1, 2, 3, None], "Arabic authors: four citations, three with an entry and one without", got)
+ZH = """睡眠对学生很重要（张伟、李娜，2021）。根据王芳（2019）的研究，熬夜有害（陈明等，2020；刘洋，2018）。
+
+参考文献
+陈明、赵静、孙丽（2020）。睡眠习惯。心理学报，4（1），30-40。
+王芳（2019）。熬夜的影响。健康杂志，2（2），10-20。
+张伟、李娜（2021）。睡眠与学习。教育研究，3（1），1-9。"""
+got, rs = refs_of(ZH)
+ok(sorted((r or 0) for _t, r, _m in got) == [0, 1, 2, 3], "Chinese authors, Chinese brackets: four citations, three with an entry", got)
+ZN = """睡眠对学生很重要[1]。熬夜有害[2-3]。
+
+参考文献
+[1] 张伟, 李娜. 睡眠与学习[J]. 教育研究, 2021, 3(1): 1-9.
+[2] 王芳. 熬夜的影响[J]. 健康杂志, 2019, 2(2): 10-20.
+[3] 陈明, 赵静. 睡眠习惯[M]. 北京: 教育出版社, 2020."""
+got, rs = refs_of(ZN)
+ok([r for _t, r, _m in got] == [1, 2, 3] and [r["year"] for r in rs] == [2021, 2019, 2020], "a numbered Chinese list (GB/T 7714)", (got, [r["year"] for r in rs]))
+HI = """नींद छात्रों के लिए ज़रूरी है (शर्मा और वर्मा, 2021)। गुप्ता (2019) के अनुसार देर तक जागना हानिकारक है (सिंह एवं अन्य, 2020)।
+
+संदर्भ सूची
+गुप्ता, अ. (2019). देर रात जागना. स्वास्थ्य पत्रिका, 2(2), 10-20.
+शर्मा, र., और वर्मा, स. (2021). नींद और पढ़ाई. शिक्षा पत्रिका, 3(1), 1-9.
+सिंह, म., यादव, क., और जोशी, प. (2020). नींद की आदतें. शिक्षा पत्रिका, 4(1), 30-40."""
+got, rs = refs_of(HI)
+ok(sorted(r or 0 for _t, r, _m in got) == [1, 2, 3], "Hindi authors", got)
+ES = """El sueño importa (Núñez et al., 2021; Ortega y otros, 2018). Ángeles y Muñoz (2020) coinciden; véase también (Gómez, s.f.). Como señala Ibáñez (2017), citado en Pérez (2019), es clave.
+
+REFERENCIAS BIBLIOGRÁFICAS
+Ángeles, L., y Muñoz, M. (2020). El sueño. Revista, 3(1), 1-9.
+Gómez, P. (s.f.). Dormir. Editorial Sol.
+Núñez, A., Sol, B., y Paz, C. (2021). Notas. Revista, 2, 3-4.
+Ortega, A., Sol, B., y Paz, C. (2018). Notas. Revista, 2, 3-4.
+Pérez, J. (2019). Dormir. Revista, 1, 1-2."""
+got, rs = refs_of(ES)
+ok([r for t, r, _m in got if "Ib" not in t] == [3, 4, 1, 2, 5], "Spanish: 'y otros', s.f., accents and capitals", got)
+EN2 = """Dewey (1897) began it, and Darwin (1859) before him. The survey (May 2020) covered a school in Lima (2021). Çelik and Ødegård (2016) agreed (Ångström, 2015).
+
+References
+Ångström, L. (2015). Light. Sleep, 1, 1-2.
+Çelik, A., & Ødegård, B. (2016). Rest. Sleep, 1, 1-2.
+Dewey, J. (1897). My pedagogic creed. School Journal, 54, 77-80."""
+got, rs = refs_of(EN2)
+ok(("Dewey (1897)", 3, False) in got, "a work of 1897 is a citation too", got)
+ok(any(t == "Darwin (1859)" and r is None for t, r, _m in got), "an old work missing from the list is said", got)
+ok(not any("May" in t for t, _r, _m in got), "'(May 2020)' is a date, not an author", got)
+ok(not any("Lima" in t and not m for t, _r, m in got), "'a school in Lima (2021)' is not called a missing source for sure", got)
+ok(sum(1 for t, r, _m in got if r in (1, 2)) == 2, "names that begin with Ç, Ø or Å", got)
+
 tool("References: against the publisher's record")
 REC = {"title": "Sleep duration and school grades: a cohort study", "year": 2019, "journal": "Journal of Sleep Research", "volume": "28", "issue": "4",
        "first_page": "512", "last_page": "520", "first_surname": "Brown", "type": "journal-article", "authors": ["Brown, T."]}

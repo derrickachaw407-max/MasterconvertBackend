@@ -12,22 +12,23 @@ tests/test_citecheck66.py."""
 import re
 import unicodedata
 
+import refs11 as _R11                            # (11: lists and citations in any language)
+
 TEXT_MAX = 30000                 # characters of writing, references included
 REFS_MAX = 60                    # references looked up
 SENTS_MAX = 40                   # cited sentences checked against their papers
 
-_REF_HEAD = re.compile(r"^\s*(?:#{1,6}\s*)?(?:\*\*)?\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:references?(?:\s+list)?|reference\s+list|works\s+cited|"
-                       r"bibliography|list\s+of\s+references|literature\s+cited|sources(?:\s+cited)?)\s*(?:\*\*)?\s*:?\s*$", re.I)
-_REF_START = re.compile(r"^\s*(?:\[\d{1,3}\]|\d{1,3}[.)]\s|[A-ZÀ-ɏ]|(?:(?:van|von|de|del|der|den|du|da|di|le|la|al|el|ten|ter)\s+)+[A-ZÀ-ɏ]|"
+_REF_START = re.compile(r"^\s*(?:\[\d{1,3}\]|\d{1,3}[.)]\s|[A-ZÀ-ɏ" + _R11.UP + _R11.CL + r"]|(?:(?:van|von|de|del|der|den|du|da|di|le|la|al|el|ten|ter)\s+)+[A-ZÀ-ɏ]|"
                         r"(?:-{2,3}|—{1,3}|–{2,3}|_{3,})\s*[.,])")                 # (6.6, round 28: MLA's "---." for the same author)
 _DOI = re.compile(r"\b(10\.\d{4,9}/[^\s\"<>]+)", re.I)
-_YEAR = re.compile(r"\((?P<p>(?:19|20)\d{2})[a-z]?(?:,[^)]*)?\)|\b(?P<b>(?:19|20)\d{2})[a-z]?\b")
+# (11: a work of 1897 or 1776 is a source too: an older year counts in brackets, as "(1897)", or after a comma)
+_YEAR = re.compile(r"\((?P<p>(?:1[5-9]|20)\d{2})[a-z]?(?:,[^)]*)?\)|\b(?P<b>(?:19|20)\d{2})[a-z]?\b")
 
 
 def norm_name(s):
-    """A surname for comparing: accents off, lower case, letters only ("van den Berg" -> "vandenberg")."""
-    s = unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode().lower()
-    return re.sub(r"[^a-z]+", "", s)
+    """A surname for comparing: accents off, lower case, letters only ("van den Berg" -> "vandenberg"); a name in another
+    alphabet keeps its own letters (11: it was nothing at all, so an Arabic or Chinese author matched no entry)."""
+    return _R11.letters(s)
 
 
 def split_writing(text):
@@ -36,7 +37,7 @@ def split_writing(text):
     lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     at = None
     for i, l in enumerate(lines):
-        if _REF_HEAD.match(l):
+        if _R11.is_heading(l):
             at = i
     if at is None:
         return str(text or "").strip(), []
@@ -46,23 +47,28 @@ def split_writing(text):
         t = re.sub(r"\s+", " ", l).strip()
         if not t:
             continue
+        said, t = t, _R11.shape(t)
         starts = bool(_REF_START.match(t)) and not t.lower().startswith(("http", "doi:", "available at", "retrieved"))
         numbered = bool(re.match(r"^\s*(?:\[\d{1,3}\]|\d{1,3}[.)]\s)", t))
-        open_end = bool(entries) and not re.search(r"(?:[.)\]”\"]|https?://\S+|doi:\s*\S+)\s*$", entries[-1])
-        if entries and not numbered and (not starts or open_end or len(t) < 25):
-            entries[-1] = entries[-1] + " " + t           # the rest of the entry before it
+        open_end = bool(entries) and not re.search(r"(?:[.)\]”\"]|https?://\S+|doi:\s*\S+)\s*$", _R11.shape(entries[-1]))
+        short = 25 if not re.search("[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]", t) else 12       # (a Chinese entry says much in few characters)
+        if entries and not numbered and (not starts or open_end or len(t) < short):
+            entries[-1] = entries[-1] + " " + said        # the rest of the entry before it
         else:
-            entries.append(t)
+            entries.append(said)
     return body, entries[:REFS_MAX]
 
 
 def _first_author(entry):
     """The first author's surname (or a group's name) as the entry writes it."""
-    t = re.sub(r"^\s*(?:\[\d{1,3}\]|\d{1,3}[.)])\s*", "", entry).strip()
+    t = re.sub(r"^\s*(?:\[\d{1,3}\]|\d{1,3}[.)])\s*", "", _R11.shape(entry)).strip()
+    if re.match("[" + _R11.CL + "]", t):                                         # (11: names in an alphabet with no capitals)
+        head = re.split(r"[,.(\[:]", t, maxsplit=1)[0]
+        return (_R11.names_in(head)[0] or [head.strip()])[0]
     ieee = re.match(r"^(?:[A-Z]\.\s?(?:-?[A-Z]\.\s?)*)\s*((?:(?:van|von|de|der|den|du|da|di|le|la)\s+)*[A-Z][\w'’\-]+)", t)
     if ieee:                                                                    # IEEE: "K. A. Mensah and A. Boateng, …"
         return ieee.group(1)
-    head = re.split(r",|\.\s|\s\(|\s(?:&|and)\s", t, maxsplit=1)[0].strip()
+    head = re.split(r",|\.\s|\s?\(|\s(?:&|and)\s", t, maxsplit=1)[0].strip()
     m = re.fullmatch(r"(?:[A-Z]\.\s?(?:-?[A-Z]\.\s?)*)\s*(.+)", head)            # IEEE: "K. A. Mensah"
     if m:
         return m.group(1).strip()
@@ -85,6 +91,7 @@ def _undated_kind(t):
 def read_reference(entry, i):
     """One entry: {"n": its place in the list (1…), "num": the number it is written with, if any, "text", "surname",
     "year", "doi", "undated": "nd" (no date) or "press" (in press, forthcoming) or ""}."""
+    said, entry = entry, _R11.shape(entry)
     num = re.match(r"^\s*(?:\[(\d{1,3})\]|(\d{1,3})[.)]\s)", entry)
     years = [m.group("p") or m.group("b") for m in _YEAR.finditer(entry)]
     paren = [m.group("p") for m in _YEAR.finditer(entry) if m.group("p")]
@@ -92,19 +99,20 @@ def read_reference(entry, i):
     und = _UNDATED.search(entry)
     first_paren = next((m for m in _YEAR.finditer(entry) if m.group("p")), None)
     undated = _undated_kind(und.group(1) or und.group(2)) if und and not (first_paren and first_paren.start() < und.start()) else ""
-    return {"n": i + 1, "num": int(num.group(1) or num.group(2)) if num else None, "text": entry[:700], "surname": _first_author(entry)[:120],
+    return {"n": i + 1, "num": int(num.group(1) or num.group(2)) if num else None, "text": said[:700], "surname": _first_author(said)[:120],
             "year": None if undated else (int((paren or years or [0])[0]) or None), "doi": doi.group(1).rstrip(".,;)]").lower() if doi else None,
             "undated": undated}
 
 
 # ---------------------------------------------------------------- in-text citations
 _PAREN = re.compile(r"\(([^()]{2,300})\)")
-_ONE = re.compile(r"^\s*(?:see\s+also\s+|see\s+|e\.g\.,?\s+|cf\.\s+|also\s+|as\s+cited\s+in\s+)?(?P<names>[^\d()]{2,160}?),?\s+"
-                  r"(?P<years>(?:(?:19|20)\d{2}[a-z]?|n\.\s?d\.(?:-[a-z])?|no\s+date|in\s+press(?:-[a-z])?|forthcoming)(?:\s*,\s*(?:(?:19|20)\d{2}[a-z]?|"
-                  r"n\.\s?d\.(?:-[a-z])?|no\s+date|in\s+press(?:-[a-z])?|forthcoming))*)(?:\s*,\s*(?:(?:p|pp|para|chap)\.?\s*)?[\w–\-]+)?\s*$", re.I)
+_ONE = re.compile(r"^\s*(?:" + _R11.SEE + r"\s*|" + _R11.CITED_IN + r"\s+)?(?P<names>[^\d()]{2,160}?)(?:\s*,\s*|\s+|(?<=[" + _R11.CL + r"]))"
+                  r"(?P<years>(?:(?:1[5-9]|20)\d{2}[a-z]?|n\.\s?d\.(?:-[a-z])?|no\s+date|in\s+press(?:-[a-z])?|forthcoming)(?:\s*,\s*(?:(?:1[5-9]|20)\d{2}[a-z]?|"
+                  r"n\.\s?d\.(?:-[a-z])?|no\s+date|in\s+press(?:-[a-z])?|forthcoming))*)(?:\s*,\s*(?:(?:p|pp|para|chap|págs?|párr|cap|ص|第)\.?\s*)?[\w–\-]+)?\s*$", re.I)
 _MLA_ONE = re.compile(r"^\s*(?P<names>[A-ZÀ-ɏ][^\d()]{1,120}?)\s+(?P<page>\d{1,5}(?:\s*[–-]\s*\d{1,5})?)\s*$")
-_NARR = re.compile(r"(?P<names>(?:(?:van|von|de|der|den|du|da|di|le|la|al|el)\s+)*[A-Z][\w'’\-]+(?:\s+[A-Z][\w'’\-]+){0,3}(?:\s+et\s+al\.?|\s+(?:and|&)\s+(?:(?:van|von|de|der|den|du|da|di)\s+)*[A-Z][\w'’\-]+)?)"
-                   r"(?:['’]s)?\s+\((?P<years>(?:(?:19|20)\d{2}[a-z]?|n\.\s?d\.|no\s+date|in\s+press|forthcoming)(?:\s*,\s*(?:(?:19|20)\d{2}[a-z]?|"
+_U = _R11.UP
+_NARR = re.compile(r"(?P<names>(?:(?:van|von|de|del|der|den|du|da|di|dos|das|le|la|al|el|bin|ten|ter)\s+)*[" + _U + r"][\w'’\-]+(?:\s+[" + _U + r"][\w'’\-]+){0,3}(?:\s+et\s+al\.?|\s+(?:and|&)\s+(?:(?:van|von|de|del|der|den|du|da|di|dos|das|la|le|al|el|bin|ten|ter)\s+)*[" + _U + r"][\w'’\-]+)?)"
+                   r"(?:['’]s)?\s+\((?P<years>(?:(?:1[5-9]|20)\d{2}[a-z]?|n\.\s?d\.|no\s+date|in\s+press|forthcoming)(?:\s*,\s*(?:(?:1[5-9]|20)\d{2}[a-z]?|"
                    r"n\.\s?d\.|no\s+date|in\s+press|forthcoming))*)(?:,\s*(?:p|pp)\.?\s*[\w–\-]+)?\)")
 _NUM = re.compile(r"\[(\d{1,3}(?:\s*[,–\-]\s*\d{1,3})*)\]")
 # 6.6, round 14: Vancouver's other ways: "(1)", "(1, 3–5)", and numbers raised as Word writes them ("sleep¹˒²", "use³⁻⁵")
@@ -112,15 +120,24 @@ _NUM_PAREN = re.compile(r"\((\d{1,3}(?:\s*[,–\-]\s*\d{1,3})*)\)")
 _SUP_DIGITS = {"⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9", "⁻": "-", "˒": ",", "‚": ","}
 _NUM_SUP = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:\s*[,˒‚⁻–\-]\s*[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*")
 # "(Mensah, 2021, as cited in Owusu, 2023)", "Mensah (2021, as cited in Owusu, 2023)": the source read is the second
-_AS_CITED = re.compile(r",?\s*as\s+cited\s+in\s+", re.I)
+_AS_CITED = re.compile(r",?\s*\b" + _R11.CITED_IN + r"\s+", re.I)
 _NOT_NAMES = re.compile(r"^(?:table|figure|fig|appendix|chapter|section|see|page|pp?\.?\s*\d|n\s*=|n\.d|years?|aged?|age|i\.e|e\.g)\b|"
                         r"^(?:pp?|n)\s*$", re.I)                 # (6.6, round 46: "P. Owusu" is a name, "p. 4" is not)
+# 11: "(May 2020)", "(marzo de 2021)", "(1 – 5 September 2020)": a date, not a source ("May (2020)" and "(May, 2020)" are people)
+_MONTHS = (r"jan(?:uary|\.)?|feb(?:ruary|\.)?|mar(?:ch|\.)?|apr(?:il|\.)?|may|june?|july?|aug(?:ust|\.)?|sept?(?:ember|\.)?|oct(?:ober|\.)?|nov(?:ember|\.)?|dec(?:ember|\.)?|spring|summer|autumn|fall|winter|"
+           r"enero|febrero|marzo|abril|mayo|junio|julio|agosto|sep?tiembre|octubre|noviembre|diciembre|janvier|f[eé]vrier|mars|avril|mai|juin|juillet|ao[uû]t|septembre|octobre|novembre|d[eé]cembre|"
+           r"janeiro|fevereiro|mar[cç]o|maio|junho|julho|setembro|outubro|novembro|dezembro|يناير|فبراير|مارس|أبريل|إبريل|مايو|يونيو|يوليو|أغسطس|سبتمبر|أكتوبر|نوفمبر|ديسمبر|"
+           r"जनवरी|फरवरी|मार्च|अप्रैल|मई|जून|जुलाई|अगस्त|सितंबर|अक्टूबर|नवंबर|दिसंबर")
+_A_DATE = re.compile(r"^\s*(?:(?:in|from|since|until|during|early|late|mid|desde|hasta|en|depuis|desde|até|em)[\s-]+)*(?:" + _MONTHS + r")(?:\s*(?:[–\-/&]|to|and|a|au|et|y|e)\s*(?:" + _MONTHS
+                     + r"))?(?:\s+d[eo])?\s*$", re.I)
 
 
 def _surname_of(names):
     """The first author of a citation's names: "Mensah et al." -> "Mensah", "Osei & Lamptey" -> "Osei"; APA's first citation
     of a group with its short name, "World Health Organization [WHO]" -> "World Health Organization" (6.6, round 41)."""
     names = re.sub(r"\s*\[[^\]]{1,15}\]", "", names)
+    if re.match("[" + _R11.CL + "]", names.strip()):
+        return (_R11.names_in(names)[0] or [names.strip()])[0]
     first = re.split(r"\s+et\s+al\.?|\s*&\s*|\s+and\s+|,", names.strip(), maxsplit=1)[0].strip()
     first = re.sub(r"^(?:the|a|an|in|as|by|from|according\s+to)\s+", "", first, flags=re.I)
     first = _INITIALS_LEAD.sub("", first)                   # (6.6, round 46: "Y. Mensah", two first authors of one surname)
@@ -169,87 +186,157 @@ _MLA_TITLED = re.compile(r"^\s*(?P<names>(?:[A-Z]\.\s*)*(?:(?:van|von|de|der|den
 _MLA_NAME = re.compile(r"^\s*(?P<names>(?:[A-Z]\.\s*)*(?:(?:van|von|de|der|den|du|da|di|le|la)\s+)*[A-ZÀ-ɏ][\w'’\-]+(?:\s+et\s+al\.?|\s+and\s+(?:(?:van|von|de|der|den|du|da|di)\s+)*[A-Z][\w'’\-]+)?)\s*$")
 
 
-def find_citations(body, numbered=False, names=None):
+_YEAR_ONE = re.compile(r"((?:1[5-9]|20)\d{2})([a-z]?)")
+# a name in an alphabet with no capitals, before a year in brackets: "张伟（2020）", "يرى أحمد (2020)", "शर्मा (2020)"
+_NARR_CL = re.compile("(?P<chunk>[" + _R11.CL + "][^()\\d.;:!?\\n]{0,60}?)\\s*\\((?P<years>(?:(?:1[5-9]|20)\\d{2}[a-z]?|n\\.\\s?d\\.)(?:\\s*,\\s*(?:1[5-9]|20)\\d{2}[a-z]?)*)\\)")
+_IN_YEAR = re.compile(r"(?:عام|سنة|السنة|لعام|لسنة|بعام|سال|年|年份|年度|年代|वर्ष|सन्?|साल|년|년도|ปี)\s*$")
+
+
+def _years_of(years):
+    """[(year or None, its letter, "nd"/"press"/"")] of a citation's years, "2019, 2021a" """
+    out = []
+    for y in re.split(r"\s*,\s*", years.strip()):
+        ym = _YEAR_ONE.match(y)
+        out.append((int(ym.group(1)) if ym else None, ym.group(2) if ym else "", "" if ym else _undated_kind(y)))
+    return out
+
+
+def _looks_named(names):
+    """The words before a year are names: a capital letter in them, or, in an alphabet with no capitals, a few words only."""
+    if re.search(r"[A-ZÀ-ɏ" + _U + r"]", names):
+        return True
+    return bool(re.search("[" + _R11.CL + "]", names)) and len(names.split()) <= 8 and not _IN_YEAR.search(names)
+
+
+def find_citations(body, numbered=False, names=None, refs=None):
     """The in-text citations of the writing: [{"text": as written, "surname", "year" (int or None), "suffix" ("a"…),
     "num" (for a numbered style), "start", "end"}]. A parenthesis that isn't a citation ("(n = 40)", "(Table 2)") is
     left alone. names (6.6, round 10: an MLA list's first authors, as norm_name gives them): MLA's citation of a work
-    with no page, "(Mensah et al.)", "(Darko and Adjei)", is one when its first name is one of the list's."""
+    with no page, "(Mensah et al.)", "(Darko and Adjei)", is one when its first name is one of the list's. refs (11): the
+    list, for names in alphabets with no capitals: where a sentence's own words end and the name begins, only the list
+    can tell. 11: the text is read in refs11's shape, so "y", "et", "وآخرون", "等", "s.f." and （，） are read as well; what is
+    shown is the writer's own words ("plain": the same words in that shape)."""
     out = []
     taken = []
-    for m in _PAREN.finditer(body or ""):
-        inside = m.group(1)
-        parts = [p for p in re.split(r"\s*;\s*", inside) if p.strip()]
-        got = []
-        for p in parts:
-            shown = "(" + p.strip() + ")"
+    body = str(body or "")
+    sh = _R11.shape(body)
+
+    def cite(a, b, surname, year=None, suffix="", undated="", **k):
+        g = {"text": body[a:b], "plain": sh[a:b], "surname": surname, "year": year, "suffix": suffix, "num": None, "start": a, "end": b}
+        if undated:
+            g["undated"] = undated
+        g.update(k)
+        return g
+
+    for m in _PAREN.finditer(sh):
+        inside, at = m.group(1), m.start(1)
+        got, n_parts = [], 0
+        for seg in re.finditer(r"[^;]+", inside):
+            p = seg.group(0)
+            if not p.strip():
+                continue
+            n_parts += 1
+            a = at + seg.start() + len(p) - len(p.lstrip())
+            b = at + seg.start() + len(p.rstrip())
+            shown = {"text": "(" + body[a:b] + ")", "plain": "(" + sh[a:b] + ")"}
             sec = _AS_CITED.split(p, maxsplit=1)
             if len(sec) == 2 and not numbered:
                 p = sec[1]                              # 6.6, round 14: the work read (the list's entry) is the one cited in
             t_ = _MLA_TITLED.match(p) if not numbered else None
             if t_:
-                got.append({"text": shown, "surname": _surname_of(t_.group("names")), "year": None, "suffix": "", "num": None, "mla": True,
-                            "short_title": t_.group("title").strip()})
+                got.append(cite(m.start(), m.end(), _surname_of(t_.group("names")), mla=True, short_title=t_.group("title").strip(), **shown))
                 continue
             c = _MLA_NAME.match(p) if names and not numbered else None
             if c and norm_name(_surname_of(c.group("names"))) in names:
-                got.append({"text": shown, "surname": _surname_of(c.group("names")), "year": None, "suffix": "", "num": None, "mla": True})
+                got.append(cite(m.start(), m.end(), _surname_of(c.group("names")), mla=True, **shown))
                 continue
             if names and not numbered and re.fullmatch(r"\s*[A-Z][\w'’\-]*(?:\s+(?:of|for|and|the|on|in|&)?\s*[A-Z][\w'’\-]*){1,7}\s*", p) \
                     and norm_name(p) in names:              # 6.6, round 24: MLA's group author, "(Ghana Statistical Service)"
-                got.append({"text": shown, "surname": p.strip(), "year": None, "suffix": "", "num": None, "mla": True})
+                got.append(cite(m.start(), m.end(), p.strip(), mla=True, **shown))
                 continue
-            a = _ONE.match(p)
-            if a and not _NOT_NAMES.match(a.group("names").strip()) and re.search(r"[A-ZÀ-ɏ]", a.group("names")):
-                for y in re.split(r"\s*,\s*", a.group("years")):
-                    ym = re.match(r"((?:19|20)\d{2})([a-z]?)", y)
-                    got.append({"text": shown, "surname": _surname_of(a.group("names")), "year": int(ym.group(1)) if ym else None,
-                                "suffix": ym.group(2) if ym else "", "num": None, "undated": "" if ym else _undated_kind(y)})
+            o = _ONE.match(p)
+            if o and _A_DATE.match(o.group("names")) and not re.search(r",\s*(?:1[5-9]|20)\d{2}", p):
                 continue
-            b = _MLA_ONE.match(p)
-            if b and not numbered and not _NOT_NAMES.match(b.group("names").strip()) and len(b.group("names").split()) <= 6:
-                got.append({"text": "(" + p.strip() + ")", "surname": _surname_of(b.group("names")), "year": None, "suffix": "", "num": None, "mla": True})
-        if got and len(got) >= max(1, len(parts) // 2):
-            for g in got:
-                g.update(start=m.start(), end=m.end())
+            if o and not _NOT_NAMES.match(o.group("names").strip()) and _looks_named(o.group("names")):
+                for y, letter, und in _years_of(o.group("years")):
+                    got.append(cite(m.start(), m.end(), _surname_of(o.group("names")), y, letter, und, **shown))
+                continue
+            q = _MLA_ONE.match(p)
+            if q and not numbered and not _NOT_NAMES.match(q.group("names").strip()) and len(q.group("names").split()) <= 6:
+                got.append(cite(m.start(), m.end(), _surname_of(q.group("names")), mla=True, **shown))
+        if got and len(got) >= max(1, n_parts // 2):
             out += got
             taken.append((m.start(), m.end()))
-    for m in re.finditer(r"\((?:19|20)\d{2}[a-z]?\s*,?\s*as\s+cited\s+in\s+([^()]{3,160})\)", body or "", re.I):
-        if any(a <= m.start() < b for a, b in taken):
+
+    def free(m):
+        return not any(a <= m.start() < b for a, b in taken)
+
+    for m in re.finditer(r"\((?:1[5-9]|20)\d{2}[a-z]?\s*,?\s*" + _R11.CITED_IN + r"\s+([^()]{3,160})\)", sh, re.I):
+        if not free(m):
             continue                                    # 6.6, round 14: "Mensah (2021, as cited in Owusu, 2023)"
-        a = _ONE.match(m.group(1))
-        if a and re.search(r"[A-ZÀ-ɏ]", a.group("names")):
-            for y in re.split(r"\s*,\s*", a.group("years")):
-                ym = re.match(r"((?:19|20)\d{2})([a-z]?)", y)
-                out.append({"text": m.group(0), "surname": _surname_of(a.group("names")), "year": int(ym.group(1)) if ym else None,
-                            "suffix": ym.group(2) if ym else "", "num": None, "undated": "" if ym else _undated_kind(y),
-                            "start": m.start(), "end": m.end()})
+        o = _ONE.match(m.group(1))
+        if o and _looks_named(o.group("names")):
+            for y, letter, und in _years_of(o.group("years")):
+                out.append(cite(m.start(), m.end(), _surname_of(o.group("names")), y, letter, und))
             taken.append((m.start(), m.end()))
-    for m in _NARR.finditer(body or ""):
-        if any(a <= m.start() < b for a, b in taken) or _NOT_NAMES.match(m.group("names")):
+    for m in _NARR.finditer(sh):
+        if not free(m) or _NOT_NAMES.match(m.group("names")):
             continue
-        for y in re.split(r"\s*,\s*", m.group("years")):
-            ym = re.match(r"((?:19|20)\d{2})([a-z]?)", y)
-            out.append({"text": m.group(0), "surname": _surname_of(m.group("names")), "year": int(ym.group(1)) if ym else None,
-                        "suffix": ym.group(2) if ym else "", "num": None, "undated": "" if ym else _undated_kind(y),
-                        "start": m.start(), "end": m.end()})
+        place = {"maybe": True} if re.search(r"\b(?:in|across|from|en|em|dans|au|à|desde)\s+(?:the\s+)?$", sh[max(0, m.start() - 14):m.start()], re.I) else {}     # (11: "a survey in Lima (2021)")
+        for y, letter, und in _years_of(m.group("years")):
+            out.append(cite(m.start(), m.end(), _surname_of(m.group("names")), y, letter, und, **place))
+        taken.append((m.start(), m.end()))
+    if not numbered:
+        out += _narrative_cl(sh, body, refs, cite, free)
     if numbered:
-        for m in _NUM.finditer(body or ""):
-            for n in _expand(m.group(1)):
-                out.append({"text": m.group(0), "surname": None, "year": None, "suffix": "", "num": n, "start": m.start(), "end": m.end()})
+        def num(m, n):
+            return {"text": body[m.start():m.end()], "surname": None, "year": None, "suffix": "", "num": n, "start": m.start(), "end": m.end()}
+        for m in _NUM.finditer(sh):
+            out += [num(m, n) for n in _expand(m.group(1))]
         # 6.6, round 14: "(1)", "(1, 3–5)" (a number alone in brackets, not a year) and raised numbers
-        for m in _NUM_PAREN.finditer(body or ""):
-            if any(a <= m.start() < b for a, b in taken):
-                continue
-            for n in _expand(m.group(1)):
-                out.append({"text": m.group(0), "surname": None, "year": None, "suffix": "", "num": n, "start": m.start(), "end": m.end()})
-        for m in _NUM_SUP.finditer(body or ""):
-            before = (body or "")[max(0, m.start() - 6):m.start()]
+        for m in _NUM_PAREN.finditer(sh):
+            if free(m):
+                out += [num(m, n) for n in _expand(m.group(1))]
+        for m in _NUM_SUP.finditer(sh):
+            before = sh[max(0, m.start() - 6):m.start()]
             if re.search(r"(?:^|[^A-Za-z])(?:[A-Za-zχηωρσμ]|cm|km|mm|kg/m|ft)$|\d$|[⁻⁺⁼^]$", before):
                 continue                                # (m², R², χ², 10⁻⁵: a power, not a citation)
             flat = "".join(_SUP_DIGITS.get(ch, ch) for ch in m.group(0))
-            for n in _expand(flat):
-                out.append({"text": m.group(0), "surname": None, "year": None, "suffix": "", "num": n, "start": m.start(), "end": m.end()})
+            out += [num(m, n) for n in _expand(flat)]
     out.sort(key=lambda c: c["start"])
+    return out
+
+
+def _narrative_cl(sh, body, refs, cite, free):
+    """11: "张伟（2020）认为", "يرى أحمد ومحمد (2020)": the name is the end of the words before the bracket that is a first author of
+    the list. Words before a year that end in no author of the list are a citation the list may lack, or no citation at
+    all ("在调查中（2020）"): marked "maybe", so the person is asked and not told."""
+    known = [(norm_name(r.get("surname")), r) for r in (refs or []) if re.match("[" + _R11.CL + "]", str(r.get("surname") or ""))]
+    out = []
+    for m in _NARR_CL.finditer(sh):
+        chunk = m.group("chunk")
+        if not free(m) or _IN_YEAR.search(chunk) or not known:
+            continue
+        parts, _more = _R11.names_in(chunk)
+        years = _years_of(m.group("years"))
+        hit = None
+        for part in parts:
+            np = norm_name(part)
+            fit = [(k, r) for k, r in known if k and np.endswith(k)]
+            same = [(k, r) for k, r in fit if r.get("year") in [y for y, _l, _u in years]]
+            if same or fit:
+                k, r = max(same or fit, key=lambda kr: len(kr[0]))
+                hit = (part, r)
+                if same:
+                    break
+        if hit:
+            at = chunk.rfind(hit[1]["surname"])
+            a = m.start() + (at if at >= 0 else 0)
+            out += [cite(a, m.end(), hit[1]["surname"], y, letter, und) for y, letter, und in years]
+        else:
+            tail = re.search(r"(?:\S+\s+){0,1}\S+$", chunk) if re.search(r"\s", chunk) else re.search(r".{1,8}$", chunk)
+            a = m.start() + (tail.start() if tail else 0)
+            out += [cite(a, m.end(), (parts or [chunk])[0][-40:], y, letter, und, maybe=True) for y, letter, und in years]
     return out
 
 
@@ -284,7 +371,7 @@ def match(cites, refs, style=None):
         if not sn:
             continue
         # "Ama Mensah (2021)", "World Health Organization (2023)": the whole name, or one of its words, is the entry's
-        alts = {sn} | {norm_name(w) for w in str(c.get("surname") or "").split() if len(norm_name(w)) > 2}
+        alts = {sn} | {norm_name(w) for w in str(c.get("surname") or "").split() if len(norm_name(w)) > (2 if re.search(r"[A-Za-z]", w) else 1)}
         cands = [r for r in refs if norm_name(r.get("surname")) in alts or (len(sn) > 3 and norm_name(r.get("surname")).startswith(sn))]
         if not cands and re.fullmatch(r"[A-Z][A-Z&]{1,9}", str(c.get("surname") or "").strip()):
             cands = [r for r in refs if _is_acronym_of(c["surname"].strip(), r.get("surname"))]     # 6.6, round 41: "(WHO, 2023)"
@@ -315,7 +402,7 @@ def match(cites, refs, style=None):
         if len(cands) > 1:
             # ("(Osei, 2020)" and "(Osei & Mensah, 2020)", MLA's "(Osei)" and "(Osei et al.)": works of one first author,
             # told apart by how many authors the citation names, and by its second author)
-            t = re.sub(r"\(|\)|,?\s*(?:(?:19|20)\d{2}[a-z]?|n\.\s?d\.).*$", "", str(c.get("text") or "")).strip()
+            t = re.sub(r"\(|\)|,?\s*(?:(?:1[5-9]|20)\d{2}[a-z]?|n\.\s?d\.).*$", "", str(c.get("plain") or c.get("text") or "")).strip()
             t = re.sub(r"\s+\d{1,5}(?:\s*[–\-]\s*\d{1,5})?\s*$", "", t)              # (MLA's page)
             n_names = len([x for x in re.split(r"\s*,\s*|\s*&\s*|\s+and\s+", re.sub(r",?\s*\bet\s+al\b\.?", "", t)) if x.strip()])
             has_etal = bool(re.search(r"\bet\s+al\b", t))
@@ -703,7 +790,7 @@ ETAL_FROM = {"apa": 3, "mla": 3, "harvard": 4, "chicago": 3}       # from how ma
 
 def etal_note(cite, n_authors, style):
     """What the style asks of a citation's names, given how many authors the paper has ("" when it is right)."""
-    t = str(cite.get("text") or "")
+    t = str(cite.get("plain") or cite.get("text") or "")
     k = ETAL_FROM.get(style)
     if not k or not n_authors or cite.get("num"):
         return ""

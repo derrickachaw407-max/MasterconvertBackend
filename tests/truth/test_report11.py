@@ -31,6 +31,19 @@ for s in WRONG:
 for s in RIGHT:
     ok(not said(s), "left alone: " + s, said(s))
 
+tool("Statistics in a person's writing: harder sentences, and other languages' commas")
+WRONG2 = ["Students answered one item from 1 to 7 (n = 18, M = 4.35).", "The average for this single-item question, rated on a scale of 1 to 5, was given as mean = 2.31 (N = 19).",
+          "The mean rating on the scale from 0 to 4 was 4.6.", "Los grupos difirieron, t(48) = 2,10, p = 0,001.", "Les groupes diffèrent, F(2, 57) = 1,10, p = 0,01.",
+          "A correlação foi forte, r(98) = 0,45, p = 0,40."]
+RIGHT2 = ["The mean total score on the ten 5-point items was 38.2.", "The mean score on the 10-item, 5-point scale was 38.2.", "Students answered one item from 1 to 7 (n = 18, M = 4.33).",
+          "The mean age of those who rated the 5-point scale was 23.4 years.", "The mean score across the 5-point items was 3.47 (N = 25).", "The mean rating of 250 students on one item from 1 to 5 was 3.47 (N = 250).",
+          "Los grupos difirieron, t(48) = 2,10, p = 0,041.", "Les groupes ne diffèrent pas, F(2, 57) = 1,10, p = 0,34.", "The mean score of 25 students on the 5-point scale was 3.4 (N = 25).",
+          "A total of 1,200 people answered, and 480 (40%) smoked.", "The mean value on the 5-point scale of 1,200 people was 3.4."]
+for s in WRONG2:
+    ok(bool(said(s)), "caught: " + s, "nothing said")
+for s in RIGHT2:
+    ok(not said(s), "left alone: " + s, said(s))
+
 tool("Corrections: numbering and the sample")
 P = lambda i, t, k="body", ch=3, n=None: {"i": i, "text": t, "kind": k, "chapter": ch, "number": n, "named": True, "level": 2}
 heads = [P(0, "3.1 Design", "head", 3, "3.1"), P(1, "3.3 Sample", "head", 3, "3.3"), P(2, "3.3 Tools", "head", 3, "3.3"), P(3, "4.1 Ethics", "head", 3, "4.1")]
@@ -42,6 +55,11 @@ for three, four, want in (("The sample size was 200.", "In all, 180 respondents 
                           ("A sample size of 1,200 was used.", "In all, 1,200 respondents took part.", False), ("The sample size was 1,200.", "In all, 1,080 respondents took part.", True)):
     r = CO.sample_notes([P(0, three), P(1, four, "body", 4)])
     ok(bool(r) == want and (not want or "90.0%" in r[0][1]), "%s / %s" % (three, four), [x[1] for x in r])
+PLANS = [("The study recruited 1 250 students in ten schools.", 1250), ("The sample size was calculated as 384 and raised to 423.", 423), ("A sample comprising 60 teachers will be drawn.", 60),
+         ("Data will be analysed at the 5% level.", None), ("The scale has 20 items scored from 1 to 5.", None), ("Of 2,400 students in the school, 331 were selected.", 331), ("n = 96", 96)]
+import power11 as W
+for t, want in PLANS:
+    ok(getattr(W, "planned", lambda _t: "no such reading")(t) == want, "planned: " + t, getattr(W, "planned", lambda _t: None)(t))
 for w in ("References", "Referencias", "Bibliographie", "Références", "Referências", "المراجع", "参考文献", "संदर्भ"):
     ok(bool(CO._REFS_RX.match(w)), "the reference list is known by its heading: " + w)
 end()

@@ -25317,7 +25317,7 @@ def cite_check_endpoint():
         numbered = _cc66.is_numbered(refs)
         style = _cc_style(refs)
         mla_names = {_cc66.norm_name(r.get("surname")) for r in refs if r.get("surname")} if style == "mla" else None   # 6.6, round 10
-        cites = _cc66.match(_cc66.find_citations(body, numbered, mla_names), refs, style)
+        cites = _cc66.match(_cc66.find_citations(body, numbered, mla_names, refs), refs, style)
         # 1. each entry's paper, in its registry
         found = {}
         with _futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -25373,7 +25373,7 @@ def cite_check_endpoint():
         checked = []
         items = []
         for t in sents:
-            here = [c for c in _cc66.match(_cc66.find_citations(t, numbered, mla_names), refs, style) if c.get("ref")]
+            here = [c for c in _cc66.match(_cc66.find_citations(t, numbered, mla_names, refs), refs, style) if c.get("ref")]
             if not here:
                 continue
             ns = sorted({c["ref"] for c in here})
@@ -25440,7 +25440,10 @@ def cite_check_endpoint():
             if (c.get("mla") and not c.get("short_title")) or (not c.get("year") and not c.get("num") and not c.get("undated") and not c.get("short_title")):
                 continue                 # (a parenthesis that only looks like a citation; "(… in press)" and "(… n.d.)" are citations)
             if c["text"] not in [o["cite"] for o in orphans]:
-                orphans.append({"cite": c["text"][:120], "hint": _cc66.near_miss(c, refs)})
+                hint = _cc66.near_miss(c, refs)
+                if c.get("maybe") and not hint:           # 11: "a school in Lima (2021)": asked, not told
+                    hint = "If this names a source, add its entry to your list. If it is only a year, leave it."
+                orphans.append(dict({"cite": c["text"][:120], "hint": hint}, **({"maybe": True} if c.get("maybe") else {})))
         # 6.6, round 7: how each citation names its authors, as the list's style asks ("et al.")
         cite_notes, seen_notes = [], set()
         try:                                            # 6.6, round 68: the comma between the name and the year
@@ -25530,7 +25533,9 @@ def cite_check_endpoint():
         if n_notes:
             summary.append(f"{n_notes} note{'' if n_notes == 1 else 's'} on how citations are written ({CC_STYLE_NAMES.get(style, 'APA 7')}).")
         if orphans or never:
-            summary.append(" ".join(b for b in (f"{len(orphans)} citation{'' if len(orphans) == 1 else 's'} with no entry in your list." if orphans else "",
+            sure_o, may_o = sum(1 for o in orphans if not o.get("maybe")), sum(1 for o in orphans if o.get("maybe"))
+            summary.append(" ".join(b for b in (f"{sure_o} citation{'' if sure_o == 1 else 's'} with no entry in your list." if sure_o else "",
+                                                 f"{may_o} more to look at yourself." if may_o else "",
                                                  f"{len(never)} entr{'y' if len(never) == 1 else 'ies'} never cited in the text." if never else "") if b))
         n_list = len(list_notes) + sum(len(x.get("style_notes") or []) for x in out_refs)
         if n_list:
