@@ -181,6 +181,45 @@ def excel():
 
 
 says("an Excel file with a title above its headings", excel)
+tool("Data files: a sound file is left in peace")
+
+
+def quiet():
+    import check11
+    said = []
+    for seed in range(60):
+        g = random.Random(seed)
+        n = g.randint(35, 200)
+        rows = [[str(g.randint(18, 45)), g.choice(["Male", "Female"]), g.choice(["Level 100", "Level 200", "Level 300"]), g.choice(["Agree", "Disagree", "Strongly agree", "Strongly disagree"]),
+                 "%.1f" % g.gauss(7, 1), g.choice(["Yes", "No"]), str(g.randint(30, 99)), g.choice(["Public", "Private"]), str(g.randint(1, 5)), "%d" % (200 + g.expovariate(1 / 900.0))] for _ in range(n)]
+        said += [x["say"] for x in check11.look(["Age", "Sex", "Level", "I sleep well", "Hours of sleep", "Do you smoke?", "Marks", "School", "The food is good", "Income"], rows)]
+    return len(said) <= 3, "%d warnings on 60 sound files: %s" % (len(said), said[:4])
+
+
+says("60 sound files of made-up answers bring at most three warnings", quiet)
+
+
+def twice():
+    g = random.Random(3)
+    rows = [["%d,%d" % (g.randint(50, 90), g.randint(1, 9)), "%d ans" % g.randint(18, 60), g.choice(["Oui", "Non"]), "999" if g.random() < .1 else str(g.randint(1, 40))] for _ in range(50)]
+    import read11
+    a, _ = read11.tidy(["Poids", "Age", "Fume", "Jours"], rows)
+    b, notes = read11.tidy(["Poids", "Age", "Fume", "Jours"], a)
+    return a == b and not notes, notes
+
+
+says("a file that was read once is read the same way again", twice)
+
+
+def names():
+    h = ["Nombre completo", "Prénom", "Telefone", "الاسم", "姓名", "नाम", "Edad"]
+    rows = [["Ana %d" % (i % 4), "Luc %d" % (i % 4), "555%d" % (i % 4), "علي %d" % (i % 4), "王%d" % (i % 4), "राम %d" % (i % 4), str(20 + i)] for i in range(24)]
+    vs, left, _ = A.variables(h, rows, with_cross=False)
+    return [v["name"] for v in vs] == ["Edad"] and len(left) == 6, ([v["name"] for v in vs], left)
+
+
+says("names and phone numbers are left out whatever language the heading is in", names)
+
 tool("Data files: scores")
 
 

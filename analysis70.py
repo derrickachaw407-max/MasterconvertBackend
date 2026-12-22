@@ -27,6 +27,8 @@ import re
 import zipfile
 import threading
 
+import read11                      # 11: numbers, missing answers and rating words as people in six languages write them
+
 # 8.0 (the owner, 5 Dec 2026 18:59: "choose which type of figure, table Style … as well as other related features"): the
 # decimal places of a chapter's percentages, 1 (as most reports give them) or 2, chosen before chapter four is written. It is
 # held for the request being served (a thread's own), so the tables, the figures, the writer's tokens and their checks agree.
@@ -183,8 +185,13 @@ SCALES = [
     ("likelihood", [["very unlikely"], ["unlikely"], ["neutral", "not sure"], ["likely"], ["very likely"]]),
     ("importance", [["not important", "not at all important"], ["slightly important"], ["moderately important"], ["important"], ["very important"]]),
 ]
+SCALES = [(name, [grp + [w for w in read11.with_plain(read11.SCALE_WORDS[name][i]) if w not in grp] for i, grp in enumerate(sc)]) for name, sc in SCALES]
 _SCALE = dict(SCALES)
 _YESNO = {"yes": 0, "no": 1, "not sure": 2, "don't know": 2, "dont know": 2, "do not know": 2, "maybe": 2, "unsure": 2, "i don't know": 2}
+for _k, _ws in read11.YESNO_WORDS.items():
+    for _w in read11.with_plain(_ws):
+        _YESNO.setdefault(_w, _k)
+_MISSING |= {read11.norm(_w) for _w in read11.MISSING_WORDS}
 _LAST = re.compile(r"^(others?(\s*\(.*\))?|other\s+\w+|don'?t\s+know|do\s+not\s+know|none(\s+of\s+(these|the\s+above))?|not\s+applicable|"
                    r"prefer\s+not\s+to\s+say|other answers)$", re.I)
 _FIRST_PAIRS = [("male", "female"), ("yes", "no"), ("true", "false"), ("single", "married"), ("urban", "rural"), ("day", "boarding")]
@@ -196,7 +203,7 @@ DEMOGRAPHIC = re.compile(r"\b(age(\s+group)?|sex|gender|marital(\s+status)?|reli
 
 
 def _norm(s):
-    return re.sub(r"\s+", " ", str(s or "").replace("’", "'").replace("‘", "'").strip()).lower()
+    return read11.norm(s)
 
 
 def _is_missing(s):
@@ -364,7 +371,7 @@ def _retype(v):
             v["used"] = sorted(used)
         else:
             v.pop("used", None)
-    elif keys <= set(_YESNO) and ("yes" in keys or "no" in keys):
+    elif keys <= set(_YESNO) and any(_YESNO[k] < 2 for k in keys):
         v.update(kind="yesno", cats=_order(v["cats"], "yesno"))
     else:
         v.update(kind="single", cats=_order(v["cats"], "single"))
@@ -399,13 +406,14 @@ def fix_scales(vars_, points=None):
     return vars_
 
 
-def variables(headers, rows, with_cross=True):
+def variables(headers, rows, with_cross=True, as_is=None):
     """Each question of the file and what was left out.
     -> (vars, left_out, cross): vars = [{id, name, label, kind, n, missing, cats: [[label, n]], …}]
     kind: 'single' (one answer each), 'yesno', 'likert' (an ordered scale: 'scale', 'mean', 'sd'), 'multi' (several
     answers ticked: percentages are of respondents), 'number' ('mean', 'sd', 'median', 'min', 'max', and classes).
     left_out = [[label, why]]; cross = {"va|vb": {"rows", "cols", "counts"}} (see cross_counts)."""
     out, left = [], []
+    rows, _notes = read11.tidy(headers, rows, as_is, _is_missing)     # 11: 61,5 is 61.5, "22 years" is 22, 999 is no answer
     N = len(rows)
     per_row = {}                                              # var id -> each respondent's answer (label) or None: for cross only
     # ---- columns that are one question in pieces: "Question/Option" holding 0 or 1 (KoboCollect, ODK)
@@ -446,7 +454,7 @@ def variables(headers, rows, with_cross=True):
         if not vals:
             left.append([lab, "empty"])
             continue
-        if _PERSONAL.search(name) and not DEMOGRAPHIC.search(name):
+        if (_PERSONAL.search(name) or read11.personal(name)) and not DEMOGRAPHIC.search(name):
             left.append([lab, "personal"])
             continue
         if _TECH.match(name):

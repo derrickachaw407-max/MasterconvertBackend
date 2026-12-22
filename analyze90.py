@@ -168,6 +168,105 @@ def efa(cols_vals, n_factors=None):
             "det": det, "eigen": vals, "k": k, "loadings": L, "rotated": Lr, "rot_ss": ss, "communalities": comm}
 
 
+def eigenvalues(A):
+    """the eigenvalues of a symmetric matrix, largest first (Householder to three diagonals, then QL): quicker than Jacobi when
+    many matrices have to be looked at"""
+    n = len(A)
+    a = [list(r) for r in A]
+    d, e = [0.0] * n, [0.0] * n
+    for i in range(n - 1, 0, -1):
+        h = 0.0
+        if i > 1:
+            scale = math.fsum(abs(x) for x in a[i][:i])
+            if scale == 0.0:
+                e[i] = a[i][i - 1]
+            else:
+                for k in range(i):
+                    a[i][k] /= scale
+                    h += a[i][k] ** 2
+                f = a[i][i - 1]
+                g = -math.sqrt(h) if f >= 0 else math.sqrt(h)
+                e[i] = scale * g
+                h -= f * g
+                a[i][i - 1] = f - g
+                f = 0.0
+                for j in range(i):
+                    g = sum(a[j][k] * a[i][k] for k in range(j + 1)) + sum(a[k][j] * a[i][k] for k in range(j + 1, i))
+                    e[j] = g / h
+                    f += e[j] * a[i][j]
+                hh = f / (h + h)
+                for j in range(i):
+                    f = a[i][j]
+                    e[j] = g = e[j] - hh * f
+                    for k in range(j + 1):
+                        a[j][k] -= f * e[k] + g * a[i][k]
+        else:
+            e[i] = a[i][i - 1]
+        d[i] = h
+    for i in range(n):
+        d[i] = a[i][i]
+    e = e[1:] + [0.0]
+    for l in range(n):
+        for _ in range(60):
+            m = l
+            while m < n - 1 and abs(e[m]) > 1e-15 * (abs(d[m]) + abs(d[m + 1])):
+                m += 1
+            if m == l:
+                break
+            g = (d[l + 1] - d[l]) / (2.0 * e[l])
+            r = math.hypot(g, 1.0)
+            g = d[m] - d[l] + e[l] / (g + (abs(r) if g >= 0 else -abs(r)))
+            s = c = 1.0
+            p = 0.0
+            early = False
+            for i in range(m - 1, l - 1, -1):
+                f, b = s * e[i], c * e[i]
+                r = math.hypot(f, g)
+                e[i + 1] = r
+                if r == 0.0:
+                    d[i + 1] -= p
+                    e[m] = 0.0
+                    early = True
+                    break
+                s, c = f / r, g / r
+                g = d[i + 1] - p
+                r = (d[i] - g) * s + 2.0 * c * b
+                p = s * r
+                d[i + 1] = g + p
+                g = c * r - b
+            if early:
+                continue
+            d[l] -= p
+            e[l] = g
+            e[m] = 0.0
+    return sorted(d, reverse=True)
+
+
+def parallel(eigen, n, p, seed=11):
+    """11: Horn's (1965) parallel analysis: how many components stand out from what the same number of unrelated items would
+    give by chance (the 95th percentile of random data; Hayton, Allen & Scarpello 2004). The rule "eigenvalues over 1" keeps
+    too many: one real factor and six columns of noise gave four. -> (how many, the chance eigenvalues)"""
+    rng, reps = random.Random(seed), max(40, min(200, 6000 // p))
+    got = [[] for _ in range(p)]
+    for _ in range(reps):
+        # a random sample's correlations, straight from the Wishart distribution (Bartlett 1933): no need to draw every person
+        T = [[rng.gauss(0, 1) if j < i else 0.0 for j in range(p)] for i in range(p)]
+        for i in range(p):
+            T[i][i] = math.sqrt(2.0 * rng.gammavariate((n - 1 - i) / 2.0, 1.0))
+        S = [[0.0] * p for _ in range(p)]
+        for i in range(p):
+            for j in range(i + 1):
+                S[i][j] = S[j][i] = sum(x * y for x, y in zip(T[i][:j + 1], T[j][:j + 1]))
+        s = [math.sqrt(S[i][i]) for i in range(p)]
+        for j, v in enumerate(eigenvalues([[S[i][q] / (s[i] * s[q]) for q in range(p)] for i in range(p)])):
+            got[j].append(v)
+    cut = [sorted(g)[int(math.ceil(.95 * reps)) - 1] for g in got]
+    k = 0
+    while k < p and eigen[k] > cut[k]:
+        k += 1
+    return k, cut
+
+
 def _kmo_word(k):
     return ("marvellous" if k >= .9 else "meritorious" if k >= .8 else "middling" if k >= .7 else "mediocre" if k >= .6
             else "miserable" if k >= .5 else "unacceptable")
@@ -194,6 +293,12 @@ def _factor(spec, cols):
         nf = None
     f = efa(vals, nf)
     warns = []
+    kaiser = sum(1 for x in f["eigen"] if x > 1)
+    k_par, cut = parallel(f["eigen"], n, p)
+    if not nf and f["k"] != max(1, k_par):
+        f = efa(vals, max(1, k_par))                           # 11: as many as stand out from chance, not every one over 1
+    if not k_par:
+        warns.append("No group of items stands out from what unrelated items would give by chance. Don’t read much into the grouping below.")
     if n < 5 * p:
         warns.append("There are fewer than five people for each item (%d people, %d items). The groupings may not hold in "
                      "another sample; treat them with care." % (n, p))
@@ -205,7 +310,7 @@ def _factor(spec, cols):
         warns.append("These items load below .40 on every component: %s. Consider leaving them out and running it again." % ", ".join(_q(x) for x in weak))
     labels = [c["label"] for c in items]
     k = f["k"]
-    tot = [[i + 1, num(ev), num(100 * ev / p), num(100 * math.fsum(f["eigen"][:i + 1]) / p)] +
+    tot = [[i + 1, num(ev), num(cut[i]), num(100 * ev / p), num(100 * math.fsum(f["eigen"][:i + 1]) / p)] +
            ([num(f["rot_ss"][i]), num(100 * f["rot_ss"][i] / p), num(100 * math.fsum(f["rot_ss"][:i + 1]) / p)] if i < k else ["", "", ""])
            for i, ev in enumerate(f["eigen"])]
     cum = 100 * math.fsum(f["rot_ss"]) / p
@@ -214,11 +319,12 @@ def _factor(spec, cols):
         rot_rows.append([labels[i]] + [(num(x) if abs(x) >= .3 else "") for x in f["rotated"][i]] + [num(f["communalities"][i])])
     sig = f["bartlett_p"] is not None and f["bartlett_p"] < .05
     stat = "KMO = %s, Bartlett’s χ²(%d) = %s, %s" % (nolead(f["kmo"]), f["bartlett_df"], num(f["bartlett"]), p_eq(f["bartlett_p"]))
-    kept = ("%d %s had %s above 1 and" % (k, "component" if k == 1 else "components", "an eigenvalue" if k == 1 else "eigenvalues")
+    kept = ("Parallel analysis kept %d %s, which" % (k, "component" if k == 1 else "components")
             if not nf else "%d %s kept, as chosen, and" % (k, "component was" if k == 1 else "components were"))
     apa = ("A principal components analysis with varimax rotation was run on the %d items (n = %d). Sampling adequacy was %s "
            "(%s). %s together explained %s%% of the variance." % (p, n, _kmo_word(f["kmo"]), stat, kept, num(cum, 1)))
-    plain = ["The %d items fall into %d %s." % (p, k, "group" if k == 1 else "groups"),
+    plain = ["The %d items fall into %d %s.%s" % (p, k, "group" if k == 1 else "groups", (
+                 " SPSS’s usual rule (eigenvalues over 1) would keep %d; %s." % (kaiser, "the extra ones are no larger than chance gives" if kaiser > k_par else "parallel analysis finds more than that")) if not nf and kaiser != k_par else ""),
              "The data %s suited to grouping (KMO %s; Bartlett’s test %s)." % ("are" if f["kmo"] >= .6 and sig else "are not well", nolead(f["kmo"]),
                                                                               "significant" if sig else "not significant"),
              "Name each component after the items that load highest on it."]
@@ -231,12 +337,12 @@ def _factor(spec, cols):
                               [["Kaiser-Meyer-Olkin measure of sampling adequacy", nolead(f["kmo"], 3)],
                                ["Bartlett’s test: approximate chi-square", num(f["bartlett"])],
                                ["Bartlett’s test: df", f["bartlett_df"]], ["Bartlett’s test: Sig.", p_cell(f["bartlett_p"])]]),
-                       _table("Total variance explained", ["Component", "Eigenvalue", "% of variance", "Cumulative %",
+                       _table("Total variance explained", ["Component", "Eigenvalue", "By chance", "% of variance", "Cumulative %",
                                                            "Rotated SS loadings", "% of variance (rotated)", "Cumulative % (rotated)"], tot,
-                              "Note. Extraction method: principal components analysis."),
+                              "Note. Extraction method: principal components analysis. By chance = the 95th percentile of the eigenvalues of unrelated items (Horn’s parallel analysis)."),
                        _table("Rotated component matrix", ["Item"] + ["Component %d" % (j + 1) for j in range(k)] + ["Communality"], rot_rows,
                               "Note. Varimax rotation with Kaiser normalization. Loadings below .30 are left blank.")],
-            "figures": {"kmo": f["kmo"], "bartlett": f["bartlett"], "df": f["bartlett_df"], "p": f["bartlett_p"], "k": k,
+            "figures": {"kmo": f["kmo"], "bartlett": f["bartlett"], "df": f["bartlett_df"], "p": f["bartlett_p"], "k": k, "k_parallel": k_par, "k_kaiser": kaiser, "chance": cut,
                         "eigen": f["eigen"], "explained": cum}, "spss": SPSS["efa"]}
 
 
@@ -458,7 +564,7 @@ def _risk(spec, cols):
                num(r["or"]), _q(unexp), stat, num(r["rr"]), num(r["rr_ci"][0]), num(r["rr_ci"][1])))
     plain = ["%s%% of the %s group had the outcome, against %s%% of the %s group." % (num(100 * r["risk_exposed"], 1), _q(exposed),
                                                                                    num(100 * r["risk_unexposed"], 1), _q(unexp)),
-             ("The difference is unlikely to be chance alone (%s)." if sig else "The difference could well be chance (%s).") % p_eq(p),
+             ("If the two groups were really alike, a difference this large would come up %s (%s)." % (Z.chance_of(p), p_eq(p))) if sig else "The difference can’t be told apart from chance (%s)." % p_eq(p),
              "An odds ratio or relative risk above 1 means more of the outcome in the %s group; below 1, less." % _q(exposed)]
     warns = ["Some expected counts are below 5, so the p-value is Fisher’s exact test."] if fisher else []
     if min(a, b, c, d) == 0:
@@ -554,16 +660,17 @@ def _mediate(spec, cols):
                _cap(m["label"]), _lowl(y["label"]), _lowl(x["label"]), path(r["b"]), num(r["ind"], 3), num(lo, 3), num(hi, 3),
                "a significant indirect effect" if sig else "not significant (the interval holds 0)",
                "significant" if Z.sig_word(r["cp"]["p"]) else "not significant", path(r["cp"])))
-    plain = [{"full": "%s works on %s through %s, and through nothing else that this model can see." % (_cap(x["label"]), _lowl(y["label"]), _lowl(m["label"])),
-              "partial": "Part of the effect of %s on %s passes through %s; part of it is direct." % (_lowl(x["label"]), _lowl(y["label"]), _lowl(m["label"])),
-              "none": "There is no clear sign that %s carries the effect of %s on %s." % (_lowl(m["label"]), _lowl(x["label"]), _lowl(y["label"]))}[kind],
+    plain = [{"full": "The answers fit a link from %s to %s that runs through %s: with that held equal, no clear direct link is left." % (_lowl(x["label"]), _lowl(y["label"]), _lowl(m["label"])),
+              "partial": "The answers fit a link from %s to %s that runs partly through %s; part of it is direct." % (_lowl(x["label"]), _lowl(y["label"]), _lowl(m["label"])),
+              "none": "There is no clear sign that %s carries the link between %s and %s." % (_lowl(m["label"]), _lowl(x["label"]), _lowl(y["label"]))}[kind],
+             "This is a pattern that fits your theory. Answers given at one time can’t show which came first, or rule out something else behind all three.",
              "The bootstrap interval of the indirect effect %s 0, which is what decides it." % ("does not include" if sig else "includes")]
     rows = [["a: X → M", num(r["a"]["B"]), num(r["a"]["se"]), num(r["a"]["t"]), p_cell(r["a"]["p"])],
             ["b: M → Y (X held equal)", num(r["b"]["B"]), num(r["b"]["se"]), num(r["b"]["t"]), p_cell(r["b"]["p"])],
             ["c: X → Y (total)", num(r["c"]["B"]), num(r["c"]["se"]), num(r["c"]["t"]), p_cell(r["c"]["p"])],
             ["c′: X → Y (direct)", num(r["cp"]["B"]), num(r["cp"]["se"]), num(r["cp"]["t"]), p_cell(r["cp"]["p"])]]
     return {"test": "mediation", "name": TESTS["mediation"],
-            "why": ["A mediation analysis tests whether one thing (X) affects an outcome (Y) by way of a third (M)."],
+            "why": ["A mediation analysis tests whether the link between one thing (X) and an outcome (Y) runs by way of a third (M)."],
             "assumptions": [], "n": r["n"], "warnings": ([("X: %s." % coded)] if coded else []) + [
                 "Mediation shows a pattern the theory predicts; with data from one point in time it can’t prove the order of cause and effect."],
             "apa": apa, "plain": plain,
@@ -591,6 +698,27 @@ def kappa(r1, r2):
     return {"kappa": k, "po": po, "pe": pe, "z": zv, "p": p_z(zv) if zv is not None else None, "n": n, "cats": cats}
 
 
+def kappa_w(r1, r2, order, quadratic=True):
+    """11: kappa with its 95% interval (Fleiss, Cohen & Everitt 1969), and for ordered ratings the weighted kappa (Cohen 1968;
+    squared distances), where one step apart is a near miss and four steps apart a real one"""
+    k, n = len(order), len(r1)
+    at = {c: i for i, c in enumerate(order)}
+    P = [[0.0] * k for _ in range(k)]
+    for a, b in zip(r1, r2):
+        P[at[a]][at[b]] += 1.0 / n
+    W = [[(1 - ((i - j) / float(k - 1)) ** 2) if quadratic else float(i == j) for j in range(k)] for i in range(k)]
+    pr, pc = [sum(r) for r in P], [sum(P[i][j] for i in range(k)) for j in range(k)]
+    po = math.fsum(W[i][j] * P[i][j] for i in range(k) for j in range(k))
+    pe = math.fsum(W[i][j] * pr[i] * pc[j] for i in range(k) for j in range(k))
+    if pe >= 1:
+        return None
+    wr = [math.fsum(pc[j] * W[i][j] for j in range(k)) for i in range(k)]
+    wc = [math.fsum(pr[i] * W[i][j] for i in range(k)) for j in range(k)]
+    v = math.fsum(P[i][j] * (W[i][j] * (1 - pe) - (wr[i] + wc[j]) * (1 - po)) ** 2 for i in range(k) for j in range(k)) - (po * pe - 2 * pe + po) ** 2
+    est, se = (po - pe) / (1 - pe), math.sqrt(max(0.0, v) / n) / (1 - pe) ** 2
+    return {"est": est, "se": se, "ci": [max(-1.0, est - 1.959964 * se), min(1.0, est + 1.959964 * se)]}
+
+
 def _kappa_word(k):
     return ("almost perfect" if k > .8 else "substantial" if k > .6 else "moderate" if k > .4 else "fair" if k > .2
             else "slight" if k > 0 else "no better than chance")
@@ -601,22 +729,34 @@ def _agree(spec, cols):
     b = _need(cols, spec.get("y"), "the second rater")
     if a["id"] == b["id"]:
         raise AnalysisError("Choose two different questions, one for each rater.")
+    ordered = a["kind"] == "scale" and b["kind"] == "scale" and a.get("scale") == b.get("scale")
+    a, b = Z.as_category(a), Z.as_category(b)
     keep, (av, bv) = _pairs(a, b)
     if len(keep) < 10:
         raise AnalysisError("Agreement needs at least 10 cases rated by both.")
     k = kappa([str(v) for v in av], [str(v) for v in bv])
-    apa = "Agreement between %s and %s was %s, κ = %s, %s (%s%% of cases rated the same)." % (
-        _lowl(a["label"]), _lowl(b["label"]), _kappa_word(k["kappa"]), nolead(k["kappa"], 3), p_eq(k["p"]), num(100 * k["po"], 1))
+    names = [str(x) for x in (a.get("cats") or [])] if ordered else k["cats"]
+    names += [x for x in k["cats"] if x not in names]
+    k["cats"] = [x for x in names if x in k["cats"]] if not ordered else names
+    plain_k = kappa_w([str(v) for v in av], [str(v) for v in bv], k["cats"], quadratic=False)
+    kw_ = kappa_w([str(v) for v in av], [str(v) for v in bv], names) if ordered and len(names) > 2 else None
+    apa = "Agreement between %s and %s was %s, κ = %s, 95%% CI [%s, %s], %s (%s%% of cases rated the same)." % (
+        _lowl(a["label"]), _lowl(b["label"]), _kappa_word(k["kappa"]), nolead(k["kappa"], 3), nolead(plain_k["ci"][0]), nolead(plain_k["ci"][1]), p_eq(k["p"]), num(100 * k["po"], 1))
+    if kw_:
+        apa += " Counting near misses in part, as suits ordered ratings, agreement was %s, weighted κ = %s, 95%% CI [%s, %s]." % (
+            _kappa_word(kw_["est"]), nolead(kw_["est"], 3), nolead(kw_["ci"][0]), nolead(kw_["ci"][1]))
     cross = [[ca] + [sum(1 for x, y in zip(av, bv) if str(x) == ca and str(y) == cb) for cb in k["cats"]] for ca in k["cats"]]
     return {"test": "kappa", "name": TESTS["kappa"], "why": ["Cohen’s kappa measures agreement between two raters beyond what chance alone would give."],
             "assumptions": [], "n": k["n"], "warnings": [], "apa": apa,
             "plain": ["The two agree on %s%% of cases; once chance agreement is taken out, agreement is %s (κ = %s)." % (
-                num(100 * k["po"], 1), _kappa_word(k["kappa"]), nolead(k["kappa"], 3))],
+                num(100 * k["po"], 1), _kappa_word(k["kappa"]), nolead(k["kappa"], 3))] + (["With near misses counted in part, agreement is %s (weighted κ = %s). For ordered ratings this is the one to report." % (_kappa_word(kw_["est"]), nolead(kw_["est"], 3))] if kw_ else []),
             "tables": [_table("%s against %s" % (a["label"], b["label"]), [a["label"] + " \\ " + b["label"]] + k["cats"], cross),
                        _table("Agreement", ["Measure", "Value"], [["Observed agreement (%)", num(100 * k["po"], 1)], ["Chance agreement (%)", num(100 * k["pe"], 1)],
-                                                                 ["Cohen’s κ", nolead(k["kappa"], 3)], ["z", num(k["z"])], ["p", p_cell(k["p"])]],
+                                                                 ["Cohen’s κ", nolead(k["kappa"], 3)], ["95% CI of κ", "[%s, %s]" % (nolead(plain_k["ci"][0]), nolead(plain_k["ci"][1]))]]
+                              + ([["Weighted κ (squared weights)", nolead(kw_["est"], 3)], ["95% CI of weighted κ", "[%s, %s]" % (nolead(kw_["ci"][0]), nolead(kw_["ci"][1]))]] if kw_ else [])
+                              + [["z", num(k["z"])], ["p", p_cell(k["p"])]],
                               "Note. κ above .60 is usually read as substantial agreement, above .80 as almost perfect (Landis & Koch, 1977).")],
-            "figures": {"kappa": k["kappa"], "po": k["po"], "pe": k["pe"], "z": k["z"], "p": k["p"]}, "spss": SPSS["kappa"]}
+            "figures": {"kappa": k["kappa"], "kappa_ci": plain_k["ci"], "kappa_w": kw_["est"] if kw_ else None, "kappa_w_ci": kw_["ci"] if kw_ else None, "po": k["po"], "pe": k["pe"], "z": k["z"], "p": k["p"]}, "spss": SPSS["kappa"]}
 
 
 # ================================================================ registered with 8.0
