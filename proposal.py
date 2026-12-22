@@ -475,7 +475,34 @@ def _mid(who):
     return w
 
 
+DEFF = 1.5                # 11: people drawn in whole groups are alike, so more are needed (Kish's design effect; the WHO's STEPS manual, part 2, asks for 1.5)
+
+
 def sample_size(plan):
+    """11: the sum below, and what it leaves out: a sample drawn in whole groups (a class, a ward) needs more people than one drawn
+    one by one, and a study of a relationship or a difference needs enough people to show it, which no margin of error says.
+    "extra": sentences for the section after the formula; "power_check": can this number show what the objectives look for?"""
+    import power11
+    s = _sample_size(plan)
+    extra = []
+    if s["method"] in ("yamane", "cochran") and plan.get("sampling") in ("cluster", "multistage"):
+        base, N = s["n"], plan.get("pop_size") or 0
+        n = int(math.ceil(s["exact"] * DEFF - 1e-9))
+        n = min(n, N) if N else n
+        s.update(n=n, n_base=base, deff=DEFF)
+        extra.append("Because whole groups will be drawn rather than single people, and people in the same group tend to be alike, this number will be multiplied by a design effect of %s%s, to give a final sample of %s %s."
+                     % (_num(DEFF), ", up to everyone in the population" if N and n == N else "", _fmt(n), _mid(plan.get("population")) or "participants"))
+    if s["method"] in ("yamane", "cochran", "given", "census") and (plan.get("design") or "") not in QUALITATIVE:
+        chk = power11.check_plan(s["n"], plan.get("specific"), plan.get("design") or "", plan.get("pop_size") or 0)
+        if chk:
+            s["power_check"] = chk
+            extra.append(chk["words"])
+    s["text"] = s["text"] + extra
+    s["extra"] = len(extra)
+    return s
+
+
+def _sample_size(plan):
     """How many people the study needs, worked out from what the person gave. Returns a dict:
       {"method": "yamane", "N", "e", "n", "steps": [...], "text": [paragraphs]}   a known population (Yamane)
       {"method": "cochran", "z", "p", "e", "n", ...}                              a population of unknown size
@@ -532,7 +559,7 @@ def sample_text(sample):
     if not sample.get("steps"):
         return "\n\n".join(t)
     flat = lambda line: re.sub(r"^(.+?[=≈]\s*)(.+?)\s+/\s+(.+)$", lambda m: "%s%s / (%s)" % (m.group(1), m.group(2), m.group(3)) if re.search(r"[+\-×]", m.group(3)) else m.group(0), line)
-    return "\n\n".join([t[0], flat(sample["formula"]), t[1], t[2], "\n".join(flat(x) for x in sample["steps"]), t[3]])
+    return "\n\n".join([t[0], flat(sample["formula"]), t[1], t[2], "\n".join(flat(x) for x in sample["steps"]), t[3]] + t[4:])
 
 
 def _num(x):

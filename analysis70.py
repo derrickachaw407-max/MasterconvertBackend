@@ -27,6 +27,8 @@ import re
 import zipfile
 import threading
 
+import read11                      # 11: numbers, missing answers and rating words as people in six languages write them
+
 # 8.0 (the owner, 5 Dec 2026 18:59: "choose which type of figure, table Style … as well as other related features"): the
 # decimal places of a chapter's percentages, 1 (as most reports give them) or 2, chosen before chapter four is written. It is
 # held for the request being served (a thread's own), so the tables, the figures, the writer's tokens and their checks agree.
@@ -169,6 +171,27 @@ _TECH = re.compile(r"^\s*_?(timestamp|time\s*stamp|date|time|start(\s*time)?|end
                    r"submission[ _]time|s/?n|serial(\s*(no|number))?|no\.?|respondent(\s*(no|number|id))?|id|uuid|index|score|total\s*score|"
                    r"ip\s*address|last\s*modified(\s*time)?|consent|deviceid|device\s*id|instanceid|version|status|tags|notes|"
                    r"validation[ _]status|submitted[ _]by|formhub/uuid|meta/.*|_.*)\s*$", re.I)
+_AMOUNT = re.compile(r"\b(age|income|score|weight|height|years?|amount|hours?|days?|times?|salary|cost|price|marks?|number\s+of|no\.?\s+of|n[uú]mero\s+de|nombre\s+de)\b", re.I)
+_CODE = re.compile(r"\b(id|ids|codes?|c[oó]digos?|receipts?|serial|ref|reference|ticket|folio|number|no|num[eé]ro|n[uú]mero|matricule)\b|رقم|رمز|编号|序号|क्रमांक|कोड", re.I)
+
+
+def _numbers_rows(name, xs, vals):
+    """does this column only number the people (an ID, a receipt, a phone), or is it something measured? (11: until 10.0 every
+    column with many different values was taken for a list of IDs, so test scores with decimals, BMI and blood pressure were
+    left out of any file of more than 30 people)"""
+    if _AMOUNT.search(name):
+        return False
+    if _CODE.search(name):
+        return True
+    texts = [re.sub(r"[\s().-]", "", str(v)) for v in vals]
+    if sum(1 for t in texts if re.match(r"^(?:\+|0)?\d{8,15}$", t) or re.match(r"^0\d{6,}$", t)) >= .8 * len(texts):
+        return True                                            # phone numbers, long codes
+    s = sorted(xs)
+    gaps = [b - a for a, b in zip(s, s[1:])]
+    step = max(set(gaps), key=gaps.count)
+    return step > 0 and gaps.count(step) >= .8 * len(gaps)      # 1001, 1002, 1003...
+
+
 _FREE = re.compile(r"\b(comments?|suggestions?|any\s+other|please\s+(explain|specify|describe|state)|explain|recommendations?\s+(do|would)|"
                    r"in\s+your\s+own\s+words|additional\s+(information|remarks?)|remarks?)\b", re.I)
 _HINT = re.compile(r"\s*[\(\[]\s*(?:please\s+)?(?:tick|select|choose|check|mark|circle|pick)\b[^)\]]*[\)\]]|\s*[\(\[]\s*(?:multiple|more than one|optional|"
@@ -183,8 +206,13 @@ SCALES = [
     ("likelihood", [["very unlikely"], ["unlikely"], ["neutral", "not sure"], ["likely"], ["very likely"]]),
     ("importance", [["not important", "not at all important"], ["slightly important"], ["moderately important"], ["important"], ["very important"]]),
 ]
+SCALES = [(name, [grp + [w for w in read11.with_plain(read11.SCALE_WORDS[name][i]) if w not in grp] for i, grp in enumerate(sc)]) for name, sc in SCALES]
 _SCALE = dict(SCALES)
 _YESNO = {"yes": 0, "no": 1, "not sure": 2, "don't know": 2, "dont know": 2, "do not know": 2, "maybe": 2, "unsure": 2, "i don't know": 2}
+for _k, _ws in read11.YESNO_WORDS.items():
+    for _w in read11.with_plain(_ws):
+        _YESNO.setdefault(_w, _k)
+_MISSING |= {read11.norm(_w) for _w in read11.MISSING_WORDS}
 _LAST = re.compile(r"^(others?(\s*\(.*\))?|other\s+\w+|don'?t\s+know|do\s+not\s+know|none(\s+of\s+(these|the\s+above))?|not\s+applicable|"
                    r"prefer\s+not\s+to\s+say|other answers)$", re.I)
 _FIRST_PAIRS = [("male", "female"), ("yes", "no"), ("true", "false"), ("single", "married"), ("urban", "rural"), ("day", "boarding")]
@@ -196,7 +224,7 @@ DEMOGRAPHIC = re.compile(r"\b(age(\s+group)?|sex|gender|marital(\s+status)?|reli
 
 
 def _norm(s):
-    return re.sub(r"\s+", " ", str(s or "").replace("’", "'").replace("‘", "'").strip()).lower()
+    return read11.norm(s)
 
 
 def _is_missing(s):
@@ -364,7 +392,7 @@ def _retype(v):
             v["used"] = sorted(used)
         else:
             v.pop("used", None)
-    elif keys <= set(_YESNO) and ("yes" in keys or "no" in keys):
+    elif keys <= set(_YESNO) and any(_YESNO[k] < 2 for k in keys):
         v.update(kind="yesno", cats=_order(v["cats"], "yesno"))
     else:
         v.update(kind="single", cats=_order(v["cats"], "single"))
@@ -399,13 +427,14 @@ def fix_scales(vars_, points=None):
     return vars_
 
 
-def variables(headers, rows, with_cross=True):
+def variables(headers, rows, with_cross=True, as_is=None):
     """Each question of the file and what was left out.
     -> (vars, left_out, cross): vars = [{id, name, label, kind, n, missing, cats: [[label, n]], …}]
     kind: 'single' (one answer each), 'yesno', 'likert' (an ordered scale: 'scale', 'mean', 'sd'), 'multi' (several
     answers ticked: percentages are of respondents), 'number' ('mean', 'sd', 'median', 'min', 'max', and classes).
     left_out = [[label, why]]; cross = {"va|vb": {"rows", "cols", "counts"}} (see cross_counts)."""
     out, left = [], []
+    rows, _notes = read11.tidy(headers, rows, as_is, _is_missing)     # 11: 61,5 is 61.5, "22 years" is 22, 999 is no answer
     N = len(rows)
     per_row = {}                                              # var id -> each respondent's answer (label) or None: for cross only
     # ---- columns that are one question in pieces: "Question/Option" holding 0 or 1 (KoboCollect, ODK)
@@ -446,7 +475,7 @@ def variables(headers, rows, with_cross=True):
         if not vals:
             left.append([lab, "empty"])
             continue
-        if _PERSONAL.search(name) and not DEMOGRAPHIC.search(name):
+        if (_PERSONAL.search(name) or read11.personal(name)) and not DEMOGRAPHIC.search(name):
             left.append([lab, "personal"])
             continue
         if _TECH.match(name):
@@ -465,7 +494,7 @@ def variables(headers, rows, with_cross=True):
                 v.update(kind="single", cats=cats, coded=True, n=len(xs), missing=N - len(xs))
                 per_row[v["id"]] = [None if (_is_missing(c) or _num(c) is None) else ("%d" % _num(c)) for c in col]
             else:
-                if len(set(xs)) >= .9 * len(xs) and len(xs) > 30 and not re.search(r"\b(age|income|score|weight|height|years?|number|amount|hours?|days?|times?|salary|cost|price|marks?)\b", name, re.I):
+                if whole and len(xs) > 30 and len(set(xs)) >= .9 * len(xs) and _numbers_rows(name, xs, vals):
                     left.append([lab, "not a question"])     # running numbers: an ID, a receipt number
                     continue
                 m, sd = _mean_sd([(x, 1) for x in xs])

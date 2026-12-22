@@ -21,6 +21,8 @@ These rules apply to anyone changing this repository, people and coding agents a
 
 Each file prints PASS/FAIL lines and ends with ALL PASS (exit code 0) or a count of failures.
 
+- `python tests/truth/run_all.py` — every research tool held to answers known to be right (no database, no network;
+  half a minute; see `tests/truth/README.md`). A change to a research tool needs a new question there first.
 - `python tests/test_voices91.py` — slide designs' type and Morph motions (no database).
 - `python tests/test_analyze90.py` — the analyses (numpy, scipy, statsmodels).
 - `python tests/test_server90.py` — handout sale, sign-in with an emailed code, research plans.

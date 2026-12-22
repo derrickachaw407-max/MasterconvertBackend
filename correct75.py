@@ -34,12 +34,15 @@ from datetime import datetime, timezone
 from docx import Document
 from docx.oxml.ns import qn
 
+import power11 as _pw11
+import refs11 as _R11
+
 AUTHOR = "Academic-Home"                         # who made each tracked change and note (Word asks every one for its author)
 INITIALS = "AH"
 MAX_PARAS = 1200
 WORDS = ("ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE", "TEN")
 _HEAD_RX = re.compile(r"^(?:CHAPTER\s+(?:%s|\d{1,2})\b|(\d{1,2}(?:\.\d{1,2}){0,3})\.?\s+\S)" % "|".join(WORDS), re.I)
-_REFS_RX = re.compile(r"^\s*(?:references?|reference\s+list|bibliography|works\s+cited|list\s+of\s+references)\s*:?\s*$", re.I)
+_REFS_RX = _R11._HEAD_RX                         # (11: the list's heading in any of the languages the app is used in)
 _CAP_RX = re.compile(r"^\s*(?:table|figure|fig\.|chart|graph)\s+\d", re.I)
 
 
@@ -188,23 +191,16 @@ def numbering_notes(paras):
     return notes
 
 
-_PLAN_N = re.compile(r"\b(?:sample\s+size\s+(?:of\s+|was\s+|is\s+|will\s+be\s+)?(?:n\s*=\s*)?|a\s+total\s+of\s+|(?:n|N)\s*=\s*)(\d{2,5})\b(?!\s*%)")
-_GOT_N = re.compile(r"\b(?:of\s+the\s+|all\s+|a\s+total\s+of\s+)?(\d{2,5})\s+(?:respondents|participants|students|questionnaires|nurses|patients|people)\b(?![^.]*\b(?:were\s+)?(?:distributed|issued|sent|given\s+out)\b)", re.I)
-
-
 def sample_notes(paras):
     """the sample chapter three plans against the number chapter four counts (a response rate when it is fewer)"""
     three = " ".join(x["text"] for x in paras if x["chapter"] == 3 and x["kind"] == "body")
     four = " ".join(x["text"] for x in paras if x["chapter"] == 4 and x["kind"] in ("body", "caption"))
     if not three or not four:
         return []
-    m = _PLAN_N.search(three)
-    if not m:
+    planned = _pw11.planned(three)
+    if not planned:
         return []
-    planned = int(m.group(1))
-    counts = [int(g) for g in _GOT_N.findall(four)]
-    counts += [int(g) for g in re.findall(r"\((?:N|n)\s*=\s*(\d{2,5})\)", four)]
-    counts = [c for c in counts if 10 <= c <= 100000]
+    counts = [c for c in _pw11.counted(four) if 10 <= c <= 1000000]
     if not counts:
         return []
     got = max(set(counts), key=counts.count)
@@ -214,8 +210,8 @@ def sample_notes(paras):
     if not first4:
         return []
     if got < planned:
-        return [(first4, f"Chapter three plans a sample of {planned}; chapter four counts {got}, a response rate of {got / planned * 100:.1f}%. Say so at the start of chapter four.")]
-    return [(first4, f"Chapter three plans a sample of {planned}, but chapter four counts {got}, more than were planned: check which is right.")]
+        return [(first4, f"Chapter three plans a sample of {planned:,}; chapter four counts {got:,}, a response rate of {got / planned * 100:.1f}%. Say so at the start of chapter four.")]
+    return [(first4, f"Chapter three plans a sample of {planned:,}, but chapter four counts {got:,}, more than were planned: check which is right.")]
 
 
 _FUTURE = re.compile(r"\b(?:will|shall)\s+(?:be\s+)?[a-z]+(?:ed|en|t)\b|\bwill\s+(?:be\s+)?(?:used|done|given|taken|made|sought|obtained|collected|analysed|analyzed|selected|recruited|included|excluded|employed|adopted|conducted|carried|entered|coded|presented|computed|calculated|kept|stored|administered|distributed|explained|informed|assured|protected|destroyed)\b", re.I)

@@ -13707,6 +13707,8 @@ def _build_proposal(payload, pages):
             for step in sample["steps"]:
                 _prop_formula(doc, step)
             body(t[3])
+            for line in t[4:8]:                              # 11: a design effect, and whether this many can show what is looked for
+                body(line)
         else:
             items(text, cited=(kind == "cited"))
 

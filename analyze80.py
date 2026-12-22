@@ -18,6 +18,8 @@ import re
 from statistics import NormalDist
 
 import analysis70 as A
+import dist11 as D11                # 11: intervals of effects
+import exact11 as E11               # 11: p counted, not approximated, in small samples
 from stats66 import ibeta, p_t, p_f, p_chi2, p_z
 
 _N01 = NormalDist()
@@ -406,8 +408,9 @@ def levene(groups, center="mean"):
         zs.append([abs(x - c) for x in g])
     allz = [z for g in zs for z in g]
     zbar = _mean(allz)
-    ssb = math.fsum(len(g) * (_mean(g) - zbar) ** 2 for g in zs)
-    ssw = math.fsum((z - _mean(g)) ** 2 for g in zs for z in g)
+    means = [_mean(g) for g in zs]
+    ssb = math.fsum(len(g) * (m - zbar) ** 2 for g, m in zip(zs, means))
+    ssw = math.fsum((z - m) ** 2 for g, m in zip(zs, means) for z in g)
     if ssw <= 0:
         return None
     F = (ssb / (k - 1)) / (ssw / (N - k))
@@ -579,7 +582,10 @@ def correlation(x, y, method="pearson"):
         raise AnalysisError("One of the two has the same answer for everyone, so there is no relationship to measure.")
     df = n - 2
     p = 0.0 if abs(r) >= 1 else float(p_t(r * math.sqrt(df / (1 - r * r)), df))
-    out = {"method": method, "n": n, "r": r, "df": df, "p": p}
+    out = {"method": method, "n": n, "r": r, "df": df, "p": p, "p_asym": p, "how": None}
+    if method == "spearman" and n <= 12:
+        px, how = E11.spearman(rx, ry)
+        out.update(p=px, how=how)
     if n > 3 and abs(r) < 1:
         z = math.atanh(r)
         h = 1.959963984540054 / math.sqrt(n - 3)
@@ -587,23 +593,44 @@ def correlation(x, y, method="pearson"):
     return out
 
 
+def _kendall_pairs(x, y):
+    """How many pairs of people go the same way, the other way, tie on x alone and tie on y alone: Knight (1966), by sorting,
+    since a file may hold 20,000 rows and looking at every pair of them is 200 million looks."""
+    n = len(x)
+    order = sorted(range(n), key=lambda i: (x[i], y[i]))
+    def tied(keys):
+        total = run = 0
+        last = None
+        for k in keys:
+            run = run + 1 if k == last else 0
+            last = k
+            total += run
+        return total
+    n1, n3 = tied(x[i] for i in order), tied((x[i], y[i]) for i in order)
+    ys, nd, step = [y[i] for i in order], 0, 1
+    while step < n:                               # a merge sort of y: each answer that jumps over others is that many pairs the other way
+        out = []
+        for lo in range(0, n, 2 * step):
+            a, b = ys[lo:lo + step], ys[lo + step:lo + 2 * step]
+            i = j = 0
+            while i < len(a) and j < len(b):
+                if b[j] < a[i]:
+                    nd += len(a) - i
+                    out.append(b[j])
+                    j += 1
+                else:
+                    out.append(a[i])
+                    i += 1
+            out += a[i:] + b[j:]
+        ys, step = out, 2 * step
+    n2 = tied(ys)
+    nc = n * (n - 1) // 2 - n1 - n2 + n3 - nd
+    return nc, nd, n1 - n3, n2 - n3
+
+
 def kendall_tau_b(x, y):
     n = len(x)
-    nc = nd = 0
-    tx = ty = 0
-    for i in range(n):
-        for j in range(i + 1, n):
-            dx, dy = x[i] - x[j], y[i] - y[j]
-            if dx == 0 and dy == 0:
-                continue
-            if dx == 0:
-                tx += 1
-            elif dy == 0:
-                ty += 1
-            elif dx * dy > 0:
-                nc += 1
-            else:
-                nd += 1
+    nc, nd, tx, ty = _kendall_pairs(x, y)
     denom = math.sqrt((nc + nd + tx) * (nc + nd + ty))
     if denom <= 0:
         raise AnalysisError("One of the two has the same answer for everyone, so there is no relationship to measure.")
@@ -620,7 +647,8 @@ def kendall_tau_b(x, y):
     var_s = (v0 - vt - vu) / 18.0 + v1 / (2.0 * n * (n - 1)) + (v2 / (9.0 * n * (n - 1) * (n - 2)) if n > 2 else 0.0)
     s = nc - nd
     z = s / math.sqrt(var_s) if var_s > 0 else 0.0
-    return {"method": "kendall", "n": n, "r": tau, "z": z, "p": p_z(z), "df": None, "n0": n0}
+    px, how = E11.kendall(x, y) if n <= (40 if len(set(x)) == n and len(set(y)) == n else 20) else (None, None)
+    return {"method": "kendall", "n": n, "r": tau, "z": z, "p": p_z(z) if px is None else px, "p_asym": p_z(z), "how": how, "df": None, "n0": n0}
 
 
 def chi2_independence(counts):
@@ -644,6 +672,8 @@ def chi2_independence(counts):
            "adj_resid": [[(counts[i][j] - E[i][j]) / math.sqrt(E[i][j] * (1 - rt[i] / n) * (1 - ct[j] / n))
                           if E[i][j] * (1 - rt[i] / n) * (1 - ct[j] / n) > 0 else 0.0 for j in range(C)] for i in range(R)]}
     out["cochran_ok"] = not (small > 0.2 * R * C or least < 1)
+    if not out["cochran_ok"] and R * C > 4:                    # 11: few people in a larger table: the Fisher-Freeman-Halton test
+        out["fisher_p"], out["fisher_how"] = E11.table(counts)
     if R == 2 and C == 2:
         a, b, c, d = counts[0][0], counts[0][1], counts[1][0], counts[1][1]
         num = abs(a * d - b * c)
@@ -693,27 +723,16 @@ def mann_whitney(a, b):
     W = R1 if U1 <= U2 else R2
     z = (U - n1 * n2 / 2.0) / math.sqrt(var) if var > 0 else 0.0
     out = {"n1": n1, "n2": n2, "mr1": R1 / n1, "mr2": R2 / n2, "sr1": R1, "sr2": R2, "U": U, "U1": U1, "W": W, "z": z,
-           "p": p_z(z), "r": abs(z) / math.sqrt(N), "md1": _median(a), "md2": _median(b), "ties": bool(ties)}
-    if not ties and N <= 60:
-        out["p_exact"] = _mw_exact(n1, n2, U)
+           "p": p_z(z), "p_asym": p_z(z), "how": None, "r": abs(z) / math.sqrt(N), "md1": _median(a), "md2": _median(b), "ties": bool(ties)}
+    # 11: with few people every way of sharing the ranks out is counted (as SPSS's exact test does when n1 x n2 is 400 or
+    # less, ties included); the usual p, from a curve that only fits large groups, called three against three "p = .050"
+    if n1 * n2 <= 400 or min(n1, n2) <= 5:
+        px, how = E11.rank_sum(r, n1)
+        if px is not None:
+            out.update(p=px, how=how, p_exact=px)
+    # how often someone of the first group is above someone of the second (ties half): the effect in words anyone can read
+    out["ps"] = U1 / (n1 * n2)
     return out
-
-
-def _mw_exact(n1, n2, U):
-    """Two-sided exact p of U (no ties): 2 x P(U <= u), at most 1."""
-    # number of ways to get each U: the counts of partitions (dynamic programming)
-    m, n = n1, n2
-    f = [[[0] * (m * n + 1) for _ in range(n + 1)] for _ in range(m + 1)]
-    for i in range(m + 1):
-        for j in range(n + 1):
-            if i == 0 or j == 0:
-                f[i][j][0] = 1
-                continue
-            for u in range(i * j + 1):
-                f[i][j][u] = (f[i - 1][j][u - j] if u - j >= 0 else 0) + f[i][j - 1][u]
-    total = math.comb(m + n, m)
-    u = int(math.floor(U + 1e-9))
-    return min(1.0, 2.0 * sum(f[m][n][: u + 1]) / total)
 
 
 def wilcoxon(a, b):
@@ -733,8 +752,9 @@ def wilcoxon(a, b):
     var = n * (n + 1) * (2 * n + 1) / 24.0 - math.fsum(t ** 3 - t for t in ties) / 48.0
     T = min(tp, tn)
     z = (T - mean) / math.sqrt(var) if var > 0 else 0.0
-    return {"n": len(d), "n_used": n, "zeros": zeros, "npos": npos, "nneg": nneg, "sum_pos": tp, "sum_neg": tn,
-            "mr_pos": tp / npos if npos else 0.0, "mr_neg": tn / nneg if nneg else 0.0, "T": T, "z": z, "p": p_z(z),
+    px, how = E11.signed_rank(r, tp) if n <= 30 else (None, None)
+    return {"p_asym": p_z(z), "how": how, "n": len(d), "n_used": n, "zeros": zeros, "npos": npos, "nneg": nneg, "sum_pos": tp, "sum_neg": tn,
+            "mr_pos": tp / npos if npos else 0.0, "mr_neg": tn / nneg if nneg else 0.0, "T": T, "z": z, "p": p_z(z) if px is None else px,
             "based_on": "negative" if tn <= tp else "positive", "r": abs(z) / math.sqrt(2 * len(d)) if d else 0.0,
             "md1": _median([float(x) for x in a]), "md2": _median([float(y) for y in b])}
 
@@ -757,8 +777,9 @@ def kruskal(groups):
         raise AnalysisError("Everyone gave the same answer, so there is nothing to compare.")
     H /= c
     k = len(gs)
-    return {"N": N, "k": k, "ns": [len(g) for g in gs], "mean_ranks": [s / len(g) for s, g in zip(sums, gs)], "H": H, "df": k - 1,
-            "p": float(p_chi2(H, k - 1)), "eps2": H / (N - 1) if N > 1 else None, "medians": [_median(g) for g in gs],
+    px, how = E11.kruskal(r, [len(g) for g in gs]) if min(len(g) for g in gs) <= 5 or N <= 15 else (None, None)
+    return {"p_asym": float(p_chi2(H, k - 1)), "how": how, "N": N, "k": k, "ns": [len(g) for g in gs], "mean_ranks": [s / len(g) for s, g in zip(sums, gs)], "H": H, "df": k - 1,
+            "p": float(p_chi2(H, k - 1)) if px is None else px, "eps2": H / (N - 1) if N > 1 else None, "medians": [_median(g) for g in gs],
             "tie_c": c, "ties": ties}
 
 
@@ -789,8 +810,10 @@ def friedman(rows):
         raise AnalysisError("At least two people with every answer are needed.")
     Rj = [0.0] * k
     tie = 0.0
+    rk = []
     for r in rows:
         rr, ties = ranks(r)
+        rk.append(rr)
         for j in range(k):
             Rj[j] += rr[j]
         tie += math.fsum(t ** 3 - t for t in ties)
@@ -799,7 +822,9 @@ def friedman(rows):
     if c <= 0:
         raise AnalysisError("Everyone gave the same answers, so there is nothing to compare.")
     chi /= c
-    return {"n": n, "k": k, "mean_ranks": [R / n for R in Rj], "chi2": chi, "df": k - 1, "p": float(p_chi2(chi, k - 1)),
+    px, how = E11.friedman(rk) if n <= 15 else (None, None)
+    return {"p_asym": float(p_chi2(chi, k - 1)), "how": how, "n": n, "k": k, "mean_ranks": [R / n for R in Rj], "chi2": chi, "df": k - 1,
+            "p": float(p_chi2(chi, k - 1)) if px is None else px,
             "W": chi / (n * (k - 1))}
 
 
@@ -949,6 +974,36 @@ def ols(y, X, names):
             "mse": mse, "F": F, "p_F": float(p_f(F, dfr, dfe)) if F is not None else None, "coefs": coefs, "dw": dw}
 
 
+def spread_check(X, m):
+    """11: do the errors of a regression fan out? The studentized Breusch-Pagan test (Koenker 1981), and each coefficient's
+    standard error and p that allow for it (HC3: MacKinnon & White 1985; Long & Ervin 2000, for samples of 250 or fewer)."""
+    n, Zr = m["n"], [[1.0] + [float(v) for v in row] for row in X]
+    e2 = [e * e for e in m["resid"]]
+    if len(set(e2)) < 2:
+        return None
+    try:
+        aux = ols(e2, X, ["x%d" % i for i in range(m["p"])])
+    except AnalysisError:
+        return None
+    lm = n * aux["r2"]
+    inv = _solve(_cross(Zr), [0.0] * (m["p"] + 1))[1]
+    k = m["p"] + 1
+    w = []
+    for z, e in zip(Zr, e2):
+        h = math.fsum(z[i] * math.fsum(inv[i][j] * z[j] for j in range(k)) for i in range(k))
+        w.append(e / max(1e-6, 1 - h) ** 2)
+    meat = _cross(Zr, w)
+    half = [[math.fsum(inv[i][q] * meat[q][j] for q in range(k)) for j in range(k)] for i in range(k)]
+    ses = [math.sqrt(max(0.0, math.fsum(half[i][q] * inv[q][i] for q in range(k)))) for i in range(k)]
+    tc = t_q(.975, m["dfe"])
+    for c, se in zip(m["coefs"], ses):
+        c["se_robust"] = se
+        c["t_robust"] = c["B"] / se if se > 0 else None
+        c["p_robust"] = float(p_t(c["t_robust"], m["dfe"])) if se > 0 else c["p"]
+        c["ci_robust"] = (c["B"] - tc * se, c["B"] + tc * se)
+    return {"lm": lm, "df": m["p"], "p": float(p_chi2(lm, m["p"]))}
+
+
 def _expit(e):
     if e >= 0:
         return 1.0 / (1.0 + math.exp(-e))
@@ -1083,7 +1138,8 @@ def columns(headers, rows, opts=None):
     missing), "cats": the answers in order (scale and category), "scores": {answer: score} (scale)}}.
     opts: {"points": {scale: n}, "as_number": [ids], "scores": [composite scores, see _composite]}"""
     opts = opts or {}
-    vs, left, _ = A.variables(headers, rows, with_cross=False)
+    rows = A.read11.tidy(headers, rows, opts.get("as_is"), A._is_missing)[0]
+    vs, left, _ = A.variables(headers, rows, with_cross=False, as_is=opts.get("as_is"))
     A.fix_scales(vs, opts.get("points") if isinstance(opts.get("points"), dict) else None)
     as_num = set(opts.get("as_number") or []) if isinstance(opts.get("as_number"), list) else set()
     out = {}
@@ -1129,6 +1185,13 @@ def columns(headers, rows, opts=None):
                 got = [x for x in vals if x is not None]
                 if len(got) >= max(3, .8 * sum(1 for r in rows if not A._is_missing(r[j] if j < len(r) else ""))):
                     out["v%d" % (j + 1)] = {"id": "v%d" % (j + 1), "label": lab, "name": h, "kind": "number", "values": vals}
+    # 11: "Time" and "Status": the names a survival file gives to how long and whether it happened
+    for j, h in enumerate(headers):
+        cid = "v%d" % (j + 1)
+        if cid not in out and re.match(r"^\s*(?:time|status)\s*$", str(h), re.I):
+            one = columns([str(h) + " of each"], [[r[j] if j < len(r) else ""] for r in rows], {"as_is": ["v1"]} if cid in (opts.get("as_is") or []) else None).get("v1")
+            if one and (one["kind"] == "number" or (one["kind"] == "category" and str(h).strip().lower() == "status")):
+                out[cid] = dict(one, id=cid, label=A._label(h), name=str(h))
     for sp in (opts.get("scores") or [])[:8] if isinstance(opts.get("scores"), list) else []:
         made = _composite(sp, out, len(rows))
         if made:
@@ -1147,6 +1210,19 @@ def _point_names(sname, used, cats):
         nm = next((have[g] for g in grp if g in have), None)
         out.append(nm or (grp[0][:1].upper() + grp[0][1:]))
     return out
+
+
+def _own_ends(sp, item, lo, hi, whole):
+    """11: a rating typed as numbers is turned round on the scale's own ends (1 to 5), not on the lowest and highest answers
+    people happened to give (a statement no one rated 1 was turned as if the scale ran 2 to 5). `range` is the person's own
+    word, for every item or for one ({"v3": [1, 7]}); with no word, ratings of 1 to 5 seen as 2 to 5 are taken as 1 to 5."""
+    r = sp.get("range")
+    r = r.get(item) if isinstance(r, dict) else r
+    if isinstance(r, (list, tuple)) and len(r) == 2 and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in r) and r[0] < r[1] and r[0] <= lo and hi <= r[1]:
+        return float(r[0]), float(r[1])
+    if whole and lo >= 1 and hi in (4, 5, 7, 10):
+        return 1.0, hi
+    return lo, hi
 
 
 def _composite(sp, cols, n_rows):
@@ -1182,6 +1258,7 @@ def _composite(sp, cols, n_rows):
             else:
                 got = [x for x in vals if x is not None]
                 lo, hi = (min(got), max(got)) if got else (0.0, 0.0)
+                lo, hi = _own_ends(sp, i, lo, hi, all(x == int(x) for x in got))
             if i in rev:
                 vals = [None if v is None else lo + hi - v for v in vals]
             per_item.append(vals)
@@ -1293,14 +1370,14 @@ def choose(aim, y=None, x=None, paired=False, k=None):
     # compare groups (and a relationship between a category and anything)
     if x in ("binary", "category") and y in ("binary", "category"):
         return {"test": "chi2", "alt": "fisher", "why": ["Two questions with answers in categories: the chi-square test of independence shows whether they are associated.",
-                                                    "In a two-by-two table with small expected counts, Fisher’s exact test is used instead."]}
+                                                    "Where a table has small expected counts, Fisher’s exact test is used instead."]}
     groups = k or (2 if x == "binary" else 3)
     if y == "number":
         if groups == 2:
             return {"test": "t_ind", "alt": "mann_whitney", "why": ["A measured amount in two separate groups: the independent-samples t-test compares their means.",
-                                                               "If a small group (under 30) is far from normal, the Mann–Whitney U test is used instead; if the groups’ spreads differ, Welch’s t-test."]}
+                                                               "If a small group (under 30) is far from normal, the Mann–Whitney U test is used instead. Welch’s t-test is the one reported, because it stays right whether or not the groups are equally spread out."]}
         return {"test": "anova", "alt": "kruskal", "why": ["A measured amount in three or more groups: a one-way ANOVA compares their means, and a post hoc test shows which groups differ.",
-                                                      "If a small group (under 30) is far from normal, the Kruskal–Wallis H test is used instead; if the groups’ spreads differ, Welch’s ANOVA."]}
+                                                      "If a small group (under 30) is far from normal, the Kruskal–Wallis H test is used instead. Welch’s ANOVA is the one reported, because it stays right whether or not the groups are equally spread out."]}
     if y == "scale":
         if groups == 2:
             return {"test": "mann_whitney", "why": ["One rating (ordered answers) in two groups: the Mann–Whitney U test compares them by ranks."]}
@@ -1468,6 +1545,37 @@ def size_r2(r2):
     return "very small" if r2 < .02 else "small" if r2 < .13 else "medium" if r2 < .26 else "large"
 
 
+def chance_of(p):
+    """11: what a p says, and no more (ASA statement on p-values, 2016): how often a gap this large turns up when there is none"""
+    if p is None:
+        return ""
+    if p < .001:
+        return "fewer than 1 time in 1,000"
+    if p < .0095:
+        k = max(1, int(round(1000 * p)))
+        return "about %d time%s in 1,000" % (k, "" if k == 1 else "s")
+    k = int(round(100 * p))
+    return "about %d time%s in 100" % (k, "" if k == 1 else "s")
+
+
+def p_note(t):
+    """how a rank test's p was found, for the table's note"""
+    if t.get("how") == "exact":
+        return "p is exact: every arrangement was counted (the asymptotic p, which SPSS shows first, is %s)" % p_cell(t["p_asym"])
+    if t.get("how") == "random":
+        return "p is from 9,999 random arrangements, because the groups are small (the asymptotic p, which SPSS shows first, is %s)" % p_cell(t["p_asym"])
+    return "p is the two-tailed asymptotic significance"
+
+
+def as_category(c):
+    """a rating as answers in categories, in the scale's own order (its points that no one chose are not lost)"""
+    if c["kind"] != "scale":
+        return c
+    names = c.get("point_names") or list(c.get("cats") or [])
+    return dict(c, kind="category", cats=list(names), values=[None if v is None or not 1 <= int(v) <= len(names) else names[int(v) - 1] for v in c["values"]],
+                yesno=False, ordered=True)
+
+
 def sig_word(p, alpha=ALPHA):
     return p is not None and p < alpha
 
@@ -1577,11 +1685,13 @@ def _two_groups(y, g, names, groups, n_used, force, dropped):
         test = "mann_whitney"
         why.append("In a group of fewer than 30 the answers are far from normal (Shapiro–Wilk p < .05), so the Mann–Whitney U test is used in place of the t-test.")
     else:
-        test = "t_ind"
-        why.append("A measured amount in two separate groups: the independent-samples t-test compares their means.")
-    if test == "t_ind" and lev and lev[3] < .05 and not force:
+        # 11: Welch's by default (Delacre, Lakens & Leys 2017). Until 11 it was used only when Levene's test said so, and with a
+        # small spread-out group beside a large one that found a difference that isn't there about 9 times in 100, not 5
+        # (tests/truth/test_stats11.py, "false alarms")
         test = "welch"
-        why.append("Levene’s test shows the groups’ spreads differ (p %s), so the t-test that does not assume equal variances (Welch’s) is reported." % p_cell(lev[3]))
+        why.append("A measured amount in two separate groups: the independent-samples t-test compares their means.")
+        why.append("Welch’s version is used, because it stays right whether or not the groups are equally spread out.%s" % (
+            " Levene’s test shows that these are not (p %s)." % p_cell(lev[3]) if lev and lev[3] < .05 else ""))
     assumptions = nlines + ([{"name": "Equal variances (Levene’s test)", "result": "F(%s, %s) = %s, %s" % (df_txt(lev[1]), df_txt(lev[2]), num(lev[0]), p_eq(lev[3])),
                               "ok": lev[3] >= .05}] if lev else [])
     dv = _lowl(y["label"])
@@ -1601,21 +1711,28 @@ def _two_groups(y, g, names, groups, n_used, force, dropped):
                 "independent-samples t-test" if test == "t_ind" else "independent-samples t-test (Welch’s, equal variances not assumed)",
                 dv, _q(hi), _mtxt(mh, sh), _q(lo), _mtxt(ml, sl), stat)
             plain = ["On average %s was higher for %s (%s) than for %s (%s)." % (dv, _q(hi), num(mh), _q(lo), num(ml)),
-                     "A difference this large is unlikely to be chance alone (%s): the difference is %s (Cohen’s d = %s)." % (p_eq(row["p"]), size_d(tt["d"]), num(abs(tt["d"] or 0)))]
+                     "If the groups were really alike, a difference this large would come up %s (%s). Its size is %s (Cohen’s d = %s)." % (chance_of(row["p"]), p_eq(row["p"]), size_d(tt["d"]), num(abs(tt["d"] or 0)))]
         else:
             apa = "An %s showed no statistically significant difference in %s between %s (%s) and %s (%s), %s." % (
                 "independent-samples t-test" if test == "t_ind" else "independent-samples t-test (Welch’s, equal variances not assumed)",
                 dv, _q(a), _mtxt(tt["ma"], tt["sda"]), _q(b), _mtxt(tt["mb"], tt["sdb"]), stat)
-            plain = ["%s (%s) and %s (%s) had much the same %s on average." % (_q(a), num(tt["ma"]), _q(b), num(tt["mb"]), dv),
-                     "The small difference could well be chance (%s)." % p_eq(row["p"])]
+            plain = ["%s averaged %s for %s and %s for %s. That gap can’t be told apart from chance (%s)." % (_cap(dv), num(tt["ma"]), _q(a), num(tt["mb"]), _q(b), p_eq(row["p"])),
+                     "This doesn’t show that the groups are the same: the real difference could be anywhere from %s to %s." % (num(row["ci"][0]), num(row["ci"][1]))]
         head = ["Group", "n", "M", "SD", "t", "df", "p", "Cohen’s d"]
         rows = [[a, tt["na"], num(tt["ma"]), num(tt["sda"]), num(row["t"]), df_txt(row["df"]), p_cell(row["p"]), num(abs(tt["d"] or 0))],
                 [b, tt["nb"], num(tt["mb"]), num(tt["sdb"]), "", "", "", ""]]
         note = "Note. M = mean; SD = standard deviation; %s 95%% CI of the difference [%s, %s]." % (
             "Welch’s t-test (equal variances not assumed)." if test == "welch" else "Equal variances assumed.", num(row["ci"][0]), num(row["ci"][1]))
+        if test == "welch" and not force:
+            note += " With equal variances assumed, t(%s) = %s, %s." % (df_txt(tt["pooled"]["df"]), num(tt["pooled"]["t"]), p_eq(tt["pooled"]["p"]))
+        dci = None
+        if tt["d"] is not None and row["t"] is not None and abs(row["t"]) < 60:
+            dci = sorted(D11.d_ci(tt["pooled"]["t"], tt["na"] + tt["nb"] - 2, tt["na"], tt["nb"]))
+            neg = tt["d"] < 0                                              # (d is shown without its sign: its interval is turned with it)
+            note += " 95%% CI of d [%s, %s]." % ((num(-dci[1]), num(-dci[0])) if neg else (num(dci[0]), num(dci[1])))
         res.update(apa=apa, plain=plain, tables=[_table("%s by %s" % (y["label"], _lowl(g["label"])), head, rows, note, "merge")],
                    figures={"t": row["t"], "df": row["df"], "p": row["p"], "d": tt["d"], "ma": tt["ma"], "mb": tt["mb"],
-                            "sda": tt["sda"], "sdb": tt["sdb"], "na": tt["na"], "nb": tt["nb"], "ci": row["ci"]},
+                            "sda": tt["sda"], "sdb": tt["sdb"], "na": tt["na"], "nb": tt["nb"], "ci": row["ci"], "d_ci": dci},
                    check={"name": TESTS["mann_whitney"], "p": mw["p"], "agrees": sig_word(mw["p"]) == sig})
     else:
         sig = sig_word(mw["p"])
@@ -1626,23 +1743,22 @@ def _two_groups(y, g, names, groups, n_used, force, dropped):
             apa = "A Mann–Whitney U test showed that %s was significantly higher for %s (Mdn = %s) than for %s (Mdn = %s), %s." % (
                 dv, _q(hi), num(md_h), _q(lo), num(md_l), stat)
             plain = ["Answers for %s were generally higher than for %s (medians %s and %s)." % (_q(hi), _q(lo), num(md_h), num(md_l)),
-                     "A difference this large is unlikely to be chance alone (%s); its size is %s (r = %s)." % (p_eq(mw["p"]), size_r(mw["r"]), nolead(mw["r"]))]
+                     "If the groups were really alike, a difference this large would come up %s (%s). Its size is %s (r = %s)." % (chance_of(mw["p"]), p_eq(mw["p"]), size_r(mw["r"]), nolead(mw["r"]))]
         else:
             apa = "A Mann–Whitney U test showed no statistically significant difference in %s between %s (Mdn = %s) and %s (Mdn = %s), %s." % (
                 dv, _q(a), num(mw["md1"]), _q(b), num(mw["md2"]), stat)
-            plain = ["%s and %s gave much the same answers (medians %s and %s)." % (_q(a), _q(b), num(mw["md1"]), num(mw["md2"])),
-                     "The small difference could well be chance (%s)." % p_eq(mw["p"])]
+            plain = ["The middle answer was %s for %s and %s for %s. That gap can’t be told apart from chance (%s)." % (num(mw["md1"]), _q(a), num(mw["md2"]), _q(b), p_eq(mw["p"])),
+                     "This doesn’t show that the groups are the same, only that these answers don’t show a difference."]
         head = ["Group", "n", "Median", "Mean rank", "Sum of ranks", "U", "z", "p", "r"]
         rows = [[a, mw["n1"], num(mw["md1"]), num(mw["mr1"]), num(mw["sr1"]), num(mw["U"]), num(mw["z"]), p_cell(mw["p"]), nolead(mw["r"])],
                 [b, mw["n2"], num(mw["md2"]), num(mw["mr2"]), num(mw["sr2"]), "", "", "", ""]]
-        note = "Note. r = |z| / √N, the effect size. p is the two-tailed asymptotic significance%s." % (
-            "; the exact p is %s" % p_cell(mw["p_exact"]) if mw.get("p_exact") is not None else "")
+        note = "Note. r = |z| / √N, the effect size. %s." % _cap(p_note(mw))
         res.update(apa=apa, plain=plain, tables=[_table("%s by %s" % (y["label"], _lowl(g["label"])), head, rows, note, "merge")],
-                   figures={"U": mw["U"], "z": mw["z"], "p": mw["p"], "r": mw["r"], "md1": mw["md1"], "md2": mw["md2"], "n1": mw["n1"], "n2": mw["n2"]})
+                   figures={"U": mw["U"], "z": mw["z"], "p": mw["p"], "p_asym": mw["p_asym"], "how": mw["how"], "ps": mw["ps"], "r": mw["r"], "md1": mw["md1"], "md2": mw["md2"], "n1": mw["n1"], "n2": mw["n2"]})
         if tt:
-            row = tt["welch"] if (lev and lev[3] < .05) else tt["pooled"]
-            res["check"] = {"name": TESTS["t_ind"], "p": row["p"], "agrees": sig_word(row["p"]) == sig}
-    res["spss"] = SPSS["t_ind" if test in ("t_ind", "welch") else "mann_whitney"]
+            row = tt["welch"]
+            res["check"] = {"name": TESTS["welch"], "p": row["p"], "agrees": sig_word(row["p"]) == sig}
+    res["spss"] = SPSS[test]
     return res
 
 
@@ -1665,9 +1781,10 @@ def _many_groups(y, g, names, groups, n_used, force, dropped, how_post=None):
     else:
         test = "anova"
         why.append("A measured amount in three or more groups: a one-way ANOVA compares their means.")
-    if test == "anova" and lev and lev[3] < .05 and not force and an.get("welch"):
-        test = "welch_anova"
-        why.append("Levene’s test shows the groups’ spreads differ (p %s), so Welch’s ANOVA and the Games–Howell comparisons are reported." % p_cell(lev[3]))
+        if an.get("welch"):                              # 11: Welch's by default, as for two groups (Delacre et al. 2019)
+            test = "welch_anova"
+            why.append("Welch’s version and the Games–Howell comparisons are used, because they stay right whether or not the groups are equally spread out.%s" % (
+                " Levene’s test shows that these are not (p %s)." % p_cell(lev[3]) if lev and lev[3] < .05 else ""))
     assumptions = nlines + ([{"name": "Equal variances (Levene’s test)", "result": "F(%s, %s) = %s, %s" % (df_txt(lev[1]), df_txt(lev[2]), num(lev[0]), p_eq(lev[3])),
                               "ok": lev[3] >= .05}] if lev else [])
     dv = _lowl(y["label"])
@@ -1702,10 +1819,11 @@ def _many_groups(y, g, names, groups, n_used, force, dropped, how_post=None):
             top = max(names, key=lambda nm: means[nm])
             low = min(names, key=lambda nm: means[nm])
             plain = ["%s differed across the groups: highest for %s (%s), lowest for %s (%s)." % (dv[:1].upper() + dv[1:], _q(top), num(means[top]), _q(low), num(means[low])),
-                     "Differences this large are unlikely to be chance alone (%s); the effect is %s (η² = %s)." % (p_eq(p), size_eta(an["eta2"]), nolead(an["eta2"]))]
+                     "If the groups were really alike, differences this large would come up %s (%s). Their size is %s (η² = %s)." % (chance_of(p), p_eq(p), size_eta(an["eta2"]), nolead(an["eta2"]))]
         else:
             apa = "A %s showed no statistically significant difference in %s across %s, %s." % ("one-way ANOVA" if test == "anova" else "Welch’s ANOVA", dv, gname, stat)
-            plain = ["The groups had much the same %s on average." % dv, "The small differences could well be chance (%s)." % p_eq(p)]
+            plain = ["The averages of %s ran from %s to %s across the groups. Those gaps can’t be told apart from chance (%s)." % (dv, num(min(an["means"])), num(max(an["means"])), p_eq(p)),
+                     "This doesn’t show that the groups are the same, only that these answers don’t show a difference."]
         t1 = _table("%s by %s: means" % (y["label"], gname), ["Group", "n", "M", "SD"],
                     [[nm, len(gr), num(m), num(s)] for nm, gr, m, s in zip(names, groups, an["means"], an["sds"])],
                     "Note. M = mean; SD = standard deviation.")
@@ -1716,16 +1834,17 @@ def _many_groups(y, g, names, groups, n_used, force, dropped, how_post=None):
                          ["Total", num(an["sst"]), an["dfb"] + an["dfw"], "", "", "", ""]], "Note. SS = sum of squares; MS = mean square.")
         else:
             t2 = _table("Welch’s ANOVA of %s by %s" % (dv, gname), ["Statistic", "df1", "df2", "p"],
-                        [[num(F), df_txt(d1), df_txt(d2), p_cell(p)]], "Note. Welch’s test does not assume equal variances.")
+                        [[num(F), df_txt(d1), df_txt(d2), p_cell(p)]], "Note. Welch’s test does not assume equal variances.%s" % (
+                            "" if force else " With equal variances assumed, F(%s, %s) = %s, %s, η² = %s." % (df_txt(an["dfb"]), df_txt(an["dfw"]), num(an["F"]), p_eq(an["p"]), nolead(an["eta2"]))))
         tables = [t1, t2]
         if ph:
             tables.append(_table("%s comparisons of %s" % (post_name, dv), ["Comparison", "Mean difference", "SE", "p", "95% CI"],
                                  [["%s – %s" % (r["a"], r["b"]), num(r["diff"]), num(r["se"]), p_cell(r["p"]), "[%s, %s]" % (num(r["ci"][0]), num(r["ci"][1]))] for r in ph],
                                  "Note. Mean difference = the first group’s mean minus the second’s."))
         res.update(apa=apa, plain=plain, tables=tables, posthoc=[dict(r, ci=list(r["ci"])) for r in ph],
-                   figures={"F": F, "df1": d1, "df2": d2, "p": p, "eta2": an["eta2"], "omega2": an["omega2"], "means": an["means"], "sds": an["sds"], "ns": an["ns"]},
+                   figures={"F": F, "df1": d1, "df2": d2, "p": p, "eta2": an["eta2"], "omega2": an["omega2"], "eta2_ci": D11.eta2_ci(an["F"], an["dfb"], an["dfw"], .90) if an["F"] is not None and an["F"] < 400 else None, "means": an["means"], "sds": an["sds"], "ns": an["ns"]},
                    check={"name": TESTS["kruskal"], "p": kw["p"], "agrees": sig_word(kw["p"]) == sig})
-        res["spss"] = SPSS["anova"]
+        res["spss"] = SPSS[test]
     else:
         sig = sig_word(kw["p"])
         stat = "H(%d) = %s, %s, ε² = %s" % (kw["df"], num(kw["H"]), p_eq(kw["p"]), nolead(kw["eps2"]))
@@ -1742,19 +1861,20 @@ def _many_groups(y, g, names, groups, n_used, force, dropped, how_post=None):
             apa += (" Dunn’s pairwise comparisons (Bonferroni-adjusted) showed %s." % "; ".join(parts)) if parts else " No single pair of groups differed significantly in Dunn’s pairwise comparisons (Bonferroni-adjusted)."
             top = max(names, key=lambda nm: mr[nm])
             plain = ["The groups’ answers differed: highest for %s (mean rank %s)." % (_q(top), num(mr[top])),
-                     "Differences this large are unlikely to be chance alone (%s)." % p_eq(kw["p"])]
+                     "If the groups were really alike, differences this large would come up %s (%s)." % (chance_of(kw["p"]), p_eq(kw["p"]))]
         else:
             apa = "A Kruskal–Wallis H test showed no statistically significant difference in %s across %s, %s." % (dv, gname, stat)
-            plain = ["The groups gave much the same answers.", "The small differences could well be chance (%s)." % p_eq(kw["p"])]
+            plain = ["The gaps between the groups’ answers can’t be told apart from chance (%s)." % p_eq(kw["p"]),
+                     "This doesn’t show that the groups are the same, only that these answers don’t show a difference."]
         tables = [_table("%s by %s: ranks" % (y["label"], gname), ["Group", "n", "Median", "Mean rank"],
                          [[nm, n, num(md[nm]), num(mr[nm])] for nm, n in zip(names, kw["ns"])],
-                         "Note. Kruskal–Wallis H(%d) = %s, %s; ε² = %s." % (kw["df"], num(kw["H"]), p_eq(kw["p"]), nolead(kw["eps2"])))]
+                         "Note. Kruskal–Wallis H(%d) = %s, %s; ε² = %s. %s." % (kw["df"], num(kw["H"]), p_eq(kw["p"]), nolead(kw["eps2"]), _cap(p_note(kw))))]
         if dn:
             tables.append(_table("Dunn’s pairwise comparisons of %s" % dv, ["Comparison", "Mean rank difference", "z", "p", "Adjusted p"],
                                  [["%s – %s" % (r["a"], r["b"]), num(r["diff"]), num(r["z"]), p_cell(r["p"]), p_cell(r["p_adj"])] for r in dn],
                                  "Note. Adjusted p: Bonferroni (p times the number of pairs)."))
         res.update(apa=apa, plain=plain, tables=tables, posthoc=dn,
-                   figures={"H": kw["H"], "df": kw["df"], "p": kw["p"], "eps2": kw["eps2"], "mean_ranks": kw["mean_ranks"], "medians": kw["medians"], "ns": kw["ns"]})
+                   figures={"H": kw["H"], "df": kw["df"], "p": kw["p"], "p_asym": kw["p_asym"], "how": kw["how"], "eps2": kw["eps2"], "mean_ranks": kw["mean_ranks"], "medians": kw["medians"], "ns": kw["ns"]})
         if not ordinal:
             res["check"] = {"name": TESTS["anova"], "p": an["p"], "agrees": sig_word(an["p"]) == sig}
         res["spss"] = SPSS["kruskal"]
@@ -1820,18 +1940,20 @@ def _paired(cs, vals, names, force, kind):
             apa = "A paired-samples t-test showed that scores were significantly %s for %s (%s) than for %s (%s), %s." % (
                 "higher" if up else "lower", _q(second), _mtxt(tp["mb"], tp["sdb"]), _q(first), _mtxt(tp["ma"], tp["sda"]), stat)
             plain = ["On average the scores %s from %s to %s (%s to %s)." % ("rose" if up else "fell", num(tp["ma"]), num(tp["mb"]), _q(first), _q(second)),
-                     "A change this large is unlikely to be chance alone (%s); its size is %s (d = %s)." % (p_eq(tp["p"]), size_d(tp["dz"]), num(abs(tp["dz"])))]
+                     "If nothing had really changed, a change this large would come up %s (%s). Its size is %s (d = %s)." % (chance_of(tp["p"]), p_eq(tp["p"]), size_d(tp["dz"]), num(abs(tp["dz"])))]
         else:
             apa = "A paired-samples t-test showed no statistically significant difference between %s (%s) and %s (%s), %s." % (
                 _q(first), _mtxt(tp["ma"], tp["sda"]), _q(second), _mtxt(tp["mb"], tp["sdb"]), stat)
-            plain = ["The scores were much the same at the two times (%s and %s)." % (num(tp["ma"]), num(tp["mb"])), "The small change could well be chance (%s)." % p_eq(tp["p"])]
+            plain = ["The scores averaged %s the first time and %s the second. That change can’t be told apart from chance (%s)." % (num(tp["ma"]), num(tp["mb"]), p_eq(tp["p"])),
+                     "This doesn’t show that nothing changed: the real change could be anywhere from %s to %s." % (num(-tp["ci"][1]), num(-tp["ci"][0]))]
         tables = [_table("%s and %s compared" % (first, _lowl(second)), ["Measure", "n", "M", "SD", "Mean difference", "SD of differences", "t", "df", "p", "d"],
                          [[first, n, num(tp["ma"]), num(tp["sda"]), num(tp["md"]), num(tp["sdd"]), num(tp["t"]), tp["df"], p_cell(tp["p"]), num(abs(tp["dz"]))],
                           [second, n, num(tp["mb"]), num(tp["sdb"]), "", "", "", "", "", ""]],
                          "Note. Mean difference = %s minus %s; 95%% CI [%s, %s]. d = the mean difference / the SD of the differences." % (
                              _lowl(first), _lowl(second), num(tp["ci"][0]), num(tp["ci"][1])), "merge")]
         res.update(apa=apa, plain=plain, tables=tables, figures={"t": tp["t"], "df": tp["df"], "p": tp["p"], "d": tp["dz"], "ma": tp["ma"], "mb": tp["mb"],
-                                                                 "sda": tp["sda"], "sdb": tp["sdb"], "md": tp["md"], "ci": tp["ci"], "r": tp["r"]},
+                                                                 "sda": tp["sda"], "sdb": tp["sdb"], "md": tp["md"], "ci": tp["ci"], "r": tp["r"],
+                                                                 "d_ci": sorted(D11.d_ci(tp["t"], tp["df"], n)) if abs(tp["t"]) < 60 else None},
                    check={"name": TESTS["wilcoxon"], "p": wx["p"], "agrees": sig_word(wx["p"]) == sig}, spss=SPSS["t_paired"])
     else:
         sig = sig_word(wx["p"])
@@ -1841,7 +1963,7 @@ def _paired(cs, vals, names, force, kind):
             apa = "A Wilcoxon signed-rank test showed that answers were significantly %s for %s (Mdn = %s) than for %s (Mdn = %s), %s." % (
                 "higher" if up else "lower", _q(second), num(wx["md2"]), _q(first), num(wx["md1"]), stat)
             plain = ["%d people’s answers went up, %d went down and %d stayed the same." % (wx["npos"], wx["nneg"], wx["zeros"]),
-                     "A change this large is unlikely to be chance alone (%s)." % p_eq(wx["p"])]
+                     "If nothing had really changed, a change this large would come up %s (%s)." % (chance_of(wx["p"]), p_eq(wx["p"]))]
         else:
             apa = "A Wilcoxon signed-rank test showed no statistically significant difference between %s (Mdn = %s) and %s (Mdn = %s), %s." % (
                 _q(first), num(wx["md1"]), _q(second), num(wx["md2"]), stat)
@@ -1850,8 +1972,8 @@ def _paired(cs, vals, names, force, kind):
                          [["Negative ranks (%s lower)" % second, wx["nneg"], num(wx["mr_neg"]), num(wx["sum_neg"])],
                           ["Positive ranks (%s higher)" % second, wx["npos"], num(wx["mr_pos"]), num(wx["sum_pos"])],
                           ["Ties", wx["zeros"], "", ""], ["Total", wx["n"], "", ""]],
-                         "Note. z = %s (based on %s ranks), %s; r = |z| / √(2 × %d) = %s." % (num(wx["z"]), wx["based_on"], p_eq(wx["p"]), wx["n"], nolead(wx["r"])))]
-        res.update(apa=apa, plain=plain, tables=tables, figures={"z": wx["z"], "p": wx["p"], "r": wx["r"], "md1": wx["md1"], "md2": wx["md2"], "T": wx["T"]},
+                         "Note. z = %s (based on %s ranks), %s; r = |z| / √(2 × %d) = %s. %s." % (num(wx["z"]), wx["based_on"], p_eq(wx["p"]), wx["n"], nolead(wx["r"]), _cap(p_note(wx))))]
+        res.update(apa=apa, plain=plain, tables=tables, figures={"z": wx["z"], "p": wx["p"], "p_asym": wx["p_asym"], "how": wx["how"], "r": wx["r"], "md1": wx["md1"], "md2": wx["md2"], "T": wx["T"]},
                    spss=SPSS["wilcoxon"])
         if kind == "number":
             tp = t_paired(a, b)
@@ -1859,21 +1981,60 @@ def _paired(cs, vals, names, force, kind):
     return res
 
 
+def _times_apart(rows, names):
+    """after a repeated-measures ANOVA: each pair of times by a paired t-test, Bonferroni-adjusted (SPSS's EM Means)"""
+    k, out = len(names), []
+    m = k * (k - 1) // 2
+    for i in range(k):
+        for j in range(i + 1, k):
+            d = [r[i] - r[j] for r in rows]
+            md, sd, n = _mean(d), _sd(d), len(d)
+            se = sd / math.sqrt(n) if sd else 0.0
+            p = 0.0 if se == 0 and md else (1.0 if se == 0 else float(p_t(md / se, n - 1)))
+            h = t_q(1 - .025 / m, n - 1) * se
+            out.append({"a": names[i], "b": names[j], "diff": md, "se": se, "p": min(1.0, p * m), "ci": [md - h, md + h]})
+    return out
+
+
+def _ranks_apart(fr, names):
+    """after a Friedman test: each pair of times by their mean ranks (Dunn 1964), Bonferroni-adjusted (SPSS's pairwise comparisons)"""
+    k, n, out = fr["k"], fr["n"], []
+    m, se = k * (k - 1) // 2, math.sqrt(k * (k + 1) / (6.0 * n))
+    for i in range(k):
+        for j in range(i + 1, k):
+            d = fr["mean_ranks"][i] - fr["mean_ranks"][j]
+            out.append({"a": names[i], "b": names[j], "diff": d, "z": d / se, "p": min(1.0, m * p_z(d / se))})
+    return out
+
+
 def _repeated(cs, vals, names, force, kind):
     rows = [list(r) for r in zip(*vals)]
     n = len(rows)
     why = []
     fr = friedman(rows)
+    # 11: what a repeated-measures ANOVA leaves over (each answer less its person's and its time's mean) has to be near normal
+    # when there are few people; until 10.0 this was never looked at, though the app said that it was
+    k = len(names)
+    gm = _mean([x for r in rows for x in r])
+    cm = [_mean([r[j] for r in rows]) for j in range(k)]
+    left = [r[j] - _mean(r) - cm[j] + gm for r in rows for j in range(k)]
+    sw = shapiro(left) if 3 <= len(left) <= 5000 and len(set(left)) > 1 else None
+    nonnormal = bool(sw and sw[1] < .05 and n < 30)
     if force in ("rm_anova", "friedman"):
         test = force
         why.append("You chose the %s." % TESTS[force])
     elif kind == "scale":
         test = "friedman"
         why.append("These are ratings with ordered answers: the Friedman test compares the times by ranks.")
+    elif nonnormal:
+        test = "friedman"
+        why.append("With fewer than 30 people the answers are far from normal (Shapiro–Wilk p < .05), so the Friedman test is used in place of the repeated-measures ANOVA.")
     else:
         test = "rm_anova"
         why.append("The same people measured three or more times: a repeated-measures ANOVA compares the times.")
     res = {"test": test, "name": TESTS[test], "why": why, "assumptions": [], "n": n, "warnings": []}
+    if kind != "scale":
+        res["assumptions"].append({"name": "Normality of the residuals (Shapiro–Wilk)", "result": ("W = %s, %s" % (num(sw[0], 3), p_eq(sw[1]))) if sw else "not tested", "ok": not nonnormal})
     if test == "rm_anova":
         ra = rm_anova(rows)
         m = ra.get("mauchly")
@@ -1893,12 +2054,22 @@ def _repeated(cs, vals, names, force, kind):
             " with a Greenhouse–Geisser correction" if use_gg else "", ", ".join(_q(nm) for nm in names), stat)
         top = max(range(len(names)), key=lambda j: ra["means"][j])
         plain = ["The mean was highest for %s (%s)." % (_q(names[top]), num(ra["means"][top])),
-                 ("Differences this large are unlikely to be chance alone (%s)." if sig else "The differences could well be chance (%s).") % p_eq(p)]
+                 ("If nothing had really changed, differences this large would come up %s (%s)." % (chance_of(p), p_eq(p))) if sig else "The differences can’t be told apart from chance (%s)." % p_eq(p)]
+        ph = _times_apart(rows, names) if sig else []
+        if ph:
+            sp = [r for r in ph if r["p"] < ALPHA]
+            apa += " Paired comparisons (Bonferroni-adjusted) showed %s." % ("; ".join("%s higher than %s, %s" % (
+                (_q(r["a"]), _q(r["b"]), p_eq(r["p"])) if r["diff"] > 0 else (_q(r["b"]), _q(r["a"]), p_eq(r["p"]))) for r in sp[:6]) if sp else "no single pair of times that differed significantly")
         tables = [_table("Means at each time", ["Time", "n", "M", "SD"], [[nm, n, num(mn), num(sd)] for nm, mn, sd in zip(names, ra["means"], ra["sds"])],
                          "Note. M = mean; SD = standard deviation."),
                   _table("Repeated-measures ANOVA", ["Source", "SS", "df", "MS", "F", "p", "ηp²"],
                          [["Time" + (" (Greenhouse–Geisser)" if use_gg else ""), num(ra["ss_c"]), df_txt(d1), num(ra["ss_c"] / d1), num(ra["F"]), p_cell(p), nolead(ra["eta2p"])],
                           ["Error", num(ra["ss_e"]), df_txt(d2), num(ra["ss_e"] / d2), "", "", ""]], "Note. ηp² = partial eta squared.")]
+        if ph:
+            tables.append(_table("Which times differ", ["Comparison", "Mean difference", "SE", "Adjusted p", "95% CI"],
+                                 [["%s – %s" % (r["a"], r["b"]), num(r["diff"]), num(r["se"]), p_cell(r["p"]), "[%s, %s]" % (num(r["ci"][0]), num(r["ci"][1]))] for r in ph],
+                                 "Note. Paired t-tests; p and the intervals are Bonferroni-adjusted for %d comparisons, as SPSS’s." % len(ph)))
+        res["posthoc"] = ph
         res.update(apa=apa, plain=plain, tables=tables, figures={"F": ra["F"], "df1": d1, "df2": d2, "p": p, "eta2p": ra["eta2p"], "means": ra["means"]},
                    check={"name": TESTS["friedman"], "p": fr["p"], "agrees": sig_word(fr["p"]) == sig}, spss=SPSS["rm_anova"])
     else:
@@ -1908,10 +2079,20 @@ def _repeated(cs, vals, names, force, kind):
                "A Friedman test showed no statistically significant difference across %s, %s.") % (", ".join(_q(nm) for nm in names), stat)
         top = max(range(len(names)), key=lambda j: fr["mean_ranks"][j])
         plain = ["Answers were highest for %s (mean rank %s)." % (_q(names[top]), num(fr["mean_ranks"][top])),
-                 ("Differences this large are unlikely to be chance alone (%s)." if sig else "The differences could well be chance (%s).") % p_eq(fr["p"])]
+                 ("If nothing had really changed, differences this large would come up %s (%s)." % (chance_of(fr["p"]), p_eq(fr["p"]))) if sig else "The differences can’t be told apart from chance (%s)." % p_eq(fr["p"])]
+        ph = _ranks_apart(fr, names) if sig else []
+        if ph:
+            sp = [r for r in ph if r["p"] < ALPHA]
+            apa += " Pairwise comparisons (Bonferroni-adjusted) showed %s." % ("; ".join("%s higher than %s, %s" % (
+                (_q(r["a"]), _q(r["b"]), p_eq(r["p"])) if r["diff"] > 0 else (_q(r["b"]), _q(r["a"]), p_eq(r["p"]))) for r in sp[:6]) if sp else "no single pair of times that differed significantly")
         tables = [_table("Mean ranks at each time", ["Time", "Mean rank"], [[nm, num(mr)] for nm, mr in zip(names, fr["mean_ranks"])],
-                         "Note. Friedman χ²(%d) = %s, %s (N = %d); Kendall’s W = %s." % (fr["df"], num(fr["chi2"]), p_eq(fr["p"]), n, nolead(fr["W"])))]
-        res.update(apa=apa, plain=plain, tables=tables, figures={"chi2": fr["chi2"], "df": fr["df"], "p": fr["p"], "W": fr["W"]}, spss=SPSS["friedman"])
+                         "Note. Friedman χ²(%d) = %s, %s (N = %d); Kendall’s W = %s. %s." % (fr["df"], num(fr["chi2"]), p_eq(fr["p"]), n, nolead(fr["W"]), _cap(p_note(fr))))]
+        if ph:
+            tables.append(_table("Which times differ", ["Comparison", "Mean rank difference", "z", "Adjusted p"],
+                                 [["%s – %s" % (r["a"], r["b"]), num(r["diff"]), num(r["z"]), p_cell(r["p"])] for r in ph],
+                                 "Note. Dunn’s comparisons of the mean ranks; p is Bonferroni-adjusted for %d comparisons, as SPSS’s." % len(ph)))
+        res["posthoc"] = ph
+        res.update(apa=apa, plain=plain, tables=tables, figures={"chi2": fr["chi2"], "df": fr["df"], "p": fr["p"], "p_asym": fr["p_asym"], "how": fr["how"], "W": fr["W"]}, spss=SPSS["friedman"])
     return res
 
 
@@ -1921,7 +2102,7 @@ def _mcnemar(cs, spec):
     cats = [c for c in a.get("cats") or [] if c in set(va) | set(vb)]
     if len(set(va) | set(vb)) != 2:
         raise AnalysisError("McNemar’s test needs the same two answers (for example Yes and No) at both times.")
-    yes = spec.get("event") if spec.get("event") in cats else (next((c for c in cats if A._norm(c) == "yes"), None) or cats[0])
+    yes = spec.get("event") if spec.get("event") in cats else (next((c for c in cats if A._YESNO.get(A._norm(c)) == 0), None) or cats[0])
     mc = mcnemar(va, vb, yes)
     sig = sig_word(mc["p"])
     n = len(keep)
@@ -1938,7 +2119,7 @@ def _mcnemar(cs, spec):
     return {"test": "mcnemar", "name": TESTS["mcnemar"], "why": ["The same people answered yes or no twice: McNemar’s test looks at those who changed."],
             "assumptions": [], "n": n, "warnings": [], "apa": apa,
             "plain": ["%d people changed to %s and %d changed away from it." % (mc["c"], _q(yes), mc["b"]),
-                      ("A change like this is unlikely to be chance alone (%s)." if sig else "The change could well be chance (%s).") % p_eq(mc["p"])],
+                      ("If nothing had really changed, this many more changing one way would come up %s (%s)." % (chance_of(mc["p"]), p_eq(mc["p"]))) if sig else "The change can’t be told apart from chance (%s)." % p_eq(mc["p"])],
             "tables": [t], "figures": {"p": mc["p"], "b": mc["b"], "c": mc["c"], "pa": pa, "pb": pb}, "spss": SPSS["mcnemar"]}
 
 
@@ -1970,7 +2151,7 @@ def _against(spec, cols):
                              "ok": not (sw and sw[1] < .05 and len(xs) < 30)}],
             "n": len(xs), "warnings": [], "apa": apa,
             "plain": ["The mean was %s, %s the value %s." % (num(to["mean"]), "above" if higher else "below", num(mu)),
-                      ("A difference this large is unlikely to be chance alone (%s)." if sig else "The difference could well be chance (%s).") % p_eq(to["p"])],
+                      ("If the real mean were %s, a difference this large would come up %s (%s)." % (num(mu), chance_of(to["p"]), p_eq(to["p"]))) if sig else "The difference can’t be told apart from chance (%s)." % p_eq(to["p"])],
             "tables": [_table("%s against %s" % (y["label"], num(mu)), ["n", "M", "SD", "Test value", "Mean difference", "t", "df", "p", "d"],
                               [[to["n"], num(to["mean"]), num(to["sd"]), num(mu), num(to["md"]), num(to["t"]), to["df"], p_cell(to["p"]), num(abs(to["d"]))]],
                               "Note. 95%% CI of the difference [%s, %s]." % (num(to["ci"][0]), num(to["ci"][1])))],
@@ -1986,6 +2167,7 @@ def _chi2(spec, cols):
         raise AnalysisError("Choose at least one characteristic to set against %s." % _q(y["label"]))
     if y["kind"] == "number":
         raise AnalysisError("%s is a number: compare its mean across groups instead." % _q(y["label"]))
+    y, xs = as_category(y), [as_category(x) for x in xs]              # 11: ratings can be counted too (they stopped with an error)
     ycats = [c for c in (y.get("cats") or []) if c in set(v for v in y["values"] if v is not None)]
     if len(ycats) < 2:
         raise AnalysisError("%s has only one answer, so there is nothing to compare." % _q(y["label"]))
@@ -1993,7 +2175,7 @@ def _chi2(spec, cols):
         raise AnalysisError("%s has more than eight answers. Join some of them first." % _q(y["label"]))
     head = ["Variable", "Category"] + ["%s n (%%)" % c for c in ycats] + ["χ²", "df", "p"]
     rows, results, warns, apa, plain = [], [], [], [], []
-    used_fisher = used_caution = False
+    used_fisher = used_caution = how_random = big_fisher = False
     for x in xs:
         if x["kind"] == "number":
             warns.append("%s is a number, so it is left out of this table: compare its mean across the outcome’s groups instead." % _q(x["label"]))
@@ -2012,7 +2194,7 @@ def _chi2(spec, cols):
         if len(yc) < 2:
             continue
         ch = chi2_independence(counts)
-        fisher = ch["cells"] == 4 and not ch["cochran_ok"]
+        fisher = not ch["cochran_ok"] and ch.get("fisher_p") is not None
         caution = not ch["cochran_ok"] and not fisher
         used_fisher |= fisher
         used_caution |= caution
@@ -2027,16 +2209,18 @@ def _chi2(spec, cols):
         eff = ("φ = %s" % nolead(ch["phi"])) if ch["cells"] == 4 else ("Cramér’s V = %s" % nolead(ch["cramers_v"]))
         sig = sig_word(p)
         # the outcome answer that differs most between the groups, in words
-        focus = yc[1] if len(yc) == 2 and A._norm(yc[0]) in ("no", "false", "absent", "negative") else yc[0]
-        if len(yc) == 2 and A._norm(yc[1]) in ("yes", "true", "present", "positive"):
+        focus = yc[1] if len(yc) == 2 and (A._YESNO.get(A._norm(yc[0])) == 1 or A._norm(yc[0]) in ("false", "absent", "negative")) else yc[0]
+        if len(yc) == 2 and (A._YESNO.get(A._norm(yc[1])) == 0 or A._norm(yc[1]) in ("true", "present", "positive")):
             focus = yc[1]
         j = yc.index(focus)
         shares = [(xc, 100.0 * counts[i][j] / sum(counts[i])) for i, xc in enumerate(xcats) if sum(counts[i])]
         shares.sort(key=lambda t: -t[1])
         if fisher:
-            s = ("Fisher’s exact test showed a statistically significant association between %s and %s (%s, N = %d)." if sig else
-                 "Fisher’s exact test showed no statistically significant association between %s and %s (%s, N = %d).") % (
-                _lowl(x["label"]), _lowl(y["label"]), p_eq(p), n)
+            s = ("%s showed a statistically significant association between %s and %s (%s, N = %d)." if sig else
+                 "%s showed no statistically significant association between %s and %s (%s, N = %d).") % (
+                "Fisher’s exact test" if ch["cells"] == 4 else "The Fisher–Freeman–Halton exact test", _lowl(x["label"]), _lowl(y["label"]), p_eq(p), n)
+            how_random |= ch.get("fisher_how") == "random"
+            big_fisher |= ch["cells"] > 4
         else:
             s = ("There was a statistically significant association between %s and %s, χ²(%d, N = %d) = %s, %s, %s." if sig else
                  "There was no statistically significant association between %s and %s, χ²(%d, N = %d) = %s, %s, %s.") % (
@@ -2048,25 +2232,37 @@ def _chi2(spec, cols):
         if sig and shares:
             plain.append("%s and %s go together: %s answered %s most often (%s%%)." % (x["label"], _lowl(y["label"]), _q(shares[0][0]), _q(focus), num(shares[0][1], 1)))
         else:
-            plain.append("%s made no clear difference to %s (%s)." % (x["label"], _lowl(y["label"]), p_eq(p)))
+            plain.append("These answers show no clear link between %s and %s (%s)." % (_lowl(x["label"]), _lowl(y["label"]), p_eq(p)))
         if caution:
             warns.append("For %s, %d of the %d cells have an expected count below 5, so its chi-square test is not reliable. Join its smaller groups (for example the two highest levels) and test again."
                          % (_q(x["label"]), ch["small"], ch["cells"]))
         results.append({"x": x["id"], "label": x["label"], "test": "fisher" if fisher else "chi2", "chi2": ch["chi2"], "df": ch["df"], "p": p, "n": n,
                         "v": ch["cramers_v"], "phi": ch.get("phi"), "or": ch.get("or"), "or_ci": ch.get("or_ci"), "small": ch["small"], "cells": ch["cells"],
-                        "counts": counts, "rows": xcats, "cols": yc})
+                        "counts": counts, "rows": xcats, "cols": yc, "how": ch.get("fisher_how")})
     if not results:
         raise AnalysisError(" ".join(warns) or "Nothing could be tested.")
+    for r, ph in zip(results, E11.holm([r["p"] for r in results])):
+        r["p_holm"] = ph
     notes = ["Note. Row percentages (of each group)."]
     if used_fisher:
-        notes.append("ᵃ Fisher’s exact test (expected counts below 5 in a two-by-two table).")
+        notes.append("ᵃ Fisher’s exact test (small expected counts%s%s)." % (
+            "; the Fisher–Freeman–Halton form for tables larger than two by two" if big_fisher else "", ", from random tables with the same totals" if how_random else ""))
     if used_caution:
         notes.append("ᵇ More than a fifth of the cells have an expected count below 5: interpret with caution.")
+    if len(results) > 1:
+        # 11: with many tests in one table, one in twenty comes out "significant" by chance alone (Holm 1979)
+        sigs = [r for r in results if r["p"] < ALPHA]
+        lost = [r["label"] for r in sigs if r["p_holm"] >= ALPHA]
+        notes.append("p is given for each test alone.%s" % (" Corrected for %d tests (Holm), %s." % (len(results), (
+            "%s no longer reach%s significance" % (A._join([_q(x) for x in lost]), "es" if len(lost) == 1 else "") if lost else "the significant ones stay significant"))) if sigs else "")
+        if lost:
+            warns.append("%d tests were run together, and about one in twenty comes out significant by chance alone. Corrected for that (Holm), %s %s not significant: say so, or treat %s as a lead to test again."
+                         % (len(results), A._join([_q(x) for x in lost]), "is" if len(lost) == 1 else "are", "it" if len(lost) == 1 else "them"))
     one = len(results) == 1
     title = ("Association between %s and %s" % (_lowl(results[0]["label"]), _lowl(y["label"]))) if one else ("Characteristics associated with %s" % _lowl(y["label"]))
     test = results[0]["test"] if one else "chi2"
     return {"test": test, "name": TESTS[test], "why": ["Two questions with answers in categories: the chi-square test of independence shows whether they are associated.",
-                                                      "Where a two-by-two table has small expected counts, Fisher’s exact test is used instead."],
+                                                      "Where a table has small expected counts, Fisher’s exact test is used instead."],
             "assumptions": [{"name": "Expected counts (Cochran’s rule)", "result": "%s: %d of %d cells below 5" % (r["label"], r["small"], r["cells"]),
                              "ok": r["small"] <= .2 * r["cells"]} for r in results],
             "n": max(r["n"] for r in results), "warnings": warns, "apa": " ".join(apa), "plain": plain,
@@ -2077,30 +2273,46 @@ def _gof(spec, cols):
     y = _need(cols, spec.get("y"), "the question")
     if y["kind"] == "number":
         raise AnalysisError("%s is a number: a goodness-of-fit test needs answers in categories." % _q(y["label"]))
+    y = as_category(y)
     vals = [v for v in y["values"] if v is not None]
-    cats = [c for c in (y.get("cats") or []) if c in set(vals)]
+    # 11: an answer that was expected and that no one chose counts as nought: it was left out, as if no one had expected it, and
+    # the test then said that all was as expected
+    want = spec.get("expected") if isinstance(spec.get("expected"), dict) else None
+    cats = [c for c in (y.get("cats") or []) if y.get("ordered") or c in set(vals)]
+    for c in (want or {}):
+        if A._norm(c) not in {A._norm(x) for x in cats} and str(c).strip():
+            cats.append(str(c).strip()[:120])
     counts = [sum(1 for v in vals if v == c) for c in cats]
     props = None
-    want = spec.get("expected")
-    if isinstance(want, dict):
+    if want:
+        byn = {A._norm(k): v for k, v in want.items()}
         try:
-            props = [float(want.get(c, 0)) for c in cats]
+            props = [float(byn.get(A._norm(c), 0)) for c in cats]
             if min(props) <= 0:
                 raise ValueError
         except (TypeError, ValueError):
             raise AnalysisError("Give every answer an expected share above 0.")
     g = chi2_goodness(counts, props)
-    sig = sig_word(g["p"])
+    p, how = g["p"], None
+    if g["small"]:
+        px, how = E11.fit(counts, props or [1.0] * len(cats))
+        p = g["p"] if px is None else px
+    sig = sig_word(p)
     apa = ("A chi-square goodness-of-fit test showed that the answers to %s differed significantly from %s, χ²(%d, N = %d) = %s, %s." if sig else
            "A chi-square goodness-of-fit test showed that the answers to %s did not differ significantly from %s, χ²(%d, N = %d) = %s, %s.") % (
-        _q(y["label"]), "the shares expected" if props else "equal shares", g["df"], g["n"], num(g["chi2"]), p_eq(g["p"]))
+        _q(y["label"]), "the shares expected" if props else "equal shares", g["df"], g["n"], num(g["chi2"]), p_eq(p))
+    note = "Note. χ²(%d) = %s, %s." % (g["df"], num(g["chi2"]), p_eq(p))
+    if how:
+        note += " p is %s, because some expected counts are below 5 (the usual p is %s)." % ("exact" if how == "exact" else "from random samples of the same size", p_cell(g["p"]))
+    unseen = [c for c, k in zip(cats, counts) if k == 0]
     return {"test": "chi2_gof", "name": TESTS["chi2_gof"], "why": ["The answers’ shares compared with the shares expected (equal, unless you give them)."],
-            "assumptions": [{"name": "Expected counts", "result": "%d below 5" % g["small"], "ok": g["small"] == 0}], "n": g["n"], "warnings": [],
-            "apa": apa, "plain": [("The answers were not spread as expected (%s)." if sig else "The answers were spread much as expected (%s).") % p_eq(g["p"])],
+            "assumptions": [{"name": "Expected counts", "result": "%d below 5" % g["small"] + (", so p is counted another way" if how else ""), "ok": g["small"] == 0 or bool(how)}], "n": g["n"],
+            "warnings": [] if props or y.get("ordered") else ["Only answers that someone chose are counted. If your question offered an answer that no one chose, give the expected shares so that it is counted too."],
+            "apa": apa, "plain": [("If the real shares were as expected, answers this far from them would come up %s (%s)." % (chance_of(p), p_eq(p))) if sig else "These answers don’t show that the shares differ from those expected (%s)." % p_eq(p)]
+            + (["No one chose %s." % A._join([_q(c) for c in unseen[:4]])] if unseen else []),
             "tables": [_table(y["label"], ["Answer", "Observed n", "Expected n", "Residual"],
-                              [[c, o, num(e, 1), num(o - e, 1)] for c, o, e in zip(cats, counts, g["expected"])],
-                              "Note. χ²(%d) = %s, %s." % (g["df"], num(g["chi2"]), p_eq(g["p"])))],
-            "figures": {"chi2": g["chi2"], "df": g["df"], "p": g["p"]}, "spss": SPSS["chi2_gof"]}
+                              [[c, o, num(e, 1), num(o - e, 1)] for c, o, e in zip(cats, counts, g["expected"])], note)],
+            "figures": {"chi2": g["chi2"], "df": g["df"], "p": p, "p_asym": g["p"], "how": how}, "spss": SPSS["chi2_gof"]}
 
 
 def _relate(spec, cols):
@@ -2170,12 +2382,13 @@ def _relate(spec, cols):
                                                      "a %s relationship" % size_r(rr["r"]), p_eq(rr["p"])))
         else:
             sents.append("There was no statistically significant correlation between %s and %s, %s." % (_lowl(a), _lowl(b), stat(rr)))
-            plain.append("%s and %s showed no clear relationship (%s)." % (a, _lowl(b), p_eq(rr["p"])))
+            plain.append("%s and %s showed no clear relationship (%s). That is not proof that there is none." % (a, _lowl(b), p_eq(rr["p"])))
     if len(cs) == 2:
         i, j, rr = pairs[0]
         tables = [_table("Correlation between %s and %s" % (_lowl(cs[0]["label"]), _lowl(cs[1]["label"])), ["Variables", "n", sym, "p"] + (["95% CI"] if rr.get("ci") and method == "pearson" else []),
                          [["%s and %s" % (cs[0]["label"], _lowl(cs[1]["label"])), rr["n"], nolead(rr["r"]), p_cell(rr["p"])] +
-                          (["[%s, %s]" % (nolead(rr["ci"][0]), nolead(rr["ci"][1]))] if rr.get("ci") and method == "pearson" else [])], "")]
+                          (["[%s, %s]" % (nolead(rr["ci"][0]), nolead(rr["ci"][1]))] if rr.get("ci") and method == "pearson" else [])],
+                         ("Note. %s." % _cap(p_note(rr))) if rr.get("how") else "")]
     else:
         star = {}
         for i, j, rr in pairs:
@@ -2187,10 +2400,15 @@ def _relate(spec, cols):
             rows.append(["%d. %s" % (i + 1, c["label"]), len(xs), num(_mean(xs)), num(_sd(xs))] +
                         [("—" if k == i else star.get((i, k), "")) if k <= i else "" for k in range(len(cs) - 1)])
         ns = sorted({rr["n"] for _, _, rr in pairs})
+        hp = E11.holm([rr["p"] for _, _, rr in pairs])
+        lost = sum(1 for (_, _, rr), h in zip(pairs, hp) if rr["p"] < ALPHA <= h)
         tables = [_table("Correlations between the variables (%s)" % TESTS[method], head, rows,
-                         "Note. N = %s. * p < .05. ** p < .01." % (str(ns[0]) if len(ns) == 1 else "%d to %d (pairwise)" % (ns[0], ns[-1])))]
+                         "Note. N = %s. * p < .05. ** p < .01.%s" % (str(ns[0]) if len(ns) == 1 else "%d to %d (pairwise)" % (ns[0], ns[-1]),
+                                                                     " Each p is for its pair alone; corrected for %d pairs (Holm), %s." % (len(pairs), "%d of them no longer reach%s .05" % (lost, "es" if lost == 1 else "") if lost else "the same ones stay significant") if any(rr["p"] < ALPHA for _, _, rr in pairs) else ""))]
+        if lost:
+            res["warnings"].append("%d pairs were tested together, and about one in twenty comes out significant by chance alone. Corrected for that (Holm), %d of the significant ones no longer %s." % (len(pairs), lost, "is" if lost == 1 else "are"))
     res.update(apa=" ".join(sents), plain=plain, tables=tables, n=max(rr["n"] for _, _, rr in pairs),
-               pairs=[{"a": cs[i]["label"], "b": cs[j]["label"], "r": rr["r"], "p": rr["p"], "n": rr["n"], "ci": list(rr["ci"]) if rr.get("ci") else None} for i, j, rr in pairs],
+               pairs=[{"a": cs[i]["label"], "b": cs[j]["label"], "r": rr["r"], "p": rr["p"], "how": rr.get("how"), "n": rr["n"], "ci": list(rr["ci"]) if rr.get("ci") else None} for i, j, rr in pairs],
                figures={"pairs": [{"a": cs[i]["id"], "b": cs[j]["id"], "r": rr["r"], "p": rr["p"], "n": rr["n"]} for i, j, rr in pairs]})
     return res
 
@@ -2214,8 +2432,8 @@ def _design(xs, ref, rows_idx):
         want = (ref or {}).get(x["id"])
         if want in cats:
             rc = want
-        elif x.get("yesno") and any(A._norm(c) == "no" for c in cats):
-            rc = next(c for c in cats if A._norm(c) == "no")
+        elif x.get("yesno") and any(A._YESNO.get(A._norm(c)) == 1 for c in cats):
+            rc = next(c for c in cats if A._YESNO.get(A._norm(c)) == 1)
         else:
             rc = cats[0]
         others = [c for c in cats if c != rc]
@@ -2254,8 +2472,19 @@ def _linreg(y, xs, spec):
         warns.append("%s overlap%s strongly with the other predictors (VIF above 10): consider leaving %s out." % (
             ", ".join(_q(c["name"]) for c in hi_vif), "s" if len(hi_vif) == 1 else "", "it" if len(hi_vif) == 1 else "one of them"))
     sw = shapiro(m["resid"]) if 3 <= n <= 5000 else None
+    bp = spread_check(X, m)
+    fans = bool(bp and bp["p"] < .05)
+    if fans:
+        warns.append("The errors are not evenly spread: they are larger at one end than the other (Breusch–Pagan %s). The p-values and intervals below allow for that (HC3 robust standard errors)." % p_eq(bp["p"]))
+        for c in m["coefs"]:
+            c["p_plain"], c["p"], c["ci"] = c["p"], c["p_robust"], c["ci_robust"]
+    odd = [e for e in m["resid"] if m["see"] > 0 and abs(e) > 4 * m["see"]]
+    if odd:
+        warns.append("%d answer%s lie%s far from what the model expects (more than four times its usual error). Check %s typed rightly, and see whether the result holds without %s." % (
+            len(odd), "" if len(odd) == 1 else "s", "s" if len(odd) == 1 else "", "that it was" if len(odd) == 1 else "that they were", "it" if len(odd) == 1 else "them"))
     assumptions = [{"name": "Normality of the residuals (Shapiro–Wilk)", "result": ("W = %s, %s" % (num(sw[0], 3), p_eq(sw[1]))) if sw else "not tested",
                     "ok": not (sw and sw[1] < .05 and n < 30)},
+                   {"name": "Even spread of the residuals (Breusch–Pagan)", "result": ("χ²(%d) = %s, %s%s" % (bp["df"], num(bp["lm"]), p_eq(bp["p"]), ": allowed for below" if fans else "")) if bp else "not tested", "ok": not fans},
                    {"name": "Independence of the residuals (Durbin–Watson)", "result": num(m["dw"]) if m["dw"] is not None else "", "ok": m["dw"] is None or 1.5 <= m["dw"] <= 2.5},
                    {"name": "Multicollinearity (largest VIF)", "result": num(max([c["vif"] for c in m["coefs"][1:] if c.get("vif")] or [1.0])), "ok": not hi_vif}]
     dv = _lowl(y["label"])
@@ -2264,10 +2493,11 @@ def _linreg(y, xs, spec):
     preds = m["coefs"][1:]
     sigp = [c for c in preds if c["p"] is not None and c["p"] < ALPHA]
     nonp = [c for c in preds if c not in sigp]
+    kind_ = "multiple" if p > 1 else "simple"
     if sig:
-        apa = "A multiple linear regression showed that the model explained %s%% of the variance in %s, %s." % (num(100 * m["r2"], 1), dv, stat)
+        apa = "A " + kind_ + " linear regression showed that the model explained %s%% of the variance in %s, %s." % (num(100 * m["r2"], 1), dv, stat)
     else:
-        apa = "A multiple linear regression showed that the model did not significantly explain %s, %s." % (dv, stat)
+        apa = "A " + kind_ + " linear regression showed that the model did not significantly explain %s, %s." % (dv, stat)
     def said(c):
         term = terms.get(c["name"])
         return ("being in %s rather than %s" % (_q(term[1]), _q(term[2]))) if term else _lowl(c["name"])
@@ -2288,15 +2518,17 @@ def _linreg(y, xs, spec):
                 [["Regression", num(m["ssr"]), m["dfr"], num(m["msr"]), num(m["F"]), p_cell(m["p_F"])], ["Residual", num(m["sse"]), m["dfe"], num(m["mse"]), "", ""],
                  ["Total", num(m["sst"]), m["dfr"] + m["dfe"], "", "", ""]], "")
     refs = {b[0]["id"]: b[2] for b in blocks if b[2]}
-    t3 = _table("Predictors of %s" % dv, ["Predictor", "B", "SE", "β", "t", "p", "95% CI for B", "VIF"],
-                [[c["name"], num(c["B"]), num(c["se"]), "" if c["name"] == "(Constant)" else num(c["beta"]), num(c["t"]), p_cell(c["p"]),
+    t3 = _table("Predictors of %s" % dv, ["Predictor", "B", "Robust SE" if fans else "SE", "β", "t", "p", "95% CI for B", "VIF"],
+                [[c["name"], num(c["B"]), num(c["se_robust"] if fans else c["se"]), "" if c["name"] == "(Constant)" else num(c["beta"]), num(c["t_robust"] if fans else c["t"]), p_cell(c["p"]),
                   "[%s, %s]" % (num(c["ci"][0]), num(c["ci"][1])), "" if c["name"] == "(Constant)" else num(c.get("vif"))] for c in m["coefs"]],
-                "Note. B = unstandardised coefficient; β = standardised coefficient; VIF = variance inflation factor.%s" % (
+                "Note. B = unstandardised coefficient; β = standardised coefficient; VIF = variance inflation factor.%s%s" % (
+                    " Robust SE = standard errors that allow for uneven spread (HC3)." if fans else "",
                     (" Reference groups: %s." % "; ".join("%s: %s" % (cols_label(b[0]), b[2]) for b in blocks if b[2])) if refs else ""))
     return {"test": "linreg", "name": TESTS["linreg"], "why": ["Several things that may predict one score: multiple linear regression shows how much each adds, with the others held equal."],
             "assumptions": assumptions, "n": n, "warnings": warns, "apa": apa, "plain": plain, "tables": [t1, t2, t3],
             "figures": {"r2": m["r2"], "adj_r2": m["adj_r2"], "F": m["F"], "df1": m["dfr"], "df2": m["dfe"], "p": m["p_F"],
-                        "coefs": [{"name": c["name"], "B": c["B"], "se": c["se"], "beta": c.get("beta"), "t": c["t"], "p": c["p"], "ci": list(c["ci"])} for c in m["coefs"]]},
+                        "coefs": [{"name": c["name"], "B": c["B"], "se": c["se"], "beta": c.get("beta"), "t": c["t"], "p": c["p"], "ci": list(c["ci"]),
+                                   "se_robust": c.get("se_robust"), "p_robust": c.get("p_robust")} for c in m["coefs"]], "fans": fans, "bp": bp},
             "spss": SPSS["linreg"]}
 
 
@@ -2317,8 +2549,8 @@ def _logreg(y, xs, spec):
     want = spec.get("event")
     if want in ycats:
         event = want
-    elif any(A._norm(c) == "yes" for c in ycats):
-        event = next(c for c in ycats if A._norm(c) == "yes")
+    elif any(A._YESNO.get(A._norm(c)) == 0 for c in ycats):
+        event = next(c for c in ycats if A._YESNO.get(A._norm(c)) == 0)
     else:
         event = ycats[0]
     other = next(c for c in ycats if c != event)
@@ -2351,7 +2583,7 @@ def _logreg(y, xs, spec):
     rows, sents = [], []
     if _QWORD.match(y["label"]):
         odds_of = "answering %s to %s" % (_q(event), _lowl(y["label"]))
-    elif A._norm(event) == "yes":
+    elif A._YESNO.get(A._norm(event)) == 0:
         odds_of = _lowl(y["label"])
     else:
         odds_of = "%s being %s" % (_lowl(y["label"]), _q(event))
@@ -2412,6 +2644,54 @@ def _logreg(y, xs, spec):
             "spss": SPSS["logreg"]}
 
 
+def f_q(p, d1, d2):
+    """the value of F with the share p below it"""
+    lo, hi = 0.0, 1.0
+    while 1 - p_f(hi, d1, d2) < p and hi < 1e9:
+        hi *= 2
+    for _ in range(100):
+        mid = (lo + hi) / 2
+        if 1 - p_f(mid, d1, d2) < p:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def omega_total(items):
+    """11: McDonald's omega of one scale: a single factor by principal axes, its loadings on the items' own spread. Alpha takes
+    every item to count alike and is too low when they don't (McNeish 2018, Psychological Methods 23, 412-433)."""
+    k = len(items)
+    if k < 3:
+        return None
+    sds = [_sd(v) for v in items]
+    if min(sds) <= 0:
+        return None
+    R = [[1.0 if i == j else pearson(items[i], items[j]) for j in range(k)] for i in range(k)]
+    h = [max(abs(R[i][j]) for j in range(k) if j != i) for i in range(k)]
+    lam = [math.sqrt(x) for x in h]
+    for _ in range(500):
+        M = [[h[i] if i == j else R[i][j] for j in range(k)] for i in range(k)]
+        v = lam if any(lam) else [1.0] * k
+        for _ in range(60):
+            w = [math.fsum(M[i][j] * v[j] for j in range(k)) for i in range(k)]
+            size = math.sqrt(math.fsum(x * x for x in w))
+            if size <= 0:
+                return None
+            v = [x / size for x in w]
+        ev = math.fsum(v[i] * M[i][j] * v[j] for i in range(k) for j in range(k))
+        if ev <= 0:
+            return None
+        lam = [math.sqrt(ev) * x for x in v]
+        new = [min(.995, x * x) for x in lam]
+        if max(abs(a - b) for a, b in zip(new, h)) < 1e-7:
+            h = new
+            break
+        h = new
+    top = math.fsum(l * s for l, s in zip(lam, sds)) ** 2
+    return top / (top + math.fsum(s * s * (1 - x) for s, x in zip(sds, h)))
+
+
 def _alpha(spec, cols):
     ids = [i for i in dict.fromkeys(spec.get("items") or []) if isinstance(i, str) and i in cols][:MAX_ITEMS]
     cs = [cols[i] for i in ids if cols[i]["kind"] in ("scale", "number")]
@@ -2429,6 +2709,10 @@ def _alpha(spec, cols):
             v = [lo + hi - x for x in v]
         items.append(v)
     ca = cronbach(items)
+    # 11: the 95% interval of alpha (Feldt 1965; Feldt, Woodruff & Salih 1987), and omega beside it
+    d1, d2 = ca["n"] - 1, (ca["n"] - 1) * (ca["k"] - 1)
+    aci = (1 - (1 - ca["alpha"]) * f_q(.975, d1, d2), 1 - (1 - ca["alpha"]) * f_q(.025, d1, d2))
+    om = omega_total(items)
     name = re.sub(r"\s+", " ", str(spec.get("label") or "The scale")).strip()[:80] or "The scale"
     warns = []
     neg = [c["label"] for c, it in zip(cs, ca["items"]) if it["r_it"] is not None and it["r_it"] < 0]
@@ -2443,16 +2727,21 @@ def _alpha(spec, cols):
         warns.append("Leaving out %s would raise alpha to %s." % (_q(up[0][0]), nolead(up[0][1])))
     if ca["alpha"] > .95:
         warns.append("Alpha above .95 can mean some items repeat each other.")
-    apa = "%s showed %s internal consistency, Cronbach’s α = %s (%d items, n = %d)." % (name, size_alpha(ca["alpha"]), nolead(ca["alpha"]), ca["k"], ca["n"])
+    if aci[0] < .7 <= ca["alpha"]:
+        warns.append("With %d people the real alpha could be as low as %s, under the usual .70. More people would settle it." % (ca["n"], nolead(aci[0])))
+    apa = "%s showed %s internal consistency, Cronbach’s α = %s, 95%% CI [%s, %s]%s (%d items, n = %d)." % (
+        name, size_alpha(ca["alpha"]), nolead(ca["alpha"]), nolead(aci[0]), nolead(aci[1]), (", McDonald’s ω = %s" % nolead(om)) if om is not None else "", ca["k"], ca["n"])
     return {"test": "alpha", "name": TESTS["alpha"], "why": ["Cronbach’s alpha shows how well the items of one scale measure the same thing (.70 or more is usually taken as acceptable)."],
             "assumptions": [], "n": ca["n"], "warnings": warns, "apa": apa,
-            "plain": ["The items hang together %s (α = %s)." % ({"excellent": "very well", "good": "well", "acceptable": "acceptably"}.get(size_alpha(ca["alpha"]), "poorly"), nolead(ca["alpha"]))],
-            "tables": [_table("Reliability of %s" % _lowl(name), ["Cronbach’s α", "α (standardised items)", "Items", "n"],
-                              [[nolead(ca["alpha"]), nolead(ca["std_alpha"]) if ca["std_alpha"] is not None else "", ca["k"], ca["n"]]], ""),
+            "plain": ["The items hang together %s (α = %s)." % ({"excellent": "very well", "good": "well", "acceptable": "acceptably"}.get(size_alpha(ca["alpha"]), "poorly"), nolead(ca["alpha"])),
+                      "Alpha shows that the items move together. It doesn’t show that they measure what you mean them to: that rests on where they come from and on experts’ judgement."],
+            "tables": [_table("Reliability of %s" % _lowl(name), ["Cronbach’s α", "95% CI", "α (standardised items)", "McDonald’s ω", "Items", "n"],
+                              [[nolead(ca["alpha"]), "[%s, %s]" % (nolead(aci[0]), nolead(aci[1])), nolead(ca["std_alpha"]) if ca["std_alpha"] is not None else "", nolead(om) if om is not None else "", ca["k"], ca["n"]]],
+                              "Note. ω = McDonald’s omega (one factor), which does not take every item to count alike."),
                        _table("Item-total statistics", ["Item", "M", "SD", "Corrected item-total r", "α if item deleted"],
                               [[c["label"] + (" (reversed)" if c["id"] in rev else ""), num(it["mean"]), num(it["sd"]), nolead(it["r_it"]) if it["r_it"] is not None else "",
                                 nolead(it["alpha_del"]) if it["alpha_del"] is not None else ""] for c, it in zip(cs, ca["items"])], "")],
-            "figures": {"alpha": ca["alpha"], "std_alpha": ca["std_alpha"], "k": ca["k"], "n": ca["n"], "items": [dict(it, id=c["id"]) for c, it in zip(cs, ca["items"])]},
+            "figures": {"alpha": ca["alpha"], "alpha_ci": list(aci), "omega": om, "std_alpha": ca["std_alpha"], "k": ca["k"], "n": ca["n"], "items": [dict(it, id=c["id"]) for c, it in zip(cs, ca["items"])]},
             "spss": SPSS["alpha"]}
 
 
@@ -2517,7 +2806,7 @@ def _describe(spec, cols):
 
 SPSS = {
     "t_ind": ["Analyze → Compare Means → Independent-Samples T Test", "Test Variable: the score; Grouping Variable: the groups (Define Groups)",
-              "Read the row Levene’s test points to: “Equal variances assumed” when its Sig. is .05 or more"],
+              "Read the row “Equal variances assumed”"],
     "mann_whitney": ["Analyze → Nonparametric Tests → Legacy Dialogs → 2 Independent Samples", "Tick Mann-Whitney U; Grouping Variable: the groups"],
     "anova": ["Analyze → Compare Means → One-Way ANOVA", "Options: Descriptive, Homogeneity of variance test, Welch",
               "Post Hoc: Tukey (or Games-Howell when the variances differ)"],
@@ -2542,8 +2831,8 @@ SPSS = {
     "alpha": ["Analyze → Scale → Reliability Analysis", "Model: Alpha; Statistics: Item, Scale if item deleted"],
     "describe": ["Analyze → Descriptive Statistics → Explore", "Plots: Normality plots with tests"],
 }
-SPSS["welch"] = SPSS["t_ind"]
-SPSS["welch_anova"] = SPSS["anova"]
+SPSS["welch"] = SPSS["t_ind"][:2] + ["Read the row “Equal variances not assumed”: that is Welch’s t-test"]
+SPSS["welch_anova"] = SPSS["anova"][:2] + ["Read the table “Robust Tests of Equality of Means” (Welch)", "Post Hoc: Games-Howell"]
 SPSS["fisher"] = SPSS["chi2"]
 
 
@@ -2582,22 +2871,57 @@ def summary(cols):
     return _clean(out)
 
 
+_STUDY = re.compile(r"\b(?:stud(?:y|ies)|authors?|papers?|trials?|articles?|sources?|citation|references?|estudios?|autor(?:es)?|auteurs?|étude|estudo|autores)\b|دراسة|المؤلف|研究|作者|अध्ययन|लेखक", re.I)
+
+
+def study_names(headers, rows):
+    """the column that names each study of a meta-analysis: the first of words, not figures, best under a heading such as
+    "Study" or "Author and year" -> one name a row, None where there is none"""
+    best = None
+    for j, h in enumerate(headers):
+        cells = [str(r[j]).strip() if j < len(r) and r[j] is not None else "" for r in rows]
+        have = [c for c in cells if c]
+        if not have or sum(1 for c in have if A._num(c) is not None) > .2 * len(have) or len(set(have)) < .6 * len(have):
+            continue
+        if _STUDY.search(str(h)):
+            return [c[:80] or None for c in cells]
+        best = best or [c[:80] or None for c in cells]
+    return best
+
+
 def run(spec, headers, rows):
     """spec: {"aim": one of AIMS, "test" (optional, to choose the test yourself), "y", "x" | "group" | "times" | "items" |
     "vars", "value", "event", "ref", "expected", "posthoc", "reverse", "label", "points", "as_number", "scores"}"""
     if not isinstance(spec, dict) or spec.get("aim") not in AIMS:
         raise AnalysisError("Choose what you want to find out.")
-    opts = {k: spec.get(k) for k in ("points", "as_number", "scores")}
+    opts = {k: spec.get(k) for k in ("points", "as_number", "scores", "as_is")}
     cols = columns(headers, rows, opts)
     names = spec.get("labels") if isinstance(spec.get("labels"), dict) else {}
     for vid, lab in list(names.items())[:200]:
         if vid in cols and isinstance(lab, str) and lab.strip():
             cols[vid]["label"] = re.sub(r"\s+", " ", lab).strip()[:80]
+    if spec["aim"] == "meta":                          # 11: the studies' names, however many there are (a question with that many answers is left out)
+        spec = dict(spec, _names=study_names(headers, rows))
     res = AIMS[spec["aim"]](spec, cols)
     res["aim"] = spec["aim"]
     res["rows_read"] = len(rows)
-    if isinstance(res.get("n"), int) and res["n"] < len(rows):
+    if isinstance(res.get("n"), int) and res["n"] < len(rows) and res.get("test") != "meta":
         res["left_out"] = len(rows) - res["n"]
+    # 11: how sure this is, and why (and what no program can see): on every result
+    import sure11
+    import check11
+    try:
+        seen = {str(x) for k in ("y", "group", "time", "event_col", "study", "m") for x in [spec.get(k)] if isinstance(x, str)}
+        for k in ("x", "items", "times", "vars", "z"):
+            v = spec.get(k)
+            seen |= {v} if isinstance(v, str) else {x for x in v if isinstance(x, str)} if isinstance(v, list) else set()
+        look = [x for x in check11.look(headers, rows, spec.get("as_is")) if x["col"] is None or x["col"] in seen]     # (only what touches this result)
+    except Exception:
+        look = None
+    if spec["aim"] == "meta":                          # (its rows are studies, not people)
+        look = [x for x in look or [] if x["level"] == "look" and x["kind"] != "same rows"]
+    res["sure"] = sure11.analysis(res, look)
+    res["file_notes"] = look or []
     return _clean(res)
 
 

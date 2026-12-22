@@ -18,6 +18,8 @@ Nothing here calls the AI: the prompts and checks are here, the calls in app.py.
 """
 import re
 
+import power11 as _pw11
+
 # ---------------------------------------------------------------- the words of a verb that may change
 AUX = {"will", "shall", "would", "be", "been", "being", "is", "are", "was", "were", "am", "has", "have", "had", "can", "could", "may", "might",
        "going", "does", "do", "did"}
@@ -235,16 +237,12 @@ def merge_refs(first, second, numbered=False):
 
 
 # ---------------------------------------------------------------- what doesn't agree
-_SAMPLE = re.compile(r"\b(?:sample\s+size\s+(?:of|was|will\s+be|is|=)\s*|n\s*=\s*|a\s+(?:total\s+)?(?:sample\s+)?of\s+)(\d{2,5})\b", re.I)
-
-
 def planned_n(sections):
-    """the sample chapter three plans (its sample size section's last "n = 150", "a sample size of 150")"""
+    """the sample chapter three plans (its sample size section's last "n = 150", "a sample size of 1,200")"""
     got = None
     for s in sections:
-        if _chapter(s) == 3 and re.search(r"sample\s+size|sample\b", str(s.get("heading") or ""), re.I):
-            for m in _SAMPLE.finditer(str(s.get("text") or "")):
-                got = int(m.group(1))
+        if _chapter(s) == 3 and re.search(r"sample\s+size|sampl", str(s.get("heading") or ""), re.I):
+            got = _pw11.planned(s.get("text")) or got
     return got
 
 
