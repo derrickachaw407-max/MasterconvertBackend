@@ -31,7 +31,7 @@ def norm(s):
         t = _ZERO.sub("", t)
         t = _AR_MARKS.sub("", t).translate(_AR_FORMS)
         t = t.replace("’", "'").replace("‘", "'").replace("´", "'")
-    return re.sub(r"\s+", " ", t.strip()).lower()
+    return " ".join(t.split()).lower()
 
 
 def plain(s):

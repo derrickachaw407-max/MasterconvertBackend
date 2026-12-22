@@ -408,8 +408,9 @@ def levene(groups, center="mean"):
         zs.append([abs(x - c) for x in g])
     allz = [z for g in zs for z in g]
     zbar = _mean(allz)
-    ssb = math.fsum(len(g) * (_mean(g) - zbar) ** 2 for g in zs)
-    ssw = math.fsum((z - _mean(g)) ** 2 for g in zs for z in g)
+    means = [_mean(g) for g in zs]
+    ssb = math.fsum(len(g) * (m - zbar) ** 2 for g, m in zip(zs, means))
+    ssw = math.fsum((z - m) ** 2 for g, m in zip(zs, means) for z in g)
     if ssw <= 0:
         return None
     F = (ssb / (k - 1)) / (ssw / (N - k))
@@ -592,23 +593,44 @@ def correlation(x, y, method="pearson"):
     return out
 
 
+def _kendall_pairs(x, y):
+    """How many pairs of people go the same way, the other way, tie on x alone and tie on y alone: Knight (1966), by sorting,
+    since a file may hold 20,000 rows and looking at every pair of them is 200 million looks."""
+    n = len(x)
+    order = sorted(range(n), key=lambda i: (x[i], y[i]))
+    def tied(keys):
+        total = run = 0
+        last = None
+        for k in keys:
+            run = run + 1 if k == last else 0
+            last = k
+            total += run
+        return total
+    n1, n3 = tied(x[i] for i in order), tied((x[i], y[i]) for i in order)
+    ys, nd, step = [y[i] for i in order], 0, 1
+    while step < n:                               # a merge sort of y: each answer that jumps over others is that many pairs the other way
+        out = []
+        for lo in range(0, n, 2 * step):
+            a, b = ys[lo:lo + step], ys[lo + step:lo + 2 * step]
+            i = j = 0
+            while i < len(a) and j < len(b):
+                if b[j] < a[i]:
+                    nd += len(a) - i
+                    out.append(b[j])
+                    j += 1
+                else:
+                    out.append(a[i])
+                    i += 1
+            out += a[i:] + b[j:]
+        ys, step = out, 2 * step
+    n2 = tied(ys)
+    nc = n * (n - 1) // 2 - n1 - n2 + n3 - nd
+    return nc, nd, n1 - n3, n2 - n3
+
+
 def kendall_tau_b(x, y):
     n = len(x)
-    nc = nd = 0
-    tx = ty = 0
-    for i in range(n):
-        for j in range(i + 1, n):
-            dx, dy = x[i] - x[j], y[i] - y[j]
-            if dx == 0 and dy == 0:
-                continue
-            if dx == 0:
-                tx += 1
-            elif dy == 0:
-                ty += 1
-            elif dx * dy > 0:
-                nc += 1
-            else:
-                nd += 1
+    nc, nd, tx, ty = _kendall_pairs(x, y)
     denom = math.sqrt((nc + nd + tx) * (nc + nd + ty))
     if denom <= 0:
         raise AnalysisError("One of the two has the same answer for everyone, so there is no relationship to measure.")

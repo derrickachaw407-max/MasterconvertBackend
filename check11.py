@@ -159,12 +159,14 @@ def _numbers(add, cid, q, name, xs):
         s = sorted(xs)
         med = s[len(s) // 2]
 
-        def away(ys, x):
+        def middle(ys):                          # worked out once: a file may hold 20,000 rows
             m = ys[len(ys) // 2]
-            mad = sorted(abs(y - m) for y in ys)[len(ys) // 2]
-            return .6745 * abs(x - m) / mad if mad > 0 else 0.0
-        logs = [math.log(x) for x in s] if s[0] > 0 else None
-        far = [x for x in s if away(s, x) > 10 and (logs is None or away(logs, math.log(x)) > 6)]
+            return m, sorted(abs(y - m) for y in ys)[len(ys) // 2]
+
+        def away(mid, x):
+            return .6745 * abs(x - mid[0]) / mid[1] if mid[1] > 0 else 0.0
+        plain, logs = middle(s), middle([math.log(x) for x in s]) if s[0] > 0 else None
+        far = [x for x in s if away(plain, x) > 10 and (logs is None or away(logs, math.log(x)) > 6)]
         if far and len(far) <= max(1, .02 * len(s)):
             add("far away", "look", say("{a} in “{q}” is very far from the other answers (their middle is {b}). Check that it was typed rightly.", a=read11._text(max(far, key=lambda x: abs(x - med))), b=read11._text(med), q=q), cid)
 

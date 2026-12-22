@@ -10,14 +10,17 @@ every arrangement counted one by one, numpy's linear algebra, or made-up studies
 No network, no database, no AI, no cost. `slice_app.py` takes the functions a test needs out of `app.py` as they are, so a
 research question can be run end to end without starting the server.
 
-Two more checks sit beside these and need more than the above:
+Three more checks sit beside these:
 
     python tests/truth/cross_scipy.py 200            # the app's sums beside SciPy's and statsmodels' (pip install scipy statsmodels)
     python tests/test_research11_routes.py           # files as people save them, through a running test copy (tests/local_server.py)
+    python tests/truth/speed11.py                    # four times the rows never take eight times as long, in any analysis (a minute or two)
 
 On 22 December 2026 the first compared 16,949 figures of 52 kinds on 200 made-up data sets; the largest gap was 0.0000005.
 The second passed 61 of 61: commas, semicolons with decimal commas, tabs, older Western letters, Excel and Arabic numbers all
 give the same answer, and the same file asked twice does too.
+The third was written when 20,000 rows, the most a file may hold, took over two and a half minutes: the look over each file
+worked the middle out again for every answer. It now takes about five seconds.
 
 ## First scores (22 December 2026)
 
