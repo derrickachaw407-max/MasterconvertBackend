@@ -263,8 +263,10 @@ def fill(text, tables, min_words=25, max_words=320, need_table_name=True, counts
         after = [x for x in found if m.end() <= x.start() < b]
         span_b = t[(before[-1].end() if before else a):m.start()]
         nxt = after[0].start() if after else b
-        cut = re.search(r"[,;:]|\b(?:while|whereas|but|although|though)\b", t[m.end():nxt])
-        span_a = t[m.end():(m.end() + cut.start()) if cut else nxt]
+        # (11: a figure set between commas, "most of the students, [[a2]], did not smoke": its words go on past the comma)
+        frm = m.end() + (1 if t[m.end():m.end() + 1] == "," and span_b.rstrip().endswith(",") else 0)
+        cut = re.search(r"[,;:]|\b(?:while|whereas|but|although|though)\b", t[frm:nxt])
+        span_a = t[frm:(frm + cut.start()) if cut else nxt]
         key = (f["table"], f["group"])
         sibs = labels_of[key]
         gw = group_words[key]

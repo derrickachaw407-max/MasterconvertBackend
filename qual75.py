@@ -271,6 +271,37 @@ def _core(q):
     return re.sub(r"^[\s\"'“”‘’.,;:…-]+|[\s\"'“”‘’,;:…-]+$", "", str(q or "")).strip()
 
 
+# 11: words that turn round what comes after them, in the app's languages, and words that begin a new thought
+_TURNS = re.compile(r"\b(?:not|never|no|nobody|none|neither|nor|cannot|hardly|barely|doubt|without|unless|if|whether|instead\s+of|rather\s+than|nunca|jam[áa]s|ni|sin|si|ne|pas|jamais|sans|n[ãa]o|nem|sem|se)\b|n['’]t\b|"
+                    r"(?:^|\s)(?:لا|لم|لن|ليس|لست|ما|إذا|بدون)(?=\s)|不|没|未|如果|नहीं|मत|न |बिना|अगर", re.I)
+_NEW_THOUGHT = re.compile(r"[;:]|\b(?:but|however|though|although|yet|because|so|then|and\s+(?:I|we|he|she|they|it)|pero|aunque|mais|porque|parce\s+que|mas|porém)\b|(?:^|\s)(?:لكن|لأن)(?=\s)|但|因为|लेकिन|क्योंकि", re.I)
+_SENT_END = re.compile(r"[.!?؟。！？।\n]")
+
+
+def _turned(lead):
+    """do these words, which stand just before a quotation in its own sentence, turn its meaning round?"""
+    cut = 0
+    for m in _NEW_THOUGHT.finditer(lead):
+        cut = m.end()
+    return bool(_TURNS.search(lead[cut:]))
+
+
+def _whole(text, a, b):
+    """11: a quotation as the person said it. Never begun or ended in the middle of a word ("hate" gave "ate"), and never cut from
+    words that turn it round: "I don't think I like teaching online" was quoted as "I like teaching online". Then its whole
+    sentence is given. -> (a, b), or None when that can't be done"""
+    if (a > 0 and text[a - 1].isalnum() and text[a].isalnum() and text[a].isascii()) or (b < len(text) and text[b].isalnum() and text[b - 1].isalnum() and text[b - 1].isascii()):
+        return None
+    start = 0
+    for m in _SENT_END.finditer(text, 0, a):
+        start = m.end()
+    if _turned(text[start:a]):
+        while start < a and text[start].isspace():
+            start += 1
+        a = start
+    return a, b
+
+
 def find(quote, own_text):
     """Where a quotation stands in a participant's own words: the transcript's own words for it (its case, its
     punctuation), or None. An ellipsis ("…", "...") in the quotation may stand for words left out; every part must then
@@ -288,12 +319,27 @@ def find(quote, own_text):
         if len(fp) < 3:
             return None
         k = folded.find(fp, pos)
+        while k != -1:                                          # (11: a place that begins or ends inside a word is not the place)
+            inside = (k > 0 and folded[k - 1].isalnum() and folded[k].isalnum() and fp[0].isascii()) or (
+                k + len(fp) < len(folded) and folded[k + len(fp)].isalnum() and fp[-1].isalnum() and fp[-1].isascii())
+            if not inside:
+                break
+            k = folded.find(fp, k + 1)
         if k == -1:
             return None
         if first is None:
             first = k
+        elif k > pos:                                           # 11: what an ellipsis leaves out may not be the "not"
+            gap = str(own_text)[where[pos - 1] + 1:where[k]]
+            tail = _SENT_END.split(gap)[-1]
+            if _turned(tail):
+                return None
         pos = k + len(fp)
     a, b = where[first], where[pos - 1] + 1
+    ends = _whole(str(own_text), a, b)
+    if not ends:
+        return None
+    a, b = ends
     got = str(own_text)[a:b]
     if len(got.split()) > 120:
         return None

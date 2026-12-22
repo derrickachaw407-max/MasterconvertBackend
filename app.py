@@ -16276,7 +16276,7 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
                         + "; " + ("still none" if tool is None else "drafted again with them" if not left else f"still none for {[n for n, _ in left]}"))
         if tool:
             extras["instrument"] = tool
-        extras["sample"] = {k: sample.get(k) for k in ("method", "N", "e", "n", "z", "p", "exact", "formula", "steps", "text") if sample.get(k) is not None}
+        extras["sample"] = {k: sample.get(k) for k in ("method", "N", "e", "n", "z", "p", "exact", "formula", "steps", "text", "n_base", "deff", "power_check") if sample.get(k) is not None}
         if _prop.minors(plan):
             extras["children"] = True           # 6.6, round 64: the consent form asks a parent or guardian, and the child
         # (the consent form names the researchers and gives their contact: it is made with the Word file, from what is

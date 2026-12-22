@@ -38,8 +38,35 @@ for name, base, key, rows in COHEN:
         def one(base=base, key=key, es=es, n=n):
             got = size(power=.8, **dict(base, **{key: es}))
             got = got.get("per_group") or got["n"]
-            return abs(got - n) <= max(1, .003 * n), "said %s" % got
+            # (his regression rows were read off a table by hand and lie up to 3 people below the exact sum: see the next check)
+            return abs(got - n) <= (max(2, .006 * n) if base["kind"] == "regression" else max(1, .003 * n)), "said %s" % got
         says("Cohen's table: %s, %s = %s: %d" % (name, key, es, n), one)
+for m, f2, n in ((3, .02, 550), (3, .15, 77), (3, .35, 36), (5, .15, 92), (5, .35, 43)):
+    says("G*Power's exact sum: regression, %d predictors, f2 = %s: %d" % (m, f2, n), lambda m=m, f2=f2, n=n: (size(kind="regression", predictors=m, f2=f2)["n"] == n, size(kind="regression", predictors=m, f2=f2)["n"]))
+
+
+def by_trying():
+    """the sum held to made-up studies: 64 people a group and d = .5 should find the difference about 80 times in 100"""
+    import random
+    import analyze80 as Z
+    R, k = random.Random(12), 1500
+    hit = sum(Z.t_independent([R.gauss(0, 1) for _ in range(64)], [R.gauss(.5, 1) for _ in range(64)])["pooled"]["p"] < .05 for _ in range(k))
+    return abs(hit / k - .8015) < .03, "%.3f" % (hit / k)
+
+
+def corr_by_trying():
+    import random
+    import analyze80 as Z
+    R, k, n, hit = random.Random(13), 1500, size(kind="correlation", r=.3)["n"], 0
+    for _ in range(k):
+        x = [R.gauss(0, 1) for _ in range(n)]
+        y = [.3 * a + math.sqrt(.91) * R.gauss(0, 1) for a in x]
+        hit += Z.correlation(x, y)["p"] < .05
+    return abs(hit / k - .8) < .03, "%.3f with %d people" % (hit / k, n)
+
+
+says("1,500 made-up studies of 64 people a group find a medium difference about 80 times in 100", by_trying)
+says("1,500 made-up studies find a medium relationship about 80 times in 100", corr_by_trying)
 says("two shares, 50% against 65%: about 170 a group (Fleiss's formula, no correction: 169.3)", lambda: (size(kind="two_shares", p1=.5, p2=.65, power=.8)["per_group"] == 170, size(kind="two_shares", p1=.5, p2=.65, power=.8)["per_group"]))
 says("the same people twice, d = .5: 34 (G*Power)", lambda: (size(kind="paired", d=.5, power=.8)["n"] == 34, size(kind="paired", d=.5, power=.8)["n"]))
 
