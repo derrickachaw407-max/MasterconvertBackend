@@ -23,12 +23,12 @@ give the same answer, and the same file asked twice does too.
 
 | | right | asked |
 |---|---|---|
-| Version 10.0 (commit ad7fc67) | 196 | 427 |
+| Version 10.0 (commit ad7fc67) | 196 | 429 |
 | Version 11, first sight of the held-out claim sentences | 16 of 24 overclaims caught, 16 of 16 fair sentences kept | |
-| Version 11 | 427 | 427 |
+| Version 11 | 429 | 429 |
 
 About half of 10.0's misses were wrong results, and the rest were checks or methods it did not have. The tests were
-written before each fix (AGENTS.md, rule 3), so 427 of 427 says that what was found is fixed. It does not say that nothing
+written before each fix (AGENTS.md, rule 3), so 429 of 429 says that what was found is fixed. It does not say that nothing
 else is wrong: `test_claims11b.py` shows how new sentences fare at first sight (two in three), and that is the fairer
 picture of the claim checks. When you change a rule, write new sentences first and keep their first score here.
 

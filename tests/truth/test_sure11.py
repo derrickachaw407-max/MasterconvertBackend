@@ -1,6 +1,7 @@
 """How sure the app says a result is, held to made-up studies where the truth is known: when nothing is there, "Quite sure" must
 almost never be said; when something large is there and many people were asked, it should be. Run: python tests/truth/test_sure11.py"""
 import random
+import re
 
 from kit import end, ok, says, tool
 import analyze80 as Z
@@ -116,4 +117,40 @@ def every_aim():
 
 
 says("all twenty-three kinds of analysis carry a rating", every_aim)
+def how_far():
+    """'up to m points away' must reach the far end of every range shown, not half its width: these ranges are lopsided"""
+    R, bad, seen = random.Random(12), [], 0
+    for k in range(60):
+        n = R.choice([24, 40, 64, 120, 300])
+        h, r = ["Quick test", "Truth"], []
+        for _ in range(n):
+            ill = R.random() < .4
+            r.append(["Positive" if R.random() < (.85 if ill else .1) else "Negative", "Ill" if ill else "Well"])
+        try:
+            x = Z.run({"aim": "accuracy", "x": "v1", "y": "v2", "event": "Ill"}, h, r)
+        except Exception:
+            continue
+        seen += 1
+        f = x["figures"]
+        far = max(100 * abs(e - f[a]) for a, c in (("sensitivity", "sens_ci"), ("specificity", "spec_ci")) for e in f[c])
+        m = [int(w) for t in x["sure"]["why"] for w in re.findall(r"up to (\d+) points", t)]
+        if not m or m[0] < far - .5 or m[0] > far + 1:
+            bad.append((n, round(far, 1), m))
+    return seen >= 40 and not bad, (seen, bad[:4])
+
+
+says("'up to so many points away' reaches the far end of each range", how_far)
+
+
+def described():
+    """an average of 64 people has a known range: a slip in the file makes it less sure, not unknowable"""
+    R = random.Random(3)
+    r = [[str(R.randint(18, 40)), R.choice(["Yes", "No"])] for _ in range(64)]
+    r[5][0] = "240"
+    a = Z.run({"aim": "describe", "vars": ["v1", "v2"]}, ["Age", "Passed"], r)["sure"]
+    b = Z.run({"aim": "describe", "vars": ["v1", "v2"]}, ["Age", "Passed"], r[:12])["sure"]
+    return a["level"] == "low" and b["level"] == "none", (a["level"], b["level"])
+
+
+says("describing 64 people with one slip in the file: not very sure; describing 12: can't tell yet", described)
 end()

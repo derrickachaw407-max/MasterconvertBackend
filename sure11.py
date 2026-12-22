@@ -18,6 +18,7 @@ it has not been done, and calls evidence "strong" only when several strong studi
 Statistical Association asks (Wasserstein & Lazar 2016), and "p just under .05" is never called more than a fair sign (Benjamin et
 al. 2018, Nature Human Behaviour 2, 6-10). Tested in tests/truth.
 """
+import math
 import re
 
 from words11 import say, texts
@@ -232,7 +233,8 @@ def analysis(res, look=None):
     elif test == "accuracy":
         w = max([x for x in (width(f.get("sens_ci")), width(f.get("spec_ci"))) if x is not None] or [1])
         score = 3 if w <= .1 else 2 if w <= .2 else 1
-        why.append(say("The real figures could be up to {m} points away from those shown.", m=int(round(100 * w / 2 + .5))))
+        far = max([abs(f[k] - e) for k, c in (("sensitivity", "sens_ci"), ("specificity", "spec_ci")) if f.get(k) is not None for e in (f.get(c) or []) if e is not None] or [w / 2])     # these ranges are lopsided: the far end, not half the width
+        why.append(say("The real figures could be up to {m} points away from those shown.", m=int(math.ceil(round(100 * far, 6)))))
         if f.get("auc") is not None:
             down.append((1, say("The cut-off was chosen from these same people, so it flatters the test.")))
     elif test == "meta":
@@ -327,6 +329,8 @@ def analysis(res, look=None):
     if test == "mediation":
         score = min(score, 2)
     if any((h if h is not None else p) < .05 for p, h in ps):        # something was found: doubts make it weak, not nothing
+        score = max(score, 1)
+    if test in ("describe", "alpha", "icc", "fleiss", "kappa", "efa", "accuracy", "meta") and (n >= 30 or test == "meta"):     # an estimate with a known range: the same
         score = max(score, 1)
     unchecked = [say("How the people were chosen. If they weren’t picked by chance, this holds for them, not for everyone like them.")]
     if test == "meta":
