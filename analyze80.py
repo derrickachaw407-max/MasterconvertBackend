@@ -2456,13 +2456,31 @@ def _alpha(spec, cols):
             "spss": SPSS["alpha"]}
 
 
+def _hist(label, xs, missing):
+    """10.0: a histogram's bins as SPSS's default would roughly draw them (Sturges' rule), whole-number edges for whole numbers"""
+    lo, hi = min(xs), max(xs)
+    k = max(1, min(20, int(math.ceil(math.log2(len(xs)) + 1))))
+    if all(float(x).is_integer() for x in xs) and hi - lo + 1 <= 20:
+        edges = [lo - .5 + i for i in range(int(hi - lo) + 2)]
+    elif hi == lo:
+        edges = [lo - .5, lo + .5]
+    else:
+        w = (hi - lo) / k
+        edges = [lo + i * w for i in range(k + 1)]
+    counts = [0] * (len(edges) - 1)
+    for x in xs:
+        i = min(len(counts) - 1, max(0, int((x - edges[0]) // (edges[1] - edges[0]))))
+        counts[i] += 1
+    return {"kind": "hist", "label": label, "edges": [round(e, 6) for e in edges], "counts": counts, "missing": missing}
+
+
 def _describe(spec, cols):
     ids = [i for i in dict.fromkeys(spec.get("vars") or ([spec.get("y")] if spec.get("y") else [])) if isinstance(i, str) and i in cols][:30]
     if not ids:
         raise AnalysisError("Choose what to describe.")
     nums = [cols[i] for i in ids if cols[i]["kind"] in ("number", "scale")]
     cats = [cols[i] for i in ids if cols[i]["kind"] == "category"]
-    tables, plain = [], []
+    tables, plain, charts = [], [], []
     if nums:
         rows = []
         for c in nums:
@@ -2471,11 +2489,12 @@ def _describe(spec, cols):
                 continue
             d = describe(xs)
             sw = shapiro(xs) if 3 <= len(xs) <= 5000 and len(set(xs)) > 1 else None
-            rows.append([c["label"], d["n"], num(d["mean"]), num(d["sd"]), num(d["median"]), "%s–%s" % (num(d["q1"]), num(d["q3"])),
+            charts.append(_hist(c["label"], xs, len(c["values"]) - len(xs)))
+            rows.append([c["label"], d["n"], len(c["values"]) - len(xs), num(d["mean"]), num(d["sd"]), num(d["median"]), "%s–%s" % (num(d["q1"]), num(d["q3"])),
                          "%s–%s" % (num(d["min"]), num(d["max"])), num(d.get("skew")) if d.get("skew") is not None else "",
                          num(d.get("kurt")) if d.get("kurt") is not None else "", p_cell(sw[1]) if sw else ""])
             plain.append("%s: the average was %s (half the answers between %s and %s)." % (c["label"], num(d["mean"]), num(d["q1"]), num(d["q3"])))
-        tables.append(_table("Descriptive statistics", ["Variable", "n", "M", "SD", "Median", "IQR", "Range", "Skewness", "Kurtosis", "Shapiro–Wilk p"], rows,
+        tables.append(_table("Descriptive statistics", ["Variable", "n", "Missing", "M", "SD", "Median", "IQR", "Range", "Skewness", "Kurtosis", "Shapiro–Wilk p"], rows,
                              "Note. IQR = the middle half of the answers (25th to 75th percentile)."))
     for c in cats:
         vals = [v for v in c["values"] if v is not None]
@@ -2483,12 +2502,17 @@ def _describe(spec, cols):
         if not n:
             continue
         order = [x for x in c.get("cats") or [] if x in set(vals)]
+        gone = len(c["values"]) - n
+        # 10.0: the people who left it unanswered are shown, not dropped without a word (the percentages are of those who answered)
         tables.append(_table(c["label"], ["Answer", "Frequency (n)", "Percentage (%)"],
-                             [[x, sum(1 for v in vals if v == x), num(100.0 * sum(1 for v in vals if v == x) / n, 1)] for x in order] + [["Total", n, "100.0"]], ""))
+                             [[x, sum(1 for v in vals if v == x), num(100.0 * sum(1 for v in vals if v == x) / n, 1)] for x in order] + [["Total", n, "100.0"]]
+                             + ([["No answer", gone, ""]] if gone else []),
+                             "Note. Percentages are of the %d who answered." % n if gone else ""))
+        charts.append({"kind": "bars", "label": c["label"], "cats": order, "counts": [sum(1 for v in vals if v == x) for x in order], "missing": gone})
     if not tables:
         raise AnalysisError("None of those has answers to describe.")
     return {"test": "describe", "name": TESTS["describe"], "why": ["The averages, the spread and the shape of the answers."], "assumptions": [],
-            "n": len(cols[ids[0]]["values"]), "warnings": [], "apa": "", "plain": plain, "tables": tables, "figures": {}, "spss": SPSS["describe"]}
+            "n": len(cols[ids[0]]["values"]), "warnings": [], "apa": "", "plain": plain, "tables": tables, "figures": {}, "charts": charts, "spss": SPSS["describe"]}
 
 
 SPSS = {
