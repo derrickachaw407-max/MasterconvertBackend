@@ -571,6 +571,18 @@ def meta():
 says("thirteen BCG trials put together: Q = 152.23, tau squared .309, log risk ratio -.714 (metafor, DL)", meta)
 
 
+def meta_names():
+    """more studies than a question has answers: each row of the table still carries its own study's name, not "Study 1"."""
+    who = ["Writer%s %d" % (chr(65 + i % 26) + chr(97 + i // 26), 1995 + i) for i in range(28)]
+    rows = [[w, str(5 + i % 7), str(90 + i), str(9 + i % 5), str(88 + i)] for i, w in enumerate(who)]
+    res = run({"aim": "meta", "a": "v2", "b": "v3", "c": "v4", "d": "v5", "measure": "RR"}, ["Author and year", "Treated with", "Treated without", "Control with", "Control without"], rows)
+    got = [r[0] for r in res["tables"][0]["rows"][:28]]
+    return got == who and not any(x.get("kind") == "few people" for x in res.get("file_notes") or []), got[:3]
+
+
+says("28 studies put together: each keeps its own name in the table and the picture", meta_names)
+
+
 def survival():
     rows = [["6-MP", str(t_), "Yes" if e else "No"] for t_, e in D.MP6] + [["Placebo", str(t_), "Yes"] for t_, _e in D.PLACEBO]
     res = run({"aim": "survival", "time": "v2", "event_col": "v3", "event": "Yes", "group": "v1"}, ["Treatment", "Weeks in remission", "Relapsed"], rows)

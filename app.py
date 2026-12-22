@@ -72,7 +72,6 @@ import analyze90 as _az90                          # 9.0: factor analysis, two-w
 import analyze11 as _az11                          # 11: agreement of raters, equivalence, ANCOVA, accuracy, meta-analysis, survival
 import check11 as _ck11                            # 11: what to look at in a file of answers before any test
 import design11 as _ds11                           # 11: survey and interview questions that would spoil a study
-import power11 as _pw11                            # 11: how many people a study needs, for each kind of question
 import search11 as _search11                       # 11: the words a paper search is made of, in any language
 import sure11 as _sure11                           # 11: how sure a result is, and why
 import money82 as _m82                             # 8.2: what AI work really costs, and the room for work nobody paid for
@@ -20878,25 +20877,6 @@ def analysis_test_endpoint():
     r = jsonify(res)
     r.headers["Cache-Control"] = "no-store"
     return r
-
-
-@app.route("/api/analysis/size", methods=["POST", "OPTIONS"])
-@limiter.limit(ANALYSIS_TEST_LIMIT, key_func=_account_or_ip_key)
-@auth_required
-@research_plan_required
-@_turns("files")
-def analysis_size_endpoint():
-    """11: how many people a study needs, for its own kind of question (server/power11.size), worked out by code: the number, the
-    steps, what it means in plain words, the sentence for chapter three. {"kind": "two_means", "d": .5, …} -> the answer"""
-    data = request.get_json(silent=True) or {}
-    try:
-        res = _pw11.size(data.get("spec") if isinstance(data.get("spec"), dict) else data)
-    except _pw11.SizeError as e:
-        return jsonify({"error": str(e)}), 422
-    except Exception as e:
-        logger.error(f"Sample size: couldn't be worked out: {_why(e)}", exc_info=True)
-        return jsonify({"error": "That couldn’t be worked out. Check what you typed, then try again."}), 422
-    return jsonify(res)
 
 
 @app.route("/api/surveys/advice", methods=["POST", "OPTIONS"])

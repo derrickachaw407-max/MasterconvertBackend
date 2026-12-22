@@ -171,6 +171,27 @@ _TECH = re.compile(r"^\s*_?(timestamp|time\s*stamp|date|time|start(\s*time)?|end
                    r"submission[ _]time|s/?n|serial(\s*(no|number))?|no\.?|respondent(\s*(no|number|id))?|id|uuid|index|score|total\s*score|"
                    r"ip\s*address|last\s*modified(\s*time)?|consent|deviceid|device\s*id|instanceid|version|status|tags|notes|"
                    r"validation[ _]status|submitted[ _]by|formhub/uuid|meta/.*|_.*)\s*$", re.I)
+_AMOUNT = re.compile(r"\b(age|income|score|weight|height|years?|amount|hours?|days?|times?|salary|cost|price|marks?|number\s+of|no\.?\s+of|n[uú]mero\s+de|nombre\s+de)\b", re.I)
+_CODE = re.compile(r"\b(id|ids|codes?|c[oó]digos?|receipts?|serial|ref|reference|ticket|folio|number|no|num[eé]ro|n[uú]mero|matricule)\b|رقم|رمز|编号|序号|क्रमांक|कोड", re.I)
+
+
+def _numbers_rows(name, xs, vals):
+    """does this column only number the people (an ID, a receipt, a phone), or is it something measured? (11: until 10.0 every
+    column with many different values was taken for a list of IDs, so test scores with decimals, BMI and blood pressure were
+    left out of any file of more than 30 people)"""
+    if _AMOUNT.search(name):
+        return False
+    if _CODE.search(name):
+        return True
+    texts = [re.sub(r"[\s().-]", "", str(v)) for v in vals]
+    if sum(1 for t in texts if re.match(r"^(?:\+|0)?\d{8,15}$", t) or re.match(r"^0\d{6,}$", t)) >= .8 * len(texts):
+        return True                                            # phone numbers, long codes
+    s = sorted(xs)
+    gaps = [b - a for a, b in zip(s, s[1:])]
+    step = max(set(gaps), key=gaps.count)
+    return step > 0 and gaps.count(step) >= .8 * len(gaps)      # 1001, 1002, 1003...
+
+
 _FREE = re.compile(r"\b(comments?|suggestions?|any\s+other|please\s+(explain|specify|describe|state)|explain|recommendations?\s+(do|would)|"
                    r"in\s+your\s+own\s+words|additional\s+(information|remarks?)|remarks?)\b", re.I)
 _HINT = re.compile(r"\s*[\(\[]\s*(?:please\s+)?(?:tick|select|choose|check|mark|circle|pick)\b[^)\]]*[\)\]]|\s*[\(\[]\s*(?:multiple|more than one|optional|"
@@ -473,7 +494,7 @@ def variables(headers, rows, with_cross=True, as_is=None):
                 v.update(kind="single", cats=cats, coded=True, n=len(xs), missing=N - len(xs))
                 per_row[v["id"]] = [None if (_is_missing(c) or _num(c) is None) else ("%d" % _num(c)) for c in col]
             else:
-                if len(set(xs)) >= .9 * len(xs) and len(xs) > 30 and not re.search(r"\b(age|income|score|weight|height|years?|number|amount|hours?|days?|times?|salary|cost|price|marks?)\b", name, re.I):
+                if whole and len(xs) > 30 and len(set(xs)) >= .9 * len(xs) and _numbers_rows(name, xs, vals):
                     left.append([lab, "not a question"])     # running numbers: an ID, a receipt number
                     continue
                 m, sd = _mean_sd([(x, 1) for x in xs])

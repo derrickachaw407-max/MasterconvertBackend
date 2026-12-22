@@ -502,7 +502,8 @@ def _meta(spec, cols):
             raise AnalysisError("%s has to be a number for every study." % _q(c["label"]))
     lab = cols.get(spec.get("study")) if isinstance(spec.get("study"), str) else None
     n_rows = len(next(iter(cs.values()))["values"])
-    labels = [str(lab["values"][i]) if lab and lab["values"][i] is not None else "Study %d" % (i + 1) for i in range(n_rows)]
+    named = spec.get("_names") if isinstance(spec.get("_names"), list) and len(spec["_names"]) == n_rows else [None] * n_rows
+    labels = [str(lab["values"][i]) if lab and lab["values"][i] is not None else named[i] or "Study %d" % (i + 1) for i in range(n_rows)]
 
     def get(k, i):
         v = cs[k]["values"][i]

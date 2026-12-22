@@ -1163,6 +1163,13 @@ def columns(headers, rows, opts=None):
                 got = [x for x in vals if x is not None]
                 if len(got) >= max(3, .8 * sum(1 for r in rows if not A._is_missing(r[j] if j < len(r) else ""))):
                     out["v%d" % (j + 1)] = {"id": "v%d" % (j + 1), "label": lab, "name": h, "kind": "number", "values": vals}
+    # 11: "Time" and "Status": the names a survival file gives to how long and whether it happened
+    for j, h in enumerate(headers):
+        cid = "v%d" % (j + 1)
+        if cid not in out and re.match(r"^\s*(?:time|status)\s*$", str(h), re.I):
+            one = columns([str(h) + " of each"], [[r[j] if j < len(r) else ""] for r in rows], {"as_is": ["v1"]} if cid in (opts.get("as_is") or []) else None).get("v1")
+            if one and (one["kind"] == "number" or (one["kind"] == "category" and str(h).strip().lower() == "status")):
+                out[cid] = dict(one, id=cid, label=A._label(h), name=str(h))
     for sp in (opts.get("scores") or [])[:8] if isinstance(opts.get("scores"), list) else []:
         made = _composite(sp, out, len(rows))
         if made:
@@ -2842,6 +2849,24 @@ def summary(cols):
     return _clean(out)
 
 
+_STUDY = re.compile(r"\b(?:stud(?:y|ies)|authors?|papers?|trials?|articles?|sources?|citation|references?|estudios?|autor(?:es)?|auteurs?|étude|estudo|autores)\b|دراسة|المؤلف|研究|作者|अध्ययन|लेखक", re.I)
+
+
+def study_names(headers, rows):
+    """the column that names each study of a meta-analysis: the first of words, not figures, best under a heading such as
+    "Study" or "Author and year" -> one name a row, None where there is none"""
+    best = None
+    for j, h in enumerate(headers):
+        cells = [str(r[j]).strip() if j < len(r) and r[j] is not None else "" for r in rows]
+        have = [c for c in cells if c]
+        if not have or sum(1 for c in have if A._num(c) is not None) > .2 * len(have) or len(set(have)) < .6 * len(have):
+            continue
+        if _STUDY.search(str(h)):
+            return [c[:80] or None for c in cells]
+        best = best or [c[:80] or None for c in cells]
+    return best
+
+
 def run(spec, headers, rows):
     """spec: {"aim": one of AIMS, "test" (optional, to choose the test yourself), "y", "x" | "group" | "times" | "items" |
     "vars", "value", "event", "ref", "expected", "posthoc", "reverse", "label", "points", "as_number", "scores"}"""
@@ -2853,6 +2878,8 @@ def run(spec, headers, rows):
     for vid, lab in list(names.items())[:200]:
         if vid in cols and isinstance(lab, str) and lab.strip():
             cols[vid]["label"] = re.sub(r"\s+", " ", lab).strip()[:80]
+    if spec["aim"] == "meta":                          # 11: the studies' names, however many there are (a question with that many answers is left out)
+        spec = dict(spec, _names=study_names(headers, rows))
     res = AIMS[spec["aim"]](spec, cols)
     res["aim"] = spec["aim"]
     res["rows_read"] = len(rows)
@@ -2869,6 +2896,8 @@ def run(spec, headers, rows):
         look = [x for x in check11.look(headers, rows, spec.get("as_is")) if x["col"] is None or x["col"] in seen]     # (only what touches this result)
     except Exception:
         look = None
+    if spec["aim"] == "meta":                          # (its rows are studies, not people)
+        look = [x for x in look or [] if x["level"] == "look" and x["kind"] != "same rows"]
     res["sure"] = sure11.analysis(res, look)
     res["file_notes"] = look or []
     return _clean(res)

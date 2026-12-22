@@ -220,6 +220,51 @@ def names():
 
 says("names and phone numbers are left out whatever language the heading is in", names)
 
+tool("Data files: which columns are kept")
+
+
+def measured():
+    """what was measured is kept, however many different values it takes; until 10.0 a score with decimals was taken for a list
+    of ID numbers and left out as soon as more than 30 people had answered"""
+    r = random.Random(4)
+    h = ["Pre-test", "BMI", "Haemoglobin (g/dL)", "Birthweight in grams", "Systolic pressure", "Durée du sommeil (min)", "Puntaje"]
+    rows = [["%.1f" % r.gauss(60, 9), "%.1f" % r.gauss(24, 4), "%.2f" % r.gauss(13, 1.5), "%d" % r.gauss(3200, 450), "%.1f" % r.gauss(124, 14), "%d" % r.uniform(180, 600), "%.2f" % r.uniform(10, 50)] for _ in range(64)]
+    c = Z.columns(h, rows, {})
+    lost = [x for i, x in enumerate(h) if (c.get("v%d" % (i + 1)) or {}).get("kind") != "number"]
+    return not lost, "left out: %s" % lost
+
+
+says("scores and measures of 64 people are kept (Pre-test, BMI, birth weight...)", measured)
+
+
+def running():
+    """and what only numbers the rows still isn't a question"""
+    r = random.Random(5)
+    n = 64
+    order = list(range(n))
+    r.shuffle(order)
+    h = ["Receipt", "Form", "Line", "Code of the form", "Age"]
+    rows = [[str(1001 + i), str(20260001 + 3 * order[i]), "0%d" % r.randint(200000000, 599999999), str(r.randint(10000, 99999)), str(r.randint(18, 40))] for i in range(n)]
+    vs, left, _ = A.variables(h, rows, with_cross=False)
+    return [v["name"] for v in vs] == ["Age"], [v["name"] for v in vs]
+
+
+says("running numbers, form codes and phone numbers under any heading are still left out", running)
+
+
+def how_long():
+    """"Time" and "Status", as every book on survival names them: not questions to count, but the analysis needs them"""
+    r = random.Random(6)
+    rows = [[str(r.randint(1, 40)), r.choice(["0", "1"]), r.choice(["A", "B"])] for _ in range(40)]
+    c = Z.columns(["Time", "Status", "Arm"], rows, {})
+    t, e = c.get("v1") or {}, c.get("v2") or {}
+    import analyze11  # noqa: F401
+    res = Z.run({"aim": "survival", "time": "v1", "event_col": "v2", "event": "1", "group": "v3"}, ["Time", "Status", "Arm"], rows)
+    return t.get("kind") == "number" and e.get("kind") == "category" and res["test"] == "survival", (t.get("kind"), e.get("kind"), res.get("test"))
+
+
+says("a survival file with Time and Status can be analysed", how_long)
+
 tool("Data files: scores")
 
 

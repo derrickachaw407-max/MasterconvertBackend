@@ -131,9 +131,9 @@ def research(question, papers, stats=None, year=None):
     if yes + no >= 2:
         less = min(yes, no) / float(yes + no)
         if less >= .4:
-            down.append((2, say("The papers disagree: {a} say yes and {b} say no.", a=yes, b=no)))
+            down.append((2, say("The papers disagree (yes: {a}, no: {b}).", a=yes, b=no)))
         elif less > 0:
-            down.append((1, say("Not all the papers agree, and some disagree outright: {a} say yes and {b} say no.", a=yes, b=no)))
+            down.append((1, say("Not all the papers agree, and some disagree outright (yes: {a}, no: {b}).", a=yes, b=no)))
         elif yes + no >= 3 and len(ans) == yes + no:
             why.append(say("All {n} papers that answer the question say the same.", n=yes + no))
     if ans and ans.count("partly") > len(ans) / 2.0:
@@ -313,6 +313,8 @@ def analysis(res, look=None):
         why.append(w)
     if test == "mediation":
         score = min(score, 2)
+    if any((h if h is not None else p) < .05 for p, h in ps):        # something was found: doubts make it weak, not nothing
+        score = max(score, 1)
     unchecked = [say("How the people were chosen. If they weren’t picked by chance, this holds for them, not for everyone like them.")]
     if test == "meta":
         unchecked = [say("How well each study was done, and studies that found nothing and were never published.")]
