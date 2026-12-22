@@ -10,6 +10,10 @@ from kit import end, near, ok, says, tool, close
 import data as D
 import analyze80 as Z
 import analyze90 as N
+try:
+    import analyze11                     # (not in the server before 11)
+except ImportError:
+    pass
 
 
 def rows_of(**cols):
@@ -433,7 +437,8 @@ def icc():
     res = run({"aim": "raters", "items": ["v1", "v2", "v3", "v4"], "as_number": ["v1", "v2", "v3", "v4"]}, h, r)
     f = res["figures"]
     want = {"icc21": .2898, "icc31": .7148, "icc2k": .6201, "icc3k": .9093}
-    return all(abs(f[k] - v) < .001 for k, v in want.items()), {k: f.get(k) for k in want}
+    ci = f["icc21_ci"] + f["icc2k_ci"]                           # (R's psych::ICC gives .019 to .761, and .071 to .927)
+    return all(abs(f[k] - v) < .001 for k, v in want.items()) and all(abs(a - b) < .001 for a, b in zip(ci, (.0188, .7611, .0711, .9272))), ({k: f.get(k) for k in want}, ci)
 
 
 says("Shrout & Fleiss's four judges: ICC(2,1) = .29, (3,1) = .71, (2,4) = .62, (3,4) = .91", icc)
@@ -560,7 +565,7 @@ def meta():
     res = run({"aim": "meta", "study": "v1", "a": "v2", "b": "v3", "c": "v4", "d": "v5", "measure": "RR"},
               ["Study label", "Treated with", "Treated without", "Control with", "Control without"], rows)
     f = res["figures"]
-    return abs(f["q"] - 152.2330) < .001 and abs(f["tau2"] - .3088) < .001 and abs(f["est"] + .7141) < .001 and abs(f["i2"] - 92.12) < .05, f
+    return abs(f["se"] - .1787) < .0001 and abs(f["ci"][0] + 1.0644) < .0002 and abs(f["ci"][1] + .3638) < .0002 and abs(f["q"] - 152.2330) < .001 and abs(f["tau2"] - .3088) < .001 and abs(f["est"] + .7141) < .001 and abs(f["i2"] - 92.12) < .05, f
 
 
 says("thirteen BCG trials put together: Q = 152.23, tau squared .309, log risk ratio -.714 (metafor, DL)", meta)

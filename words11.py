@@ -16,7 +16,7 @@ def _v(x):
     return str(x)
 
 
-def say(t, one=None, **v):
+def say(t, /, one=None, **v):
     if one is not None and v.get("n") == 1:
         t = one
     vals = {k: _v(x) for k, x in v.items() if "{" + k + "}" in t}

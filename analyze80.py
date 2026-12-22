@@ -2841,7 +2841,7 @@ def run(spec, headers, rows):
     "vars", "value", "event", "ref", "expected", "posthoc", "reverse", "label", "points", "as_number", "scores"}"""
     if not isinstance(spec, dict) or spec.get("aim") not in AIMS:
         raise AnalysisError("Choose what you want to find out.")
-    opts = {k: spec.get(k) for k in ("points", "as_number", "scores")}
+    opts = {k: spec.get(k) for k in ("points", "as_number", "scores", "as_is")}
     cols = columns(headers, rows, opts)
     names = spec.get("labels") if isinstance(spec.get("labels"), dict) else {}
     for vid, lab in list(names.items())[:200]:
@@ -2850,8 +2850,21 @@ def run(spec, headers, rows):
     res = AIMS[spec["aim"]](spec, cols)
     res["aim"] = spec["aim"]
     res["rows_read"] = len(rows)
-    if isinstance(res.get("n"), int) and res["n"] < len(rows):
+    if isinstance(res.get("n"), int) and res["n"] < len(rows) and res.get("test") != "meta":
         res["left_out"] = len(rows) - res["n"]
+    # 11: how sure this is, and why (and what no program can see): on every result
+    import sure11
+    import check11
+    try:
+        seen = {str(x) for k in ("y", "group", "time", "event_col", "study", "m") for x in [spec.get(k)] if isinstance(x, str)}
+        for k in ("x", "items", "times", "vars", "z"):
+            v = spec.get(k)
+            seen |= {v} if isinstance(v, str) else {x for x in v if isinstance(x, str)} if isinstance(v, list) else set()
+        look = [x for x in check11.look(headers, rows, spec.get("as_is")) if x["col"] is None or x["col"] in seen]     # (only what touches this result)
+    except Exception:
+        look = None
+    res["sure"] = sure11.analysis(res, look)
+    res["file_notes"] = look or []
     return _clean(res)
 
 
