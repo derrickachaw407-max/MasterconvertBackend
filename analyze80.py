@@ -1346,9 +1346,9 @@ def choose(aim, y=None, x=None, paired=False, k=None):
     if y == "number":
         if groups == 2:
             return {"test": "t_ind", "alt": "mann_whitney", "why": ["A measured amount in two separate groups: the independent-samples t-test compares their means.",
-                                                               "If a small group (under 30) is far from normal, the Mann–Whitney U test is used instead; if the groups’ spreads differ, Welch’s t-test."]}
+                                                               "If a small group (under 30) is far from normal, the Mann–Whitney U test is used instead. Welch’s t-test is the one reported, because it stays right whether or not the groups are equally spread out."]}
         return {"test": "anova", "alt": "kruskal", "why": ["A measured amount in three or more groups: a one-way ANOVA compares their means, and a post hoc test shows which groups differ.",
-                                                      "If a small group (under 30) is far from normal, the Kruskal–Wallis H test is used instead; if the groups’ spreads differ, Welch’s ANOVA."]}
+                                                      "If a small group (under 30) is far from normal, the Kruskal–Wallis H test is used instead. Welch’s ANOVA is the one reported, because it stays right whether or not the groups are equally spread out."]}
     if y == "scale":
         if groups == 2:
             return {"test": "mann_whitney", "why": ["One rating (ordered answers) in two groups: the Mann–Whitney U test compares them by ranks."]}
@@ -1656,11 +1656,13 @@ def _two_groups(y, g, names, groups, n_used, force, dropped):
         test = "mann_whitney"
         why.append("In a group of fewer than 30 the answers are far from normal (Shapiro–Wilk p < .05), so the Mann–Whitney U test is used in place of the t-test.")
     else:
-        test = "t_ind"
-        why.append("A measured amount in two separate groups: the independent-samples t-test compares their means.")
-    if test == "t_ind" and lev and lev[3] < .05 and not force:
+        # 11: Welch's by default (Delacre, Lakens & Leys 2017). Until 11 it was used only when Levene's test said so, and with a
+        # small spread-out group beside a large one that found a difference that isn't there about 9 times in 100, not 5
+        # (tests/truth/test_stats11.py, "false alarms")
         test = "welch"
-        why.append("Levene’s test shows the groups’ spreads differ (p %s), so the t-test that does not assume equal variances (Welch’s) is reported." % p_cell(lev[3]))
+        why.append("A measured amount in two separate groups: the independent-samples t-test compares their means.")
+        why.append("Welch’s version is used, because it stays right whether or not the groups are equally spread out.%s" % (
+            " Levene’s test shows that these are not (p %s)." % p_cell(lev[3]) if lev and lev[3] < .05 else ""))
     assumptions = nlines + ([{"name": "Equal variances (Levene’s test)", "result": "F(%s, %s) = %s, %s" % (df_txt(lev[1]), df_txt(lev[2]), num(lev[0]), p_eq(lev[3])),
                               "ok": lev[3] >= .05}] if lev else [])
     dv = _lowl(y["label"])
@@ -1692,6 +1694,8 @@ def _two_groups(y, g, names, groups, n_used, force, dropped):
                 [b, tt["nb"], num(tt["mb"]), num(tt["sdb"]), "", "", "", ""]]
         note = "Note. M = mean; SD = standard deviation; %s 95%% CI of the difference [%s, %s]." % (
             "Welch’s t-test (equal variances not assumed)." if test == "welch" else "Equal variances assumed.", num(row["ci"][0]), num(row["ci"][1]))
+        if test == "welch" and not force:
+            note += " With equal variances assumed, t(%s) = %s, %s." % (df_txt(tt["pooled"]["df"]), num(tt["pooled"]["t"]), p_eq(tt["pooled"]["p"]))
         dci = None
         if tt["d"] is not None and row["t"] is not None and abs(row["t"]) < 60:
             dci = sorted(D11.d_ci(tt["pooled"]["t"], tt["na"] + tt["nb"] - 2, tt["na"], tt["nb"]))
@@ -1723,9 +1727,9 @@ def _two_groups(y, g, names, groups, n_used, force, dropped):
         res.update(apa=apa, plain=plain, tables=[_table("%s by %s" % (y["label"], _lowl(g["label"])), head, rows, note, "merge")],
                    figures={"U": mw["U"], "z": mw["z"], "p": mw["p"], "p_asym": mw["p_asym"], "how": mw["how"], "ps": mw["ps"], "r": mw["r"], "md1": mw["md1"], "md2": mw["md2"], "n1": mw["n1"], "n2": mw["n2"]})
         if tt:
-            row = tt["welch"] if (lev and lev[3] < .05) else tt["pooled"]
-            res["check"] = {"name": TESTS["t_ind"], "p": row["p"], "agrees": sig_word(row["p"]) == sig}
-    res["spss"] = SPSS["t_ind" if test in ("t_ind", "welch") else "mann_whitney"]
+            row = tt["welch"]
+            res["check"] = {"name": TESTS["welch"], "p": row["p"], "agrees": sig_word(row["p"]) == sig}
+    res["spss"] = SPSS[test]
     return res
 
 
@@ -1748,9 +1752,10 @@ def _many_groups(y, g, names, groups, n_used, force, dropped, how_post=None):
     else:
         test = "anova"
         why.append("A measured amount in three or more groups: a one-way ANOVA compares their means.")
-    if test == "anova" and lev and lev[3] < .05 and not force and an.get("welch"):
-        test = "welch_anova"
-        why.append("Levene’s test shows the groups’ spreads differ (p %s), so Welch’s ANOVA and the Games–Howell comparisons are reported." % p_cell(lev[3]))
+        if an.get("welch"):                              # 11: Welch's by default, as for two groups (Delacre et al. 2019)
+            test = "welch_anova"
+            why.append("Welch’s version and the Games–Howell comparisons are used, because they stay right whether or not the groups are equally spread out.%s" % (
+                " Levene’s test shows that these are not (p %s)." % p_cell(lev[3]) if lev and lev[3] < .05 else ""))
     assumptions = nlines + ([{"name": "Equal variances (Levene’s test)", "result": "F(%s, %s) = %s, %s" % (df_txt(lev[1]), df_txt(lev[2]), num(lev[0]), p_eq(lev[3])),
                               "ok": lev[3] >= .05}] if lev else [])
     dv = _lowl(y["label"])
@@ -1800,7 +1805,8 @@ def _many_groups(y, g, names, groups, n_used, force, dropped, how_post=None):
                          ["Total", num(an["sst"]), an["dfb"] + an["dfw"], "", "", "", ""]], "Note. SS = sum of squares; MS = mean square.")
         else:
             t2 = _table("Welch’s ANOVA of %s by %s" % (dv, gname), ["Statistic", "df1", "df2", "p"],
-                        [[num(F), df_txt(d1), df_txt(d2), p_cell(p)]], "Note. Welch’s test does not assume equal variances.")
+                        [[num(F), df_txt(d1), df_txt(d2), p_cell(p)]], "Note. Welch’s test does not assume equal variances.%s" % (
+                            "" if force else " With equal variances assumed, F(%s, %s) = %s, %s, η² = %s." % (df_txt(an["dfb"]), df_txt(an["dfw"]), num(an["F"]), p_eq(an["p"]), nolead(an["eta2"]))))
         tables = [t1, t2]
         if ph:
             tables.append(_table("%s comparisons of %s" % (post_name, dv), ["Comparison", "Mean difference", "SE", "p", "95% CI"],
@@ -1809,7 +1815,7 @@ def _many_groups(y, g, names, groups, n_used, force, dropped, how_post=None):
         res.update(apa=apa, plain=plain, tables=tables, posthoc=[dict(r, ci=list(r["ci"])) for r in ph],
                    figures={"F": F, "df1": d1, "df2": d2, "p": p, "eta2": an["eta2"], "omega2": an["omega2"], "eta2_ci": D11.eta2_ci(an["F"], an["dfb"], an["dfw"], .90) if an["F"] is not None and an["F"] < 400 else None, "means": an["means"], "sds": an["sds"], "ns": an["ns"]},
                    check={"name": TESTS["kruskal"], "p": kw["p"], "agrees": sig_word(kw["p"]) == sig})
-        res["spss"] = SPSS["anova"]
+        res["spss"] = SPSS[test]
     else:
         sig = sig_word(kw["p"])
         stat = "H(%d) = %s, %s, ε² = %s" % (kw["df"], num(kw["H"]), p_eq(kw["p"]), nolead(kw["eps2"]))
@@ -2771,7 +2777,7 @@ def _describe(spec, cols):
 
 SPSS = {
     "t_ind": ["Analyze → Compare Means → Independent-Samples T Test", "Test Variable: the score; Grouping Variable: the groups (Define Groups)",
-              "Read the row Levene’s test points to: “Equal variances assumed” when its Sig. is .05 or more"],
+              "Read the row “Equal variances assumed”"],
     "mann_whitney": ["Analyze → Nonparametric Tests → Legacy Dialogs → 2 Independent Samples", "Tick Mann-Whitney U; Grouping Variable: the groups"],
     "anova": ["Analyze → Compare Means → One-Way ANOVA", "Options: Descriptive, Homogeneity of variance test, Welch",
               "Post Hoc: Tukey (or Games-Howell when the variances differ)"],
@@ -2796,8 +2802,8 @@ SPSS = {
     "alpha": ["Analyze → Scale → Reliability Analysis", "Model: Alpha; Statistics: Item, Scale if item deleted"],
     "describe": ["Analyze → Descriptive Statistics → Explore", "Plots: Normality plots with tests"],
 }
-SPSS["welch"] = SPSS["t_ind"]
-SPSS["welch_anova"] = SPSS["anova"]
+SPSS["welch"] = SPSS["t_ind"][:2] + ["Read the row “Equal variances not assumed”: that is Welch’s t-test"]
+SPSS["welch_anova"] = SPSS["anova"][:2] + ["Read the table “Robust Tests of Equality of Means” (Welch)", "Post Hoc: Games-Howell"]
 SPSS["fisher"] = SPSS["chi2"]
 
 
