@@ -2052,9 +2052,37 @@ def _promo_active():
     return bool(until and datetime.now(timezone.utc) < until)
 
 
+# 11.2.2 (the owner, 23 Dec 2026: "Make the app free for this email", and his answer "Free for good"): accounts in the Render
+# value FREE_FOR_GOOD_EMAILS (never in the code) have everything, as on the best pass, for good: no payment, no renewal, no
+# end. No points are used up; the day's cap (SCHOLAR_DAY_CAP) is still counted, because their AI work is still paid for.
+# Computed, never written: the account's own plan, bought points and research points stay as they are in the database.
+FREE_FOR_GOOD_EMAILS = {e.strip().lower() for e in os.environ.get("FREE_FOR_GOOD_EMAILS", "").replace(";", ",").split(",") if "@" in e}
+
+
+def _free_for_good(row):
+    try:
+        return bool(FREE_FOR_GOOD_EMAILS) and hasattr(row, "get") and str(row.get("email") or "").strip().lower() in FREE_FOR_GOOD_EMAILS
+    except Exception:
+        return False
+
+
+def _free_good_today_left(row):
+    today = datetime.now(timezone.utc).date()
+    used = int(row.get("day_points_used") or 0) if row.get("day_points_at") == today else 0
+    return max(0, SCHOLAR_DAY_CAP - used)
+
+
 def _with_promo(row):
     """During the promotion a Free account works as Pro (Monthly), until the
-    promotion ends — computed, never written, so nothing needs undoing after."""
+    promotion ends — computed, never written, so nothing needs undoing after.
+    11.2.2: an account free for good works as Year, with no end and the day's points as its pass points."""
+    if row and _free_for_good(row):
+        if row.get("free_for_good"):
+            return row
+        r = dict(row)
+        r.update(plan="year", plan_source="gift", plan_expires_at=None, pass_points=_free_good_today_left(row),
+                 pass_points_given=SCHOLAR_DAY_CAP, research_points=None, pass_research_given=None, free_for_good=True)
+        return r
     if not row or not _promo_active() or effective_plan(row) != "free":
         return row
     r = dict(row)
@@ -2160,7 +2188,7 @@ def _pass_ended(row):
     """8.3: {"plan", "name", "ended_at"} for the pass that has ended, while the account is on Free and for PASS_ENDED_DAYS
     after the end; None otherwise (a pass running, a promotion, nothing ended, or long ago)."""
     try:
-        if not hasattr(row, "get"):
+        if not hasattr(row, "get") or _free_for_good(row):
             return None
         if _pass_expired(row):
             plan, at = row.get("plan"), row.get("plan_expires_at")
@@ -2521,6 +2549,7 @@ def user_row_to_dict(row):
         "packs": _packs_told(), "research_full_points": RESEARCH_FULL,
         "handout_ready": bool(_HANDOUT),                # 9.0: the research handout can be opened and sold
         "is_owner": _is_owner(row),                     # 9.2: can read the answer ratings (OWNER_EMAILS)
+        "free_for_good": bool(row.get("free_for_good")) if hasattr(row, "get") else False,   # 11.2.2: no payment, no end
         "id": row["id"],
         "name": row["name"],
         "email": "" if _is_guest(row) else row["email"],
@@ -3147,6 +3176,8 @@ def _spend_kind(row, source):
             return "owner", 0.0, None
         if source == "trial":
             return "trial", 0.0, "free"
+        if source == "free" or _free_for_good(row):
+            return "gift", 0.0, "year"
         r = _with_promo(row)
         plan = effective_plan(r)
         if source == "pass":
@@ -8656,7 +8687,7 @@ _HANDOUT = _handout_parts()
 def _handout_owned(user):
     if not user:
         return False
-    if _is_owner(user):
+    if _is_owner(user) or _free_for_good(user):
         return True
     conn = get_db()
     try:
@@ -9259,6 +9290,11 @@ def _refund_sage_message(user_row, source="allowance", points=1, research=False,
         conn = get_db()
         conn.autocommit = False
         with conn.cursor() as cur:
+            if source == "free":
+                # 11.2.2: free for good: only the day's count goes back
+                cur.execute("UPDATE users SET day_points_used = GREATEST(day_points_used - %s, 0) WHERE id = %s", (points, user_row["id"]))
+                conn.commit()
+                return
             if source == "credit":
                 cur.execute("UPDATE users SET remy_credits = remy_credits + %s WHERE id = %s", (points, user_row["id"]))
             elif source == "pass":
@@ -9421,6 +9457,17 @@ def _consume_points(user_row, points=1, research=False, in_research=False, no_tr
             cur.execute("SELECT * FROM users WHERE id = %s FOR UPDATE", (user_row["id"],))
             row = _with_promo(cur.fetchone())
             plan = effective_plan(row)
+            if row.get("free_for_good"):
+                # 11.2.2: nothing is taken from the account; only the day's cap is counted
+                today = datetime.now(timezone.utc).date()
+                used_today = int(row.get("day_points_used") or 0) if row.get("day_points_at") == today else 0
+                if used_today + points > SCHOLAR_DAY_CAP:
+                    conn.rollback()
+                    raise PointsError(f"That's today's limit ({SCHOLAR_DAY_CAP} points). It starts again tomorrow. "
+                                      "Everything that runs on your phone keeps working.")
+                cur.execute("UPDATE users SET day_points_used = %s, day_points_at = %s WHERE id = %s", (used_today + points, today, row["id"]))
+                conn.commit()
+                return _Charged("free")
             old_way = plan != "free" and row.get("plan_source") in ("store", "promo") and not (row.get("pass_points") or 0)
             month = _month_start()
             same_month = row.get("free_month") == month
