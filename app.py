@@ -8289,7 +8289,7 @@ PAYSTACK_ON_SALE = ("month", "half", "year")
 # buy them for 98.90 Ghana cedis"): the research handout, bought once and kept (no days, no points)
 HANDOUT_PRICE = 9890
 PAYSTACK_PLANS["handout"] = (HANDOUT_PRICE, 0, 0)
-PLAN_NAMES["handout"] = "Research handout"
+PLAN_NAMES["handout"] = "Research Book"
 # 7.0: what is sold beside the passes. Told to the app under "packs", not "plans": an app from before 7.0 lists every
 # entry of "plans" as a pass.
 PAYSTACK_PACKS = ("research",)
@@ -8514,9 +8514,9 @@ def paystack_initialize():
         return jsonify({"error": "Choose a Scholar pass (Month, Half year or Year) or a full research."}), 400
     user = request.current_user
     if plan == "handout" and not _HANDOUT:
-        return jsonify({"error": "The research handout isn't on sale just yet. Please try again later."}), 503
+        return jsonify({"error": "The Research Book isn't on sale just yet. Please try again later."}), 503
     if plan == "handout" and _handout_owned(user):
-        return jsonify({"error": "You already have the research handout. Open it from Research.", "owned": True}), 409
+        return jsonify({"error": "You already have the Research Book. Open it from Research.", "owned": True}), 409
     if plan in PRO_PLANS and user.get("plan") in PRO_PLANS and _owns_store_plan(user["id"]):
         return jsonify({"error": "You already have Scholar through the App Store or Google Play; manage it there."}), 409
     if _is_guest(user):
@@ -8704,7 +8704,7 @@ def _handout_owned(user):
 def handout_get():
     """The research handout for whoever bought it; otherwise what it holds and its price (402)."""
     if not _HANDOUT:
-        return jsonify({"error": "The research handout isn't ready yet. Please check back soon."}), 503
+        return jsonify({"error": "The Research Book isn't ready yet. Please check back soon."}), 503
     info = {"title": _HANDOUT["title"], "subtitle": _HANDOUT["subtitle"], "price_ghs": HANDOUT_PRICE / 100,
             "contents": [p["title"] for p in _HANDOUT["parts"]], "pay": _paystack_on() and not _from_store_app()}
     if not _handout_owned(request.current_user):
@@ -8781,6 +8781,45 @@ def feedback_summary():
         conn.close()
     r = jsonify({"helpful": t["up"], "not_helpful": t["down"], "reasons": reasons, "recent": recent, "days": 90})
     r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+# 11.3: the Research Book's drawings. The repository is public and the book is sold, so each drawing is kept locked like
+# the text (handout/fig/<name>.enc, the same key) and is sent only to people who own the book.
+_FIG_NAME = re.compile(r"^[a-z0-9-]{1,40}$")
+
+
+def _handout_fig(name):
+    base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "handout", "fig")
+    plain = os.path.join(base, name + ".png")
+    if os.path.exists(plain):  # local tests only; never committed (.gitignore)
+        with open(plain, "rb") as fh:
+            return fh.read()
+    locked = os.path.join(base, name + ".enc")
+    if not HANDOUT_KEY or not os.path.exists(locked):
+        return None
+    try:
+        from cryptography.fernet import Fernet
+        with open(locked, "rb") as fh:
+            return Fernet(HANDOUT_KEY.encode()).decrypt(fh.read())
+    except Exception as e:
+        logger.warning(f"Handout: couldn't unlock a drawing ({e.__class__.__name__}).")
+        return None
+
+
+@app.route("/api/handout/fig/<name>.png", methods=["GET", "OPTIONS"])
+@limiter.limit("600 per hour", key_func=_account_or_ip_key)
+@auth_required
+def handout_fig(name):
+    if not _FIG_NAME.match(name or ""):
+        return jsonify({"error": "That drawing isn't in the Research Book."}), 404
+    if not _handout_owned(request.current_user):
+        return jsonify({"error": "The drawings open once the Research Book is yours."}), 402
+    data = _handout_fig(name)
+    if data is None:
+        return jsonify({"error": "That drawing isn't in the Research Book."}), 404
+    r = app.response_class(data, mimetype="image/png")
+    r.headers["Cache-Control"] = "private, max-age=86400"
     return r
 
 
