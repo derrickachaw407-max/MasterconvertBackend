@@ -73,6 +73,7 @@ import analyze11 as _az11                          # 11: agreement of raters, eq
 import check11 as _ck11                            # 11: what to look at in a file of answers before any test
 import design11 as _ds11                           # 11: survey and interview questions that would spoil a study
 import search11 as _search11                       # 11: the words a paper search is made of, in any language
+import find12 as _find12                           # 12: a long title searched by its subject's words, widened step by step
 import sure11 as _sure11                           # 11: how sure a result is, and why
 import money82 as _m82                             # 8.2: what AI work really costs, and the room for work nobody paid for
 import plan86 as _plan86                           # 8.6: Ramz's planner by rules (no AI)
@@ -3870,7 +3871,7 @@ _S2_LOCK = os.path.join(tempfile.gettempdir(), "docente-s2.lock")
 _S2_BUSY = "Semantic Scholar was busy (one request a second), so the other sources were used"
 
 
-def _s2_slot(max_wait=1.2):
+def _s2_slot(max_wait=2.5):
     """Waits for this server's next turn at Semantic Scholar. False when no turn comes within
     max_wait seconds — the caller then goes on without it."""
     import fcntl
@@ -4096,6 +4097,13 @@ for _k in dir(_cf):
 _futures.ThreadPoolExecutor = _CtxPool
 
 OPENALEX_API_KEY = os.environ.get("OPENALEX_API_KEY", "").strip()
+# 12: whether each index's key is set (never its value), so the log shows why an index refuses often
+logger.info("Papers: OpenAlex key %s; Semantic Scholar key %s", "set" if OPENALEX_API_KEY else "not set",
+                                 "set" if SEMANTIC_SCHOLAR_API_KEY else "not set")
+# 12: what the person is told when the paper indexes refused (not "no papers": nothing is known about the papers then)
+PAPERS_BUSY = ("The paper search is busy right now, so Ramz couldn’t look for papers on this topic. Please try again in a minute. "
+               "Nothing was taken.")
+PAPERS_BUSY_SHORT = "The paper search is busy right now. Please try again in a minute."
 _PAPER_TIMEOUT = 9
 _PAPER_UA = {"User-Agent": "Academic-Home/3.4 (study app; https://acadhome.vercel.app)"}
 _PAPER_STOP = set((
@@ -4372,6 +4380,36 @@ def _kind_epmc(types):
     return "article"
 
 
+# 12: the paper indexes refuse a burst ("HTTP 429"): each process asks each index a few at a time, a little apart, and asks
+# once more after a short pause when it is refused (its Retry-After, at most 4 seconds).
+_IDX_GATE = {"OpenAlex": (_threading.BoundedSemaphore(2), 0.2), "Europe PMC": (_threading.BoundedSemaphore(3), 0.1)}
+_IDX_NEXT = {k: [0.0] for k in _IDX_GATE}
+_IDX_LOCK = _threading.Lock()
+
+
+def _index_get(name, url, params):
+    """requests.get to a paper index, spaced, with one more try after a refusal (429 or 503)."""
+    sem, gap = _IDX_GATE[name]
+    for attempt in (0, 1):
+        with sem:
+            with _IDX_LOCK:
+                now = time.time()
+                wait = max(0.0, _IDX_NEXT[name][0] - now)
+                _IDX_NEXT[name][0] = max(now, _IDX_NEXT[name][0]) + gap
+            if wait:
+                time.sleep(wait)
+            resp = requests.get(url, params=params, headers=_PAPER_UA, timeout=_PAPER_TIMEOUT)
+        if resp.status_code not in (429, 503) or attempt:
+            return resp
+        try:
+            pause = float(resp.headers.get("Retry-After") or 0)
+        except (TypeError, ValueError):
+            pause = 0.0
+        logger.warning(f"Papers: {name} asked the app to wait ({resp.status_code}); asking once more")
+        time.sleep(min(4.0, max(1.5, pause)) + random.random() * 0.8)
+    return resp
+
+
 def _openalex_papers(query, n, since=None, kinds=None, until=None):
     flt = ("is_oa:true,is_retracted:false" + (f",publication_year:>{since - 1}" if since else "")
            + (f",publication_year:<{until + 1}" if until else ""))
@@ -4382,10 +4420,10 @@ def _openalex_papers(query, n, since=None, kinds=None, until=None):
                         "abstract_inverted_index,biblio,cited_by_count,type"}
     if OPENALEX_API_KEY:
         params["api_key"] = OPENALEX_API_KEY
-    resp = requests.get("https://api.openalex.org/works", params=params, headers=_PAPER_UA, timeout=_PAPER_TIMEOUT)
+    resp = _index_get("OpenAlex", "https://api.openalex.org/works", params)
     if resp.status_code == 400:      # a field name the index no longer knows: ask without choosing fields
         params.pop("select", None)
-        resp = requests.get("https://api.openalex.org/works", params=params, headers=_PAPER_UA, timeout=_PAPER_TIMEOUT)
+        resp = _index_get("OpenAlex", "https://api.openalex.org/works", params)
     if resp.status_code != 200:
         return [], f"OpenAlex HTTP {resp.status_code}"
     out = []
@@ -4465,7 +4503,7 @@ def _epmc_papers(query, n, since=None, kinds=None, until=None):
     q = (f"({query[:250]}) AND OPEN_ACCESS:y AND HAS_PDF:y AND NOT PUB_TYPE:\"retracted publication\""
          + (f" AND PUB_YEAR:[{since or 1000} TO {until or 3000}]" if (since or until) else ""))
     params = {"query": q, "format": "json", "resultType": "core", "pageSize": max(n * 2, 12)}
-    resp = requests.get("https://www.ebi.ac.uk/europepmc/webservices/rest/search", params=params, headers=_PAPER_UA, timeout=_PAPER_TIMEOUT)
+    resp = _index_get("Europe PMC", "https://www.ebi.ac.uk/europepmc/webservices/rest/search", params)
     if resp.status_code != 200:
         return [], f"Europe PMC HTTP {resp.status_code}"
     out = []
@@ -4642,7 +4680,63 @@ def _v65_registry(papers, budget=8.0):
     return kept, reg
 
 
-def search_papers(query, max_results=8, since=None, check_links=True, kinds=None, stats=None, until=None, registry=True, also=""):
+def search_papers(query, max_results=8, since=None, check_links=True, kinds=None, stats=None, until=None, registry=True, also="", keep=""):
+    """_search_once, worded for the indexes (12, server/find12.py): a long title is searched by its subject's own words (its
+    study words, year of study and setting out, abbreviations spelled out); a search that finds nothing is widened step by
+    step, and a paper a reworded or wider search finds is kept only when it speaks to the subject. keep: words every search
+    keeps (a level's place, "Ghana"). An index that refused is asked again after a pause; when the indexes still refuse,
+    the reason says so (find12.BUSY), so the person is told the search was busy, not that no paper exists."""
+    query = re.sub(r"\s+", " ", str(query or "")).strip()
+    keep = re.sub(r"\s+", " ", str(keep or "")).strip()
+    if not query:
+        return [], "no topic"
+    the_plan = None
+    if not also:
+        try:
+            the_plan = _find12.plan(query, keep)
+        except Exception as e:
+            logger.warning(f"Papers: the search wasn't reworded ({_why(e)})")
+    rungs = (the_plan or {}).get("rungs") or [query]
+    kw = dict(max_results=max_results, since=since, check_links=check_links, kinds=kinds, until=until, registry=registry, also=also)
+    papers, diag, st, waited, i, tries = [], None, {}, False, 0, 0
+    enough = min(3, max_results)
+    while i < len(rungs) and tries < 4:
+        tries += 1
+        q = rungs[i] if (not keep or keep.lower() in rungs[i].lower()) else rungs[i] + " " + keep
+        wider = bool(the_plan) and (i > 0 or the_plan["rewritten"])
+        st = {}
+        some, diag = _search_once(q, stats=st, fit=(lambda p, P=the_plan: _find12.fits(p, P)) if wider else None, **kw)
+        have = {p.get("doi") or p.get("url") for p in papers}
+        papers += [p for p in some if (p.get("doi") or p.get("url")) not in have][: max_results - len(papers)]
+        if len(papers) >= enough or (papers and not the_plan):
+            break
+        if papers:                           # a few: the next, wider search may add more on the same subject
+            i += 1
+            continue
+        refused = st.get("refused") or []
+        if refused and not waited:
+            waited = True                    # the same search once more, after a pause
+            time.sleep(2.0 + random.random())
+            continue
+        if refused and len(refused) == len(st.get("by_source") or refused):
+            break                            # every index refused: a wider search would be refused too
+        i += 1
+    if papers:
+        diag = None
+    elif st.get("refused"):
+        diag = _find12.BUSY + ": " + (diag or "")
+    if stats is not None:
+        stats.update(st)
+        stats["asked"] = query
+        if the_plan and stats.get("query") != query:
+            stats["worded"] = True
+    if the_plan and (the_plan["rewritten"] or i):
+        logger.info("search_papers: a %d-character query searched as %d word(s), step %d -> %d paper(s)", len(query),
+                    len((st.get("query") or "").split()), i + 1, len(papers))
+    return papers, diag
+
+
+def _search_once(query, max_results=8, since=None, check_links=True, kinds=None, stats=None, until=None, registry=True, also="", fit=None):
     """Real, downloadable papers for a topic: [{title, authors, year, venue, doi, pdf, url,
     abstract, ...}] most relevant first, and a reason when there are none. kinds (4.6, Research): the kinds of work
     asked for, passed to the indexes that can filter by them. also (11): the same search in English words, for a question
@@ -4672,12 +4766,19 @@ def search_papers(query, max_results=8, since=None, check_links=True, kinds=None
                 down.append(bool(diag_) and not some)
             if stats is not None and down and all(down):
                 stats.setdefault("silent", []).append(name)      # (11: an index that didn't answer is said in the search record)
+            if stats is not None and not papers and diag and _find12.refused(diag):
+                stats.setdefault("refused", []).append(name)     # (12: it refused or failed, so nothing is known from it)
             for i, p in enumerate(papers):
                 p["_rank"] = i          # its place in that index's own relevance order
             got[name] = papers
             if diag:
                 why.append(diag)
     found = [p for name, _ in order for p in got.get(name, [])]
+    if fit is not None:                  # 12: a reworded or wider search keeps only the papers on the subject
+        n_all = len(found)
+        found = [p for p in found if fit(p)]
+        if stats is not None:
+            stats["off_subject"] = n_all - len(found)
     merged = []
     for p in found:
         twin = next((m for m in merged if _same_work(m, p)), None)
@@ -4774,7 +4875,7 @@ def search_papers(query, max_results=8, since=None, check_links=True, kinds=None
     return papers, (None if papers else ("; ".join(why) or "no open papers with a PDF were found"))
 
 
-def paper_topic_search(text, max_results=8, since=None, until=None, kinds=None, stats=None):
+def paper_topic_search(text, max_results=8, since=None, until=None, kinds=None, stats=None, keep=""):
     """search_papers for what a person wrote: by its topic, and not at all for small talk."""
     query = _search_topic(text)
     if not _worth_searching(query):
@@ -4782,7 +4883,7 @@ def paper_topic_search(text, max_results=8, since=None, until=None, kinds=None, 
     also = _english_words(query)                       # 11: a topic in another language is looked for in English too
     if not query.isascii() or also:
         query = " ".join(_paper_terms(query)[:8]) or query
-    return search_papers(query, max_results=max_results, since=since, stats=stats, **({"also": also} if also else {}), **({"until": until} if until else {}),
+    return search_papers(query, max_results=max_results, since=since, stats=stats, keep=keep, **({"also": also} if also else {}), **({"until": until} if until else {}),
                          **({"kinds": kinds} if kinds else {}))
 
 
@@ -5682,22 +5783,22 @@ def _v75_queries(wide, title, lv, theme=None):
     """The searches for a funnel, side by side: the subject anywhere (the world), then in the continent, its part, the
     country and the place, and the title itself (a theme's own query when given, for the world and the country)."""
     base = theme or wide
-    qs = [(base, False)]
+    qs = [(base, False, "")]
     for k in ("continent", "part", "country"):
         if lv.get(k):
-            qs.append((f"{base if k == 'country' else wide} {lv[k]}", False))
+            qs.append((base if k == 'country' else wide, False, lv[k]))      # 12: the place is kept in every wording
     key = _v75_place_word(lv)
     if key:
-        qs.append((f"{wide} {key}", False))
+        qs.append((wide, False, key))
     if not theme:
         t = _search_topic(title) or title
-        if t.lower() not in {q.lower() for q, _ in qs}:
-            qs.append((title, True))
+        if t.lower() not in {q.lower() for q, _, _k in qs}:
+            qs.append((title, True, ""))
     out, seen = [], set()
-    for q, topic in qs:
-        if q.lower() not in seen:
-            seen.add(q.lower())
-            out.append((q, topic))
+    for q, topic, keep in qs:
+        if (q.lower(), keep.lower()) not in seen:
+            seen.add((q.lower(), keep.lower()))
+            out.append((q, topic, keep))
     return out
 
 
@@ -10800,6 +10901,8 @@ def _word_cited(ask, text, title, started):
     if not papers:
         if diag == "not a topic":
             return {"plain": ""}
+        if _find12.busy(diag):
+            return {"plain": "The paper search was busy, so nothing in this is cited. Try again in a minute, or check every statement before you use it."}
         return {"plain": "No papers were found for this, so nothing in it is cited. Check every statement before you use it."}
     sources = enrich_sources(papers, "apa")
     system = ("You are Ramz, the writing helper inside Academic-Home's Word editor, used by students and tutors. Write what the "
@@ -15994,23 +16097,26 @@ def _prop_block(sources):
 
 def _prop_find(find_raw, queries, n_each):
     """Several searches side by side, their papers in turn (the first of each, then the second…), so that every search
-    is represented when the list is cut. queries: [(text, is_a_topic)]. Returns (papers, the first search's diagnosis)."""
+    is represented when the list is cut. queries: [(text, is_a_topic)] or [(text, is_a_topic, place kept in every wording)].
+    Returns (papers, the first search's diagnosis; 12: find12.BUSY's when nothing came and an index refused)."""
     results = [None] * len(queries)
 
     def run(i):
         try:
-            return find_raw(queries[i][0], n_each, queries[i][1])
+            q = queries[i]
+            return find_raw(q[0], n_each, q[1], keep=q[2]) if len(q) > 2 and q[2] else find_raw(q[0], n_each, q[1])
         except Exception as e:
             logger.warning(f"Proposal: a paper search didn't run ({_why(e)})")
             return [], "failed"
     if len(queries) == 1:
         results[0] = run(0)
     else:
-        with _futures.ThreadPoolExecutor(max_workers=min(6, len(queries))) as pool:
+        # 12: three at a time (each asks three indexes), so the indexes aren't asked for a burst they refuse
+        with _futures.ThreadPoolExecutor(max_workers=min(3, len(queries))) as pool:
             jobs = {pool.submit(run, i): i for i in range(len(queries))}
             for job, i in jobs.items():
                 try:
-                    results[i] = job.result(timeout=70)
+                    results[i] = job.result(timeout=90)
                 except Exception:
                     results[i] = ([], "failed")
     out, k = [], 0
@@ -16019,6 +16125,10 @@ def _prop_find(find_raw, queries, n_each):
             if r and k < len(r[0]):
                 out.append(r[0][k])
         k += 1
+    if not out:
+        busy = next((r[1] for r in results if r and _find12.busy(r[1])), None)
+        if busy:
+            return out, busy
     return out, (results[0][1] if results and results[0] else None)
 
 
@@ -16105,6 +16215,8 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
         found, diag = _prop_find(find_raw, queries, (8 if depth == "short" else 10) if len(queries) > 4 else (10 if depth == "short" else 12))
         sources, usable = _prop_sources(prev, found, style, pool_n, read_topic=(title or None) if strong else None)
         if not usable:
+            if _find12.busy(diag):
+                raise ConversionError(PAPERS_BUSY)
             raise ConversionError("Ramz found no papers it can open for this topic, so it can’t write the background honestly. "
                                   "Try wording the topic a little differently, or allow older papers. Nothing was taken.")
         funnel = _v75_on(lv)
@@ -16208,16 +16320,18 @@ def _proposal_write(data, plan, style, cite_plan, CS, find_raw, note, started):
             wide = _search_topic(_prop.wide_topic(plan)) or title
             qs = []
             for t in mine:
-                qs += [(t["q"], False)] + ([(f"{t['q']} {lv['country']}", False)] if lv.get("country") else [])
+                qs += [(t["q"], False, "")] + ([(t["q"], False, lv["country"])] if lv.get("country") else [])
             word = _v75_place_word(lv)
-            for extra_q in [f"{wide} {lv[k]}" for k in ("continent", "part") if lv.get(k)] + ([f"{wide} {word}"] if word else []):
-                if extra_q.lower() not in {q.lower() for q, _ in qs}:
-                    qs.append((extra_q, False))
+            for place in [lv[k] for k in ("continent", "part") if lv.get(k)] + ([word] if word else []):
+                if (wide.lower(), place.lower()) not in {(q.lower(), kp.lower()) for q, _, kp in qs}:
+                    qs.append((wide, False, place))
             found, diag = _prop_find(find_raw, qs, 5 if len(qs) > 8 else 6)
         else:
             found, diag = _prop_find(find_raw, [(t["q"], False) for t in mine] or [(title, True)], 6 if len(mine) > 3 else 8)
         sources, usable = _prop_sources(prev, found, style, pool_n + (4 if funnel else 0), read_topic=(title or None) if strong else None)
         if not usable and not any(s.get("abstract") for s in sources):
+            if _find12.busy(diag):
+                raise ConversionError(PAPERS_BUSY)
             raise ConversionError("Ramz found no papers it can open for this part of the literature. Try again in a moment, "
                                   "or allow older papers. Nothing was taken.")
         P = D["theme_paras"]
@@ -17300,32 +17414,32 @@ def write_endpoint():
     def _figures_more(text, have):
         """6.2: papers that give the figures, the world's and the place's (two more searches side by side), not already found.
         7.5: with a research setting, one search for each level (the world, the continent, its part, the country, the place)."""
-        qs = [text + " prevalence worldwide"]
+        qs = [(text, "prevalence worldwide")]
         cap = WRITE_FIGURE_PAPERS
         try:
             if write_lv is not None:
                 low = text.lower()
                 for k in ("continent", "part", "country"):
                     if write_lv.get(k) and write_lv[k].lower() not in low:
-                        qs.append(text + " " + write_lv[k])
+                        qs.append((text, write_lv[k]))
                 word = _v75_place_word(write_lv)
                 if word and word.lower() not in low:
-                    qs.append(text + " " + word)
+                    qs.append((text, word))
                 cap = V75_FIGURE_PAPERS
             elif write_place and write_place.lower() not in text.lower():
-                qs.append(text + " " + write_place)
+                qs.append((text, write_place))
         except NameError:
             pass
         got = []
-        def one(q):
+        def one(qk):
             try:
                 st = {}
-                ps, _ = search_papers(q, max_results=6, since=since, kinds=kinds, stats=st, **({"until": until} if until else {}))
+                ps, _ = search_papers(qk[0], max_results=6, since=since, kinds=kinds, stats=st, keep=qk[1], **({"until": until} if until else {}))
                 _v65_merge(note["registry"], st.get("registry"))
                 return [p for p in ps if (p.get("kind") or "article") in kinds]
             except Exception:
                 return []
-        with _futures.ThreadPoolExecutor(max_workers=min(6, len(qs))) as pool:
+        with _futures.ThreadPoolExecutor(max_workers=min(3, len(qs))) as pool:
             lists = list(pool.map(one, qs))
         k = 0                                   # in turn, so every level's search is represented when the list is cut
         while any(k < len(ps) for ps in lists) and len(got) < cap:
@@ -17337,12 +17451,13 @@ def write_endpoint():
             k += 1
         return got[:cap]
 
-    def _find_raw(text, n=None, topic=True, figures=False):
-        """The same papers before they are given their citations (5.4: a proposal joins several searches into one list)."""
+    def _find_raw(text, n=None, topic=True, figures=False, keep=""):
+        """The same papers before they are given their citations (5.4: a proposal joins several searches into one list).
+        keep (12): a level's place, kept in every wording of the search."""
         n = n or n_sources
         look = paper_topic_search if topic else search_papers
         st = {}
-        papers, diag = look(text, max_results=n, since=since, kinds=kinds, stats=st, **({"until": until} if until else {}))
+        papers, diag = look(text, max_results=n, since=since, kinds=kinds, stats=st, keep=keep, **({"until": until} if until else {}))
         _v65_merge(note["registry"], st.get("registry"))
         papers = [p for p in papers if (p.get("kind") or "article") in kinds]
         if figures and papers:
@@ -17352,7 +17467,7 @@ def write_endpoint():
                 logger.info(f"Research writing: the search for figures didn't add papers ({e.__class__.__name__})")
         if (since or until) and len(papers) < 3 and diag != "not a topic":
             st = {}
-            older, _ = look(text, max_results=n, kinds=kinds, stats=st)
+            older, _ = look(text, max_results=n, kinds=kinds, stats=st, keep=keep)
             _v65_merge(note["registry"], st.get("registry"))
             older = [p for p in older if (p.get("kind") or "article") in kinds]
             have = {p["url"] for p in papers}
@@ -17985,6 +18100,8 @@ def guide_statements():
         papers += [p for p in more if (p.get("doi") or p["title"]) not in seen]
     papers = [p for p in papers if (p.get("doi") or p.get("url") or "") not in exclude and p.get("abstract")][:GUIDE_PAPERS]
     if not papers:
+        if _find12.busy(diag):
+            return jsonify({"error": PAPERS_BUSY_SHORT, "busy": True}), 404      # (the status the app already shows as a message)
         return jsonify({"error": "No open papers with a PDF and an abstract were found for that. Try other words, or a wider topic.",
                         "no_papers": True}), 404
     # 4.5.1: a paper whose first author shares a surname with one already cited in the page would need the page's own
