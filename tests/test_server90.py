@@ -54,7 +54,9 @@ with conn.cursor() as cur:
 conn.commit(); conn.close()
 # the handout
 r = c.get("/api/handout", headers=H)
-d = r.get_json(); ok(r.status_code == 402 and d["price_ghs"] == 98.9 and len(d["contents"]) == 17 and "parts" not in d, "handout locked %s %s" % (r.status_code, d.get("contents", [])[:3]))
+d = r.get_json(); ok(r.status_code == 402 and d["price_ghs"] == 98.9 and len(d["contents"]) == 27 and "parts" not in d, "handout locked %s %s" % (r.status_code, d.get("contents", [])[:3]))
+r = c.get("/api/handout/fig/map.png", headers=H)
+ok(r.status_code == 402, "a drawing stays locked before buying %s" % r.status_code)
 calls = []
 def fake_paystack(method, path, payload=None, timeout=20):
     calls.append((method, path, payload))
@@ -71,12 +73,18 @@ r = c.post("/api/paystack/verify", json={"reference": ref}, headers=H)
 ok(r.status_code == 200 and r.get_json()["status"] == "success", "payment verified %s" % r.get_json())
 pts = r.get_json()["user"].get("points")
 r = c.get("/api/handout", headers=H)
-d = r.get_json(); ok(r.status_code == 200 and d["owned"] and len(d["parts"]) == 17 and d["parts"][1]["title"] == "Academic-Home at each step" and d["parts"][2]["title"].startswith("Part 1"), "handout opens")
-# 9.3: the handout shows the app; its pictures are the web app's own files (/handout/*.webp), made with made-up data
+d = r.get_json(); ok(r.status_code == 200 and d["owned"] and len(d["parts"]) == 27 and d["title"] == "Research Book" and d["parts"][0]["title"] == "How to use this book" and d["parts"][1]["title"].startswith("Part 1") and d["parts"][-1]["title"].startswith("Appendix D"), "the Research Book opens")
+# 11.3: the book's 15 drawings are locked like the text and open only for people who own it
 import re as _re
-pics = _re.findall(r"!\[([^\]]+)\]\((/handout/[a-z-]+\.webp)\)", d["parts"][1]["md"])
-ok(len(pics) == 5 and all(c for c, _ in pics), "the app part has 5 pictures, each with a caption %s" % pics)
-ok("Yamane" in json.dumps(d), "chapters hold their text")
+figs = _re.findall(r"!\[([^\]]+)\]\(fig/([a-z0-9-]+)\.png\)", json.dumps(d))
+ok(len(figs) == 15 and all(c for c, _ in figs), "15 drawings, each with a caption %s" % len(figs))
+r = c.get("/api/handout/fig/%s.png" % figs[0][1], headers=H)
+ok(r.status_code == 200 and r.data[:8] == b"\x89PNG\r\n\x1a\n" and r.headers["Content-Type"] == "image/png", "an owner gets a drawing %s" % r.status_code)
+r = c.get("/api/handout/fig/..%2Fresearch-handout.png", headers=H)
+ok(r.status_code == 404, "only drawings by name %s" % r.status_code)
+r = c.get("/api/handout/fig/nope.png", headers=H)
+ok(r.status_code == 404, "a missing drawing says so %s" % r.status_code)
+ok("sample size" in json.dumps(d).lower() and "Glossary" in json.dumps(d), "the parts hold their text")
 r = c.post("/api/paystack/initialize", json={"plan": "handout"}, headers=H)
 ok(r.status_code == 409, "not sold twice")
 r = c.post("/api/paystack/verify", json={"reference": ref}, headers=H)

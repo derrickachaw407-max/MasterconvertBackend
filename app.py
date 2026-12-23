@@ -8784,6 +8784,45 @@ def feedback_summary():
     return r
 
 
+# 11.3: the Research Book's drawings. The repository is public and the book is sold, so each drawing is kept locked like
+# the text (handout/fig/<name>.enc, the same key) and is sent only to people who own the book.
+_FIG_NAME = re.compile(r"^[a-z0-9-]{1,40}$")
+
+
+def _handout_fig(name):
+    base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "handout", "fig")
+    plain = os.path.join(base, name + ".png")
+    if os.path.exists(plain):  # local tests only; never committed (.gitignore)
+        with open(plain, "rb") as fh:
+            return fh.read()
+    locked = os.path.join(base, name + ".enc")
+    if not HANDOUT_KEY or not os.path.exists(locked):
+        return None
+    try:
+        from cryptography.fernet import Fernet
+        with open(locked, "rb") as fh:
+            return Fernet(HANDOUT_KEY.encode()).decrypt(fh.read())
+    except Exception as e:
+        logger.warning(f"Handout: couldn't unlock a drawing ({e.__class__.__name__}).")
+        return None
+
+
+@app.route("/api/handout/fig/<name>.png", methods=["GET", "OPTIONS"])
+@limiter.limit("600 per hour", key_func=_account_or_ip_key)
+@auth_required
+def handout_fig(name):
+    if not _FIG_NAME.match(name or ""):
+        return jsonify({"error": "That drawing isn't in the Research Book."}), 404
+    if not _handout_owned(request.current_user):
+        return jsonify({"error": "The drawings open once the Research Book is yours."}), 402
+    data = _handout_fig(name)
+    if data is None:
+        return jsonify({"error": "That drawing isn't in the Research Book."}), 404
+    r = app.response_class(data, mimetype="image/png")
+    r.headers["Cache-Control"] = "private, max-age=86400"
+    return r
+
+
 @app.route("/api/paystack/sync", methods=["POST", "OPTIONS"])
 @limiter.limit("30 per hour", key_func=_account_or_ip_key)
 @auth_required
