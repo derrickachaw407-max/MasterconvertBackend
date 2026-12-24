@@ -77,6 +77,7 @@ import find12 as _find12                           # 12: a long title searched b
 import sure11 as _sure11                           # 11: how sure a result is, and why
 import money82 as _m82                             # 8.2: what AI work really costs, and the room for work nobody paid for
 import plan86 as _plan86                           # 8.6: Ramz's planner by rules (no AI)
+import sessions116 as _ses                         # 11.6: signed-in sessions, known devices and sign-in counts
 import contextvars as _cv
 
 # Load LibreOffice into memory in the background as each worker starts, so
@@ -118,7 +119,7 @@ Compress(app)
 def _client_ip():
     """The visitor's own address. Render's edge sets True-Client-IP to it (replacing any value a visitor sends);
     elsewhere (a computer, the tests) the connection's own address."""
-    v = (request.headers.get("True-Client-IP") or request.headers.get("CF-Connecting-IP") or "").strip()
+    v = (request.headers.get("CF-Connecting-IP") or request.headers.get("True-Client-IP") or "").strip()     # 11.6: the edge's own first
     if v and len(v) <= 45 and re.fullmatch(r"[0-9A-Fa-f:.]+", v):
         return v
     return get_remote_address()
@@ -335,21 +336,16 @@ def safe_download_name(original_filename, fallback="download"):
 # root plus either ending, covering both brand generations at once. That
 # way neither a future suffix change nor another rebrand locks everyone
 # out again.
-# Any *.vercel.app address is accepted. Every Vercel upload can land on a new
-# address — docently-1, docente-1-dusky, and "manifest-2"/"manifest-3" when a
-# project got named after the first file dragged in — and each time the old
-# name-based rule refused it, so logins failed with "Couldn't connect" until
-# the permanent link was re-pointed. This is safe for this app: sign-in
-# travels as a token in the Authorization header (never a cookie) and a site
-# can only read its own stored token, so another website can't act as a
-# student even when its requests are accepted — the name rule was never
-# guarding accounts, only blocking our own new uploads. A future custom
-# domain can be added with EXTRA_ALLOWED_ORIGINS.
-_ALLOWED_ORIGIN_PATTERN = re.compile(r"^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.vercel\.app$")
+# 11.6: the app's own addresses, by name, and its own previews (Vercel names them <project>-<what>-<team>.vercel.app).
+# Every other address only sends people on to acadhome.vercel.app. A custom domain, or any address missing here, is
+# added on Render with EXTRA_ALLOWED_ORIGINS: no code change is needed.
+_ALLOWED_ORIGIN_PATTERN = re.compile(r"^https://academic-home-[a-z0-9-]{1,60}-master-mind-ideas\.vercel\.app$")
 ALLOWED_ORIGINS = {
     "https://acadhome.vercel.app",       # 3.15: the one address
     "https://getdocente.vercel.app",
     "https://docently.vercel.app",
+    "https://docently-1.vercel.app",
+    "https://docente-1-dusky.vercel.app",
     "https://masterconvert-tau.vercel.app",
 }
 # Additional origins can be added without a code change via this env var
@@ -931,8 +927,7 @@ def init_db():
                 )
             """)
             # 7.9 (signing in, safely): what happened at sign-in, counted per account and kept two days (wrong passwords,
-            # codes sent, reset emails); one sign-in code waiting per account (its code and its ticket kept as keyed
-            # hashes); the phones and computers a person chose to remember for two-step sign-in (a keyed hash of the
+            # codes sent, reset emails); the phones and computers a person chose to remember for two-step sign-in (a keyed hash of the
             # app's own random device id). Two-step sign-in is off until the person turns it on.
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS auth_events (
@@ -944,18 +939,6 @@ def init_db():
             """)
             cur.execute("CREATE INDEX IF NOT EXISTS auth_events_user_kind ON auth_events (user_id, kind, at)")
             cur.execute("""
-                CREATE TABLE IF NOT EXISTS login_codes (
-                    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-                    code_hash TEXT NOT NULL,
-                    ticket_hash TEXT NOT NULL UNIQUE,
-                    why TEXT NOT NULL,
-                    device_hash TEXT,
-                    expires_at TIMESTAMPTZ NOT NULL,
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    sent_at TIMESTAMPTZ NOT NULL DEFAULT now()
-                )
-            """)
-            cur.execute("""
                 CREATE TABLE IF NOT EXISTS trusted_devices (
                     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                     device_hash TEXT NOT NULL,
@@ -964,6 +947,7 @@ def init_db():
                 )
             """)
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS two_step BOOLEAN NOT NULL DEFAULT FALSE")
+            _ses.ensure(cur)                   # 11.6: sessions, known devices, waiting sign-in codes
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS paystack_payments (
                     reference TEXT PRIMARY KEY,
@@ -1330,19 +1314,63 @@ def generate_promo_code():
     return "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(10))
 
 
-def make_token(user_id, version=0):
-    return _serializer.dumps({"user_id": user_id, "v": int(version or 0)})
+def make_token(user_id, version=0, sid=None):
+    data = {"user_id": user_id, "v": int(version or 0)}
+    if sid:
+        data["s"] = sid              # 11.6: the sign-in this token belongs to (sessions116)
+    return _serializer.dumps(data)
 
 
-def _token_for(row):
-    return make_token(row["id"], row.get("token_version") if hasattr(row, "get") else 0)
-
-
-def _token_version(token):
+def _token_for(row, how, signed_at=None):
+    """11.6: a new sign-in for this account, on the phone or computer that asks, and its token."""
+    dh = _device_hash(request.headers.get("X-Device", ""))
+    conn = get_db()
     try:
-        return int((_serializer.loads(token, max_age=TOKEN_MAX_AGE) or {}).get("v") or 0)
+        with conn.cursor() as cur:
+            sid = _ses.start(cur, row["id"], row.get("token_version"), how, dh, signed_at)
+            _ses.know_device(cur, row["id"], dh)
+    finally:
+        conn.close()
+    return make_token(row["id"], row.get("token_version"), sid)
+
+
+def _token_anew(row):
+    """After every sign-in of this account ended: a new token for the phone that asked, so a copy of the one it had opens
+    nothing either. It is the same sign-in carrying on: its time stays as it was (_fresh_sign_in)."""
+    return _token_for(row, "kept", getattr(request, "signed_at", None))
+
+
+def _token_parts(token):
+    """What a token signed here says: (account id, version, session name, when it was made), or four times nothing."""
+    try:
+        data, at = _serializer.loads(token, max_age=TOKEN_MAX_AGE, return_timestamp=True)
+        return data["user_id"], int(data.get("v") or 0), data.get("s"), at
     except Exception:
-        return 0
+        return None, 0, None, None
+
+
+def _signed_in(token):
+    """The account a token signs in, as its row (with _signed_at and _sid), or None and why not."""
+    uid, version, sid, at = _token_parts(token) if token else (None, 0, None, None)
+    if not uid:
+        return None, "Not authenticated"
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            row = _ses.ask(cur, uid, token, sid)
+    finally:
+        conn.close()
+    if not row:
+        return None, "Not authenticated"
+    if not _ses.alive(row, sid, version):
+        return None, "You were signed out — please log in again."
+    row["_sid"], row["_signed_at"] = sid, row.get("_s_at") or at
+    return row, None
+
+
+def _bearer():
+    h = request.headers.get("Authorization", "")
+    return h.split(" ", 1)[1].strip() if h.startswith("Bearer ") else None
 
 
 def verify_token(token):
@@ -1484,13 +1512,13 @@ def _email_send_result(ok, err=None, to=None):
         return
     kind = _send_failure_kind(err)
     if kind == "auth":
-        return _email_refused(str(err)[:120])
+        return _email_refused(_why(err))
     if kind == "address":
         return
     _EMAIL_FAILS[:] = [f for f in _EMAIL_FAILS if now - f[0] < 600] + [(now, (to or "").lower())]
     if len(_EMAIL_FAILS) >= 3:
         _EMAIL_FAILS.clear()
-        _email_refused(f"{err.__class__.__name__}: {str(err)[:100]}", retry_minutes=15)
+        _email_refused(_why(err), retry_minutes=15)
 
 
 def _email_unreachable(err):
@@ -1679,8 +1707,16 @@ def _cancel_code(cur, user_id):
     cur.execute("UPDATE email_codes SET code_hash = '', expires_at = now() WHERE user_id = %s", (user_id,))
 
 
+def _mail_name(name):
+    """11.6: how an email greets someone: the first word of their name when it is a plain word, never an address, a link or
+    markup (an email can go to an address the person asking for it doesn't own)."""
+    first = (str(name or "").strip().split() or [""])[0].strip(".,;:!")
+    plain = all(unicodedata.category(ch)[0] in "LM" for ch in re.sub(r"(?<=.)['’\-](?=.)", "", first))
+    return first if first and len(first) <= 30 and plain else "there"
+
+
 def _code_email(name, code):
-    first = (str(name or "").strip().split() or ["there"])[0]
+    first = _mail_name(name)
     text = (f"Hi {first},\n\nYour Academic-Home confirmation code is:\n\n    {code}\n\n"
             f"It expires in {EMAIL_CODE_MINUTES} minutes. Enter it in the app to confirm this is your email address.\n\n"
             "If you didn't create an Academic-Home account, you can ignore this email.\n\n— Academic-Home")
@@ -1789,6 +1825,13 @@ LOGIN_THROTTLE_MIN = 15
 LOGIN_CODE_MINUTES = 10
 LOGIN_CODE_TRIES = 5
 LOGIN_CODES_PER_HOUR = 6
+# 11.6: guessing is counted by address, the same for one with an account as for one without, whatever network it comes from.
+LOGIN_CODES_PER_DAY = 15         # codes one address can be sent in a day (a phone it knows has its own count)
+CODE_WRONG_PER_DAY = 15          # wrong codes for one address in a day; then no code is taken until the day has passed
+LOGIN_STOP_AT = 20               # wrong passwords for one address in an hour; then only a code, or a phone it knows, signs in
+LOGIN_STOP_DAY = 60              # and in a day
+REAUTH_WRONG_PER_HOUR = 10       # wrong passwords typed inside the account (to change or delete something)
+FRESH_SIGN_IN_MIN = 15           # an account with no password: how recent its sign-in must be for those things
 LOGIN_CODE_RESEND_S = 45
 RESET_PER_HOUR = 3
 TRUSTED_DEVICE_DAYS = 180
@@ -1806,6 +1849,11 @@ changeme default student students teacher school college university education ac
 remy ghana accra kumasi nigeria lagos africa jesus jesus123 godisgood blessed blessing chelsea arsenal liverpool
 barcelona realmadrid manchester google facebook samsung iphone android
 """.split())
+try:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "passwords116.json"), encoding="utf-8") as _f:
+        _MOST_USED = frozenset(json.load(_f)["passwords"])       # 11.6: the passwords most often tried first
+except (OSError, ValueError, KeyError, TypeError):
+    _MOST_USED = frozenset()
 _PW_RUNS = ("01234567890123456789", "98765432109876543210", "abcdefghijklmnopqrstuvwxyz", "zyxwvutsrqponmlkjihgfedcba",
             "qwertyuiopasdfghjklzxcvbnm", "mnbvcxzlkjhgfdsapoiuytrewq", "1qaz2wsx3edc4rfv5tgb6yhn7ujm8ik9ol0p",
             "1q2w3e4r5t6y7u8i9o0p")
@@ -1818,7 +1866,7 @@ def _weak_password(pw, email="", name=""):
     if len(set(p)) <= 2:
         return "repeat"
     core = re.sub(r"^[\d\W_]+|[\d\W_]+$", "", p)          # "Password123!" -> "password"
-    if p in _COMMON_PASSWORDS or (len(core) >= 4 and core in _COMMON_PASSWORDS):
+    if p in _COMMON_PASSWORDS or p in _MOST_USED or (len(core) >= 4 and core in _COMMON_PASSWORDS):
         return "common"
     if any(p in run for run in _PW_RUNS) or (len(core) >= 6 and any(core in run for run in _PW_RUNS)):
         return "run"
@@ -1866,7 +1914,7 @@ def _auth_tidy(cur, every=40):
     """now and then (1 call in EVERY): what is older than its keeping time goes"""
     if secrets.randbelow(every) == 0:
         cur.execute("DELETE FROM auth_events WHERE at < now() - make_interval(days => %s)", (AUTH_EVENTS_KEEP_DAYS,))
-        cur.execute("DELETE FROM login_codes WHERE expires_at < now() - interval '1 day'")
+        _ses.tidy(cur)
         cur.execute("DELETE FROM trusted_devices WHERE created_at < now() - make_interval(days => %s)", (TRUSTED_DEVICE_DAYS,))
 
 
@@ -1884,21 +1932,31 @@ def _mail_later(to, subject, body):
 
 
 def _security_mail(row, kind, to=None, extra=""):
-    first = (str(row.get("name") or "").strip().split() or ["there"])[0]
+    first = _mail_name(row.get("name"))
     say = {
         "throttle": ("Someone tried to sign in to your Academic-Home account",
-                     "Someone typed a wrong password for your account several times. For a while, signing in also needs a "
-                     "code we send to this email, so a password alone won't open your account.\n\nIf it was you, there is "
+                     "Someone typed a wrong password for your account several times. Signing in now also needs a code we "
+                     "send to this email, so a password alone won't open your account.\n\nIf it was you, there is "
                      "nothing to do. If it wasn't, change your password in Academic-Home (Your account, Sign-in and security)."),
         "password": ("Your Academic-Home password was changed",
                      "Your password was just changed, and every other phone or computer was signed out.\n\nIf you didn't "
                      f"do this, reset your password now (“Forgot password?” on the sign-in screen) and write to {SUPPORT_ADDRESS}."),
+        "password_reset": ("Your Academic-Home password was changed",
+                           "Your password was just changed with a link sent to this email, and every phone or computer was "
+                           f"signed out.\n\nIf you didn't do this, write to {SUPPORT_ADDRESS} straight away."),
         "two_step_on": ("Two-step sign-in is on",
                         "Two-step sign-in is now on for your account: signing in with your password on a new phone or "
                         "computer also needs a code we send to this email.\n\nIf you didn't turn it on, change your password."),
         "two_step_off": ("Two-step sign-in is off",
                          "Two-step sign-in was turned off for your account.\n\nIf you didn't do this, change your password "
                          "now and turn it back on (Your account, Sign-in and security)."),
+        "new_device": ("New sign-in to your Academic-Home account",
+                       "Your account was just signed in to with your password on a phone or computer it hasn't been used on "
+                       "before.\n\nIf it was you, there is nothing to do. If it wasn't, change your password in Academic-Home "
+                       "(Your account, Sign-in and security): every other phone and computer is signed out when you do."),
+        "two_step_ask": ("Signing in to Academic-Home",
+                         "A sign-in code was asked for your account. Two-step sign-in is on, so sign in with your password: a "
+                         "code follows it.\n\nIf you weren't signing in, there is nothing to do."),
         "email_changed": ("Your Academic-Home email was changed",
                           f"Your account's email address was changed to {extra}, so this address won't be used for it any "
                           f"more.\n\nIf you didn't do this, write to {SUPPORT_ADDRESS} straight away."),
@@ -1908,7 +1966,7 @@ def _security_mail(row, kind, to=None, extra=""):
 
 
 def _login_code_email(name, code, why):
-    first = (str(name or "").strip().split() or ["there"])[0]
+    first = _mail_name(name)
     reason = ("Someone typed a wrong password for your account several times, so signing in needs this code too."
               if why == "throttle" else "You asked to sign in with a code instead of your password." if why == "email"
               else "Two-step sign-in is on for your account.")
@@ -1930,62 +1988,112 @@ def _login_code_email(name, code, why):
     return text, page
 
 
-def _send_login_code(row, why, device_hash=None, ticket_hash=None):
-    """A fresh sign-in code by email, replacing any earlier one. A new sign-in makes a new ticket; "send a new code" keeps
-    the ticket it was given (TICKET_HASH). Returns (ticket or None, None) or (None, (message, status, retry_after))."""
-    if not _email_ready():
-        return None, ("We can't send your sign-in code right now. Please try again in a few minutes.", 503, 0)
-    uid = row["id"]
-    ticket = None
+def _who(email):
+    """An address as the sign-in counts keep it: a keyed hash."""
+    return hmac.new((SECRET_KEY or "docente").encode(), f"who:{str(email or '').strip().lower()}".encode(), hashlib.sha256).hexdigest()
+
+
+def _known_device(row):
+    """Whether this account has signed in on the phone or computer that is asking."""
+    d = request.headers.get("X-Device", "")
+    dh = _device_hash(d)
+    if not dh:
+        return False
     conn = get_db()
     try:
         with conn.cursor() as cur:
-            if _auth_count(cur, uid, "login_code", 60) >= LOGIN_CODES_PER_HOUR:
-                return None, ("That's a lot of sign-in codes in an hour. Please wait a little, then try again.", 429, 600)
-            if ticket_hash is None:
-                ticket = secrets.token_urlsafe(24)
-                th = hashlib.sha256(ticket.encode()).hexdigest()
-            else:
-                th = ticket_hash
-            code = f"{secrets.randbelow(1000000):06d}"
-            cur.execute(
-                "INSERT INTO login_codes (user_id, code_hash, ticket_hash, why, device_hash, expires_at, attempts, sent_at) "
-                "VALUES (%s, %s, %s, %s, %s, now() + make_interval(mins => %s), 0, now()) ON CONFLICT (user_id) DO UPDATE SET "
-                "code_hash = EXCLUDED.code_hash, ticket_hash = EXCLUDED.ticket_hash, why = EXCLUDED.why, "
-                "device_hash = COALESCE(EXCLUDED.device_hash, login_codes.device_hash), expires_at = EXCLUDED.expires_at, "
-                "attempts = 0, sent_at = now()",
-                (uid, _login_code_hash(uid, code, th), th, why, device_hash, LOGIN_CODE_MINUTES))
-            _auth_event(cur, uid, "login_code")
-        conn.commit()
+            return _ses.device_known(cur, row["id"] if row else 0, dh, d)
     finally:
         conn.close()
-    text, page = _login_code_email(row.get("name"), code, why)
+
+
+def _codes_allowed(cur, who, known, kind):
+    """None when another code may go to this address, else (message, status, retry_after). KIND: "login_code" (after the
+    right password) or "email_code" (asked for with the address alone), each counted apart, and apart again for a phone
+    the account knows: nobody else's asking uses up the person's own."""
+    own = "_known" if known else ""
+    if _ses.count(cur, who, "code_wrong" + own, 24 * 60) >= CODE_WRONG_PER_DAY:
+        return "Too many wrong codes today. Please try again tomorrow, or reset your password.", 429, 3600
+    if _ses.count(cur, who, kind + own, 60) >= LOGIN_CODES_PER_HOUR:
+        return "That's a lot of sign-in codes in an hour. Please wait a little, then try again.", 429, 600
+    if _ses.count(cur, who, kind + own, 24 * 60) >= LOGIN_CODES_PER_DAY:
+        return "That's a lot of sign-in codes in a day. Please try again tomorrow.", 429, 3600
+    return None
+
+
+def _send_login_code(row, why, email=None, again=None):
+    """A fresh sign-in code by email. A new sign-in makes a new ticket; "send a new code" (AGAIN: the waiting ticket) keeps
+    its ticket. Returns (ticket or None, None) or (None, (message, status, retry_after)).
+    11.6: a code asked for with an address alone (why "email") is answered the same whether or not the address has an
+    account: the ticket is made and counted either way, and the email goes out beside the answer."""
+    if not _email_ready():
+        return None, ("We can't send your sign-in code right now. Please try again in a few minutes.", 503, 0)
+    email = (row["email"] if row else email or "").strip().lower()
+    who, asked = again["who"] if again else _who(email), why == "email"
+    known = again["known"] if again else _known_device(row)
+    sends = bool(row) and not _is_guest(row) and not (asked and row.get("two_step"))      # else no code can fit this ticket
+    uid = row["id"] if sends else None
+    ticket = None if again else secrets.token_urlsafe(24)
+    th = again["ticket_hash"] if again else hashlib.sha256(ticket.encode()).hexdigest()
+    code = f"{secrets.randbelow(1000000):06d}"
+    code_hash = _login_code_hash(uid, code, th) if sends else secrets.token_hex(32)
+    kind = "email_code" if asked else "login_code"
+    conn = get_db()
     try:
-        send_email(row["email"], f"{code} is your Academic-Home sign-in code", text, page)
-    except Exception as e:
-        logger.warning(f"Couldn't send a sign-in code to user {uid}: {e.__class__.__name__}")
-        _email_send_result(False, e, row["email"])
+        with conn.cursor() as cur:
+            no = _codes_allowed(cur, who, known, kind)
+            if no:
+                return None, no
+            if again:
+                cur.execute("UPDATE login_tickets SET code_hash = %s, expires_at = now() + make_interval(mins => %s), attempts = 0, sent_at = now() "
+                            "WHERE ticket_hash = %s", (code_hash, LOGIN_CODE_MINUTES, th))
+            else:
+                cur.execute("INSERT INTO login_tickets (ticket_hash, user_id, who, code_hash, why, shown, device_hash, known, expires_at) "
+                            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now() + make_interval(mins => %s))",
+                            (th, uid, who, code_hash, why, _mask_email(email), _device_hash(request.headers.get("X-Device", "")), known, LOGIN_CODE_MINUTES))
+            _ses.note(cur, who, kind + ("_known" if known else ""), uid)
+    finally:
+        conn.close()
+    if asked and not sends:
+        if row and row.get("two_step"):
+            _security_mail(row, "two_step_ask")
+        return (ticket or ""), None
+    text, page = _login_code_email(row.get("name"), code, why)
+
+    def send():
+        try:
+            send_email(email, f"{code} is your Academic-Home sign-in code", text, page)
+        except Exception as e:
+            logger.warning(f"Couldn't send a sign-in code to user {uid}: {e.__class__.__name__}")
+            _email_send_result(False, e, email)
+            return False
+        _email_send_result(True)
+        return True
+    if asked:
+        _threading.Thread(target=send, daemon=True).start()
+    elif not send():
         return None, ("We couldn't send your sign-in code just now. Please try again in a moment.", 503, 0)
-    _email_send_result(True)
     return (ticket or ""), None
 
 
-def _login_wrong(row):
-    """A wrong password: counted for the account (or, for an address with no account, the same work done for nobody, so
-    the two take the same time). The account's owner is told once a day when the count reaches LOGIN_THROTTLE_AT."""
+def _login_wrong(row, who):
+    """A wrong password: counted for its address, whether or not that has an account (the same work, so the two take the
+    same time). At LOGIN_THROTTLE_AT the account is guarded: a phone or computer it doesn't know needs a code as well as
+    the password, until its owner has signed in with a code or has a new password. The owner is told, once a day."""
     tell = False
     try:
         conn = get_db()
         try:
             with conn.cursor() as cur:
                 uid = row["id"] if row else None
-                _auth_event(cur, uid, "pw_wrong")
-                n = _auth_count(cur, uid, "pw_wrong", LOGIN_THROTTLE_MIN)
-                if uid and n == LOGIN_THROTTLE_AT and _auth_count(cur, uid, "throttle_mail", 24 * 60) == 0:
-                    _auth_event(cur, uid, "throttle_mail")
-                    tell = True
+                _ses.note(cur, who, "pw_wrong", uid)
+                n = _ses.count(cur, who, "pw_wrong", LOGIN_THROTTLE_MIN)
+                if uid and n >= LOGIN_THROTTLE_AT:
+                    cur.execute("UPDATE users SET sign_in_guard = now() WHERE id = %s AND sign_in_guard IS NULL", (uid,))
+                    if _auth_count(cur, uid, "throttle_mail", 24 * 60) == 0:
+                        _auth_event(cur, uid, "throttle_mail")
+                        tell = True
                 _auth_tidy(cur)
-            conn.commit()
         finally:
             conn.close()
     except Exception as e:
@@ -1995,8 +2103,26 @@ def _login_wrong(row):
         _security_mail(row, "throttle")
 
 
-def _login_step(row, device_id):
+def _login_stopped(who, known):
+    """Too many wrong passwords for this address in the last hour or day: no password is looked at now, right or wrong
+    ("hour", "day" or None). A phone the account knows has room of its own, so someone else's guessing never shuts its
+    owner out, and a code to the email always opens the account."""
+    room = 2 if known else 1
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            if _ses.count(cur, who, "pw_wrong", 60) >= LOGIN_STOP_AT * room:
+                return "hour"
+            return "day" if _ses.count(cur, who, "pw_wrong", 24 * 60) >= LOGIN_STOP_DAY * room else None
+    finally:
+        conn.close()
+
+
+def _login_step(row, device_id, known):
     """the second step this sign-in needs: "throttle" (wrong passwords lately), "two_step" (a device not remembered) or None"""
+    guard = row.get("sign_in_guard")
+    if guard and not known and _email_configured() and (_email_ready() or datetime.now(timezone.utc) - guard < timedelta(days=1)):
+        return "throttle"                       # (while no code can be sent for a day or more, nobody is kept out by it)
     conn = get_db()
     try:
         with conn.cursor() as cur:
@@ -2031,10 +2157,46 @@ def _login_cleared(user_id):
 
 def _keep_only_this_device(cur, user_id, device_id):
     dh = _device_hash(device_id)
+    _ses.forget_devices(cur, user_id, but=dh)
     if dh:
         cur.execute("DELETE FROM trusted_devices WHERE user_id = %s AND device_hash <> %s", (user_id, dh))
     else:
         cur.execute("DELETE FROM trusted_devices WHERE user_id = %s", (user_id,))
+
+
+def _guard_off(cur, user_id):
+    """The owner has shown the account is theirs (a code, a new password): what was held against sign-ins is let go."""
+    cur.execute("UPDATE users SET sign_in_guard = NULL WHERE id = %s AND sign_in_guard IS NOT NULL", (user_id,))
+    cur.execute("DELETE FROM login_tickets WHERE user_id = %s", (user_id,))
+    cur.execute("DELETE FROM auth_events WHERE user_id = %s AND kind IN ('pw_wrong', 'code_wrong', 'code_wrong_known')", (user_id,))
+
+
+def _password_wrong(row, given):
+    """The password asked again inside the account. None when it is right; else "missing", "wrong", or "many" (past
+    REAUTH_WRONG_PER_HOUR wrong ones it isn't looked at)."""
+    given = given if isinstance(given, str) else ""
+    if not given:
+        return "missing"
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            if _auth_count(cur, row["id"], "again_wrong", 60) >= REAUTH_WRONG_PER_HOUR:
+                return "many"
+            if _pw_check(row["password_hash"], given):
+                return None
+            _auth_event(cur, row["id"], "again_wrong")
+            return "wrong"
+    finally:
+        conn.close()
+
+
+MANY_WRONG_SAY = "Too many wrong passwords. Please try again in an hour."
+
+
+def _fresh_sign_in():
+    """This sign-in was made in the last FRESH_SIGN_IN_MIN minutes: asked of an account that has no password to ask for."""
+    at = getattr(request, "signed_at", None)
+    return bool(at) and datetime.now(timezone.utc) - at < timedelta(minutes=FRESH_SIGN_IN_MIN)
 
 
 # ---------- free Pro for everyone (October 2026) ----------
@@ -2060,9 +2222,14 @@ def _promo_active():
 FREE_FOR_GOOD_EMAILS = {e.strip().lower() for e in os.environ.get("FREE_FOR_GOOD_EMAILS", "").replace(";", ",").split(",") if "@" in e}
 
 
+def _address_confirmed(row):
+    """11.6: what goes with an email address waits until the address is confirmed."""
+    return row.get("email_verified") is not False
+
+
 def _free_for_good(row):
     try:
-        return bool(FREE_FOR_GOOD_EMAILS) and hasattr(row, "get") and str(row.get("email") or "").strip().lower() in FREE_FOR_GOOD_EMAILS
+        return bool(FREE_FOR_GOOD_EMAILS) and hasattr(row, "get") and _address_confirmed(row) and str(row.get("email") or "").strip().lower() in FREE_FOR_GOOD_EMAILS
     except Exception:
         return False
 
@@ -2596,22 +2763,11 @@ def auth_required(fn):
     def wrapper(*args, **kwargs):
         if request.method == "OPTIONS":
             return "", 204
-        header = request.headers.get("Authorization", "")
-        token = header.split(" ", 1)[1] if header.startswith("Bearer ") else None
-        user_id = verify_token(token) if token else None
-        if not user_id:
-            return jsonify({"error": "Not authenticated"}), 401
-        conn = get_db()
-        try:
-            with conn.cursor() as cur:
-                cur.execute("SELECT * FROM users WHERE id = %s", (user_id,))
-                row = cur.fetchone()
-        finally:
-            conn.close()
+        row, why = _signed_in(_bearer())
         if not row:
-            return jsonify({"error": "Not authenticated"}), 401
-        if _token_version(token) != (row.get("token_version") or 0):
-            return jsonify({"error": "You were signed out — please log in again."}), 401
+            return jsonify({"error": why}), 401
+        user_id = row["id"]
+        request.current_sid, request.signed_at, request.session_device = row["_sid"], row["_signed_at"], row.get("_s_device")
         if _pass_expired(row):
             # A Pay-per-Use pass has run out: back to Free, in the database
             # and for this request (allowances included).
@@ -3056,7 +3212,7 @@ def _once_logged(cur, user_id):
 
 
 # What an account that hasn't confirmed its email yet may still do.
-_UNCONFIRMED_OK = {"me", "verify_email", "resend_code", "change_email", "delete_account_endpoint", "update_profile"}
+_UNCONFIRMED_OK = {"me", "verify_email", "resend_code", "change_email", "delete_account_endpoint", "update_profile", "logout_everywhere"}
 
 
 # 3.2: what each AI call used, logged as counts with an estimated cost (USD per million tokens; web search per
@@ -3136,7 +3292,7 @@ def _meter_end(_exc):
 
 def _is_owner(row):
     try:
-        return bool(OWNER_EMAILS) and str(row.get("email") or "").strip().lower() in OWNER_EMAILS
+        return bool(OWNER_EMAILS) and _address_confirmed(row) and str(row.get("email") or "").strip().lower() in OWNER_EMAILS
     except Exception:
         return False
 
@@ -6755,7 +6911,7 @@ def add_cors_headers(resp):
     resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
     if resp.mimetype == "application/json":
         resp.headers.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
-    if request.headers.get("Authorization") and "Cache-Control" not in resp.headers:
+    if (request.headers.get("Authorization") or request.path.startswith("/api/auth/")) and "Cache-Control" not in resp.headers:
         resp.headers["Cache-Control"] = "no-store"
     return resp
 
@@ -7127,7 +7283,7 @@ def signup():
     sent = None
     if _needs_verification(row):
         sent, _, _ = _send_verification_code(row)
-    return jsonify({"token": _token_for(row), "user": user_row_to_dict(row), "verify": _verify_info(row, sent)})
+    return jsonify({"token": _token_for(row, "signup"), "user": user_row_to_dict(row), "verify": _verify_info(row, sent)})
 
 
 def _guest_key_hash(key):
@@ -7177,7 +7333,7 @@ def guest_start():
     if row is None:
         return jsonify({"error": "Please try again."}), 409
     logger.info(f"Account {row['id']} started without an email")
-    return jsonify({"token": _token_for(row), "user": user_row_to_dict(row), "guest_key": key})
+    return jsonify({"token": _token_for(row, "guest"), "user": user_row_to_dict(row), "guest_key": key})
 
 
 @app.route("/api/auth/guest/resume", methods=["POST", "OPTIONS"])
@@ -7192,7 +7348,7 @@ def guest_resume():
     row = _guest_by_key(key)
     if not row:
         return jsonify({"error": "This phone's account without an email isn't there any more.", "gone": True}), 404
-    return jsonify({"token": _token_for(row), "user": user_row_to_dict(row), "guest_key": key})
+    return jsonify({"token": _token_for(row, "guest"), "user": user_row_to_dict(row), "guest_key": key})
 
 
 @app.route("/api/auth/guest/email", methods=["POST", "OPTIONS"])
@@ -7242,7 +7398,7 @@ def guest_add_email():
     if _needs_verification(row):
         sent, _, _ = _send_verification_code(row)
     logger.info(f"Account {row['id']} added an email")
-    return jsonify({"token": _token_for(row), "user": user_row_to_dict(row), "verify": _verify_info(row, sent)})
+    return jsonify({"token": _bearer(), "user": user_row_to_dict(row), "verify": _verify_info(row, sent)})      # (the sign-in it has carries on)
 
 
 @app.route("/api/auth/login", methods=["POST", "OPTIONS"])
@@ -7278,34 +7434,42 @@ def login():
     # measurably faster than a wrong-password case, which is exactly
     # the kind of timing gap that lets an attacker enumerate which
     # emails have accounts without ever seeing a password.
+    # 11.6: past LOGIN_STOP_AT wrong passwords in an hour none is looked at, whether or not the address has an account
+    who, known = _who(email), _known_device(row)
+    stopped = _login_stopped(who, known)
+    if stopped:
+        return jsonify({"error": "Too many wrong passwords for this email. Sign in with a code instead, or try again "
+                                 + ("in an hour." if stopped == "hour" else "tomorrow."),
+                        "code_instead": True, "retry_after": 3600}), 429
     stored_hash = (row["password_hash"] if row and row["password_hash"] else _PW_DUMMY)   # 7.9: made as real ones are (same time)
     password_ok = _pw_check(stored_hash, password)
 
     if not row or not row["password_hash"] or not password_ok:
-        _login_wrong(row if row and row["password_hash"] else None)
+        _login_wrong(row if row and row["password_hash"] else None, who)
         return jsonify({"error": "Incorrect email or password"}), 401
 
     # 7.9: a second step when wrong passwords were typed for this account lately, or when two-step sign-in is on and this
     # phone or computer isn't remembered: a code goes to the account's email first. (428 with words: an app from before
     # 7.9 shows them; 7.9 shows its code screen.)
-    device = request.headers.get("X-Device", "")
-    step = _login_step(row, device)
+    step = _login_step(row, request.headers.get("X-Device", ""), known)
     if step:
-        ticket, err = _send_login_code(row, step, _device_hash(device))
+        ticket, err = _send_login_code(row, step)
         if err:
             msg, status, wait = err
             if step == "throttle" and status == 503:
-                msg = f"Too many wrong passwords were typed for this account. Please try again in {LOGIN_THROTTLE_MIN} minutes."
+                msg = "Too many wrong passwords were typed for this account, and we can't send a code right now. Please try again later."
             return jsonify({"error": msg, "retry_after": wait}), status
         return jsonify({"error": f"We sent a sign-in code to {_mask_email(row['email'])}. Close Academic-Home and open it again to enter it.",
                         "code_needed": True, "why": step, "ticket": ticket, "email": _mask_email(row["email"]),
                         "minutes": LOGIN_CODE_MINUTES, "retry_after": LOGIN_CODE_RESEND_S}), 428
     _login_cleared(row["id"])
+    if not known and row.get("email_verified") is not False:
+        _security_mail(row, "new_device")
 
     sent = None
     if _needs_verification(row) and not _active_code(row["id"]):
         sent, _, _ = _send_verification_code(row)
-    return jsonify({"token": _token_for(row), "user": user_row_to_dict(row), "verify": _verify_info(row, sent)})
+    return jsonify({"token": _token_for(row, "password"), "user": user_row_to_dict(row), "verify": _verify_info(row, sent)})
 
 
 @app.route("/api/auth/login-code", methods=["POST", "OPTIONS"])
@@ -7326,12 +7490,12 @@ def login_code():
     if len(code) != 6:
         return jsonify({"error": "Enter the 6-digit code from the email."}), 400
     th = hashlib.sha256(ticket.encode()).hexdigest()
-    row = None
+    row = notice = None
     conn = get_db()
     conn.autocommit = False
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM login_codes WHERE ticket_hash = %s FOR UPDATE", (th,))
+            cur.execute("SELECT * FROM login_tickets WHERE ticket_hash = %s FOR UPDATE", (th,))
             lc = cur.fetchone()
             if not lc or lc["expires_at"] <= datetime.now(timezone.utc):
                 conn.rollback()
@@ -7339,17 +7503,36 @@ def login_code():
             if lc["attempts"] >= LOGIN_CODE_TRIES:
                 conn.rollback()
                 return jsonify({"error": "Too many tries with that code. Sign in again to get a new one.", "expired": True}), 429
+            wrong = "code_wrong" + ("_known" if lc["known"] else "")
+            if _ses.count(cur, lc["who"], wrong, 24 * 60) >= CODE_WRONG_PER_DAY:
+                conn.rollback()
+                return jsonify({"error": "Too many wrong codes today. Please try again tomorrow, or reset your password.", "expired": True}), 429
             if not hmac.compare_digest(lc["code_hash"], _login_code_hash(lc["user_id"], code, th)):
-                cur.execute("UPDATE login_codes SET attempts = attempts + 1 WHERE user_id = %s RETURNING attempts", (lc["user_id"],))
+                cur.execute("UPDATE login_tickets SET attempts = attempts + 1 WHERE ticket_hash = %s RETURNING attempts", (th,))
                 left = max(0, LOGIN_CODE_TRIES - cur.fetchone()["attempts"])
+                _ses.note(cur, lc["who"], wrong, lc["user_id"])
                 conn.commit()
                 more = f" {left} {'try' if left == 1 else 'tries'} left." if left else " Sign in again to get a new one."
                 return jsonify({"error": "That code isn't right. Check the email and try again." + more, "tries_left": left,
                                 "expired": not left}), 400
-            cur.execute("DELETE FROM login_codes WHERE user_id = %s", (lc["user_id"],))
-            cur.execute("DELETE FROM auth_events WHERE user_id = %s AND kind = 'pw_wrong'", (lc["user_id"],))
-            if lc["why"] == "email":                     # 9.0: the code came to this address, so the address is confirmed
-                cur.execute("UPDATE users SET email_verified = TRUE WHERE id = %s", (lc["user_id"],))
+            cur.execute("SELECT * FROM users WHERE id = %s FOR UPDATE", (lc["user_id"],))
+            row = cur.fetchone()
+            if row and _who(row["email"]) != lc["who"]:          # 11.6: the account's address changed since this code was sent
+                conn.rollback()
+                return jsonify({"error": "That code has expired. Sign in again to get a new one.", "expired": True}), 400
+            _guard_off(cur, lc["user_id"])
+            if row and row.get("email_verified") is False:
+                # The code came to this address, so whoever typed it owns the address. 11.6: an account nobody had confirmed
+                # may have been made by someone else: unless this phone or computer is one it was used on, whatever was set
+                # on it before (a password, a Google link, two-step, other sign-ins) goes, and only its owner is signed in.
+                if lc["why"] == "email" and not lc["known"]:
+                    notice = "password_off" if row.get("password_hash") else None
+                    cur.execute("UPDATE users SET password_hash = NULL, google_sub = NULL, two_step = FALSE, pending_email = NULL, "
+                                "token_version = token_version + 1 WHERE id = %s", (row["id"],))
+                    _keep_only_this_device(cur, row["id"], "")
+                    logger.info(f"Account {row['id']}: confirmed by its address's owner; what was set before that is switched off")
+                cur.execute("UPDATE users SET email_verified = TRUE, email_proven = TRUE WHERE id = %s", (row["id"],))
+                cur.execute("DELETE FROM email_codes WHERE user_id = %s", (row["id"],))
             if lc["why"] == "two_step" and data.get("remember") is True and lc.get("device_hash"):
                 cur.execute("INSERT INTO trusted_devices (user_id, device_hash) VALUES (%s, %s) "
                             "ON CONFLICT (user_id, device_hash) DO UPDATE SET created_at = now()", (lc["user_id"], lc["device_hash"]))
@@ -7363,10 +7546,10 @@ def login_code():
         conn.close()
     if not row:
         return jsonify({"error": "This account no longer exists."}), 404
-    sent = None
-    if _needs_verification(row) and not _active_code(row["id"]):
-        sent, _, _ = _send_verification_code(row)
-    return jsonify({"token": _token_for(row), "user": user_row_to_dict(row), "verify": _verify_info(row, sent)})
+    out = {"token": _token_for(row, "code"), "user": user_row_to_dict(row), "verify": _verify_info(row, None)}
+    if notice:
+        out["notice"] = notice
+    return jsonify(out)
 
 
 @app.route("/api/auth/login-code/resend", methods=["POST", "OPTIONS"])
@@ -7382,21 +7565,25 @@ def login_code_resend():
     conn = get_db()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT l.why, l.sent_at, l.expires_at, u.* FROM login_codes l JOIN users u ON u.id = l.user_id WHERE l.ticket_hash = %s", (th,))
-            row = cur.fetchone()
+            cur.execute("SELECT * FROM login_tickets WHERE ticket_hash = %s", (th,))
+            lc = cur.fetchone()
+            row = None
+            if lc and lc["user_id"]:
+                cur.execute("SELECT * FROM users WHERE id = %s", (lc["user_id"],))
+                row = cur.fetchone()
     finally:
         conn.close()
-    if not row or row["expires_at"] <= datetime.now(timezone.utc) - timedelta(minutes=30):
+    if not lc or (row and _who(row["email"]) != lc["who"]) or lc["expires_at"] <= datetime.now(timezone.utc) - timedelta(minutes=30):
         return jsonify({"error": "Please sign in again to get a new code.", "expired": True}), 400
-    since = (datetime.now(timezone.utc) - row["sent_at"]).total_seconds()
+    since = (datetime.now(timezone.utc) - lc["sent_at"]).total_seconds()
     if since < LOGIN_CODE_RESEND_S:
         wait = int(LOGIN_CODE_RESEND_S - since) + 1
         return jsonify({"error": f"A code is on its way. You can ask for another in {wait} seconds.", "retry_after": wait}), 429
-    _, err = _send_login_code(row, row["why"], None, ticket_hash=th)
+    _, err = _send_login_code(row, lc["why"], again=lc)
     if err:
         msg, status, wait = err
         return jsonify({"error": msg, "retry_after": wait}), status
-    return jsonify({"sent": True, "email": _mask_email(row["email"]), "retry_after": LOGIN_CODE_RESEND_S})
+    return jsonify({"sent": True, "email": lc["shown"], "retry_after": LOGIN_CODE_RESEND_S})
 
 
 @app.route("/api/auth/email-code", methods=["POST", "OPTIONS"])
@@ -7404,7 +7591,8 @@ def login_code_resend():
 def email_code_start():
     """9.0 (the owner, 21 Dec 2026: "upgrade the apps OTP and sign up and login system"): sign in with a 6-digit code sent
     to the account's email, without the password. The code is finished at /api/auth/login-code, as any sign-in code is.
-    An account with two-step sign-in on still needs its password (the code alone would be one step, not two)."""
+    An account with two-step sign-in on still needs its password (the code alone would be one step, not two): its email says so.
+    11.6: the answer is the same whether or not the address has an account."""
     if request.method == "OPTIONS":
         return "", 204
     if not DATABASE_URL or not SECRET_KEY:
@@ -7419,16 +7607,11 @@ def email_code_start():
             row = cur.fetchone()
     finally:
         conn.close()
-    if not row or _is_guest(row):
-        return jsonify({"error": "No account uses that email. Check it for typos, or create an account.", "no_account": True, "field": "email"}), 404
-    if row.get("two_step"):
-        return jsonify({"error": "Two-step sign-in is on for this account, so signing in needs your password. A code follows it.",
-                        "password_needed": True}), 409
-    ticket, err = _send_login_code(row, "email", _device_hash(request.headers.get("X-Device", "")))
+    ticket, err = _send_login_code(row, "email", email=email)
     if err:
         msg, status, wait = err
         return jsonify({"error": msg, "retry_after": wait}), status
-    return jsonify({"sent": True, "ticket": ticket, "why": "email", "email": _mask_email(row["email"]),
+    return jsonify({"sent": True, "ticket": ticket, "why": "email", "email": _mask_email(email),
                     "minutes": LOGIN_CODE_MINUTES, "retry_after": LOGIN_CODE_RESEND_S})
 
 
@@ -7476,7 +7659,7 @@ def forgot_password():
     if row and not many:
         token = make_reset_token(row["id"], email, row.get("token_version") or 0)
         reset_link = f"{FRONTEND_URL}/?reset_token={token}"
-        body = (f"Hi {row['name'] or ''},\n\n"
+        body = (f"Hi {_mail_name(row['name'])},\n\n"
                 "We received a request to reset your Academic-Home password. "
                 "This link expires in 1 hour:\n\n"
                 f"{reset_link}\n\n"
@@ -7524,37 +7707,36 @@ def reset_password():
     conn = get_db()
     try:
         with conn.cursor() as cur:
-            if link_tv is not None:
-                cur.execute("SELECT token_version FROM users WHERE id = %s", (user_id,))
-                cur_row = cur.fetchone()
-                if cur_row and (cur_row.get("token_version") or 0) != link_tv:
-                    return jsonify({"error": "This reset link has already been used — request a new one"}), 400
-            # Receiving the link proves the address it was sent to: if that's still the account's
-            # address, it counts as confirmed (and a Google link made before it was confirmed is
-            # dropped). Every other signed-in device is signed out.
+            cur.execute("SELECT email, token_version FROM users WHERE id = %s", (user_id,))
+            now_row = cur.fetchone()
+            if not now_row:
+                # The token's signature was valid, but the account it points to no longer exists (deleted after the
+                # reset link was sent): saying the password was updated would be a false success.
+                return jsonify({"error": "This account no longer exists."}), 400
+            # 11.6: a link opens only the account whose address it was sent to, as that address is now
+            if not link_email or (now_row["email"] or "").lower() != link_email:
+                return jsonify({"error": "This reset link is invalid or has expired — request a new one"}), 400
+            if link_tv is None or (now_row.get("token_version") or 0) != link_tv:
+                return jsonify({"error": "This reset link has already been used — request a new one"}), 400
+            # Receiving the link proves the address it was sent to: it counts as confirmed (and a Google link made
+            # before it was confirmed is dropped). Every signed-in phone and computer is signed out.
             cur.execute(
                 """UPDATE users SET password_hash = %s, token_version = token_version + 1,
-                       google_sub = CASE WHEN email_verified OR lower(email) <> %s THEN google_sub ELSE NULL END,
-                       email_verified = email_verified OR lower(email) = %s,
-                       email_proven = email_proven OR lower(email) = %s
-                   WHERE id = %s AND (%s IS NULL OR token_version = %s)""",
-                (_pw_hash(new_password), link_email or "", link_email or "", link_email or "", user_id, link_tv, link_tv),
+                       google_sub = CASE WHEN email_verified THEN google_sub ELSE NULL END,
+                       email_verified = TRUE, email_proven = TRUE
+                   WHERE id = %s AND lower(email) = %s AND token_version = %s RETURNING *""",
+                (_pw_hash(new_password), user_id, link_email, link_tv),
             )
-            if cur.rowcount == 0 and link_tv is not None:
+            new_row = cur.fetchone()
+            if not new_row:
                 return jsonify({"error": "This reset link has already been used — request a new one"}), 400
-            if cur.rowcount == 0:
-                # The token's signature was valid, but the account it
-                # points to no longer exists (deleted after the reset
-                # link was sent, or similar) — telling the user their
-                # password was updated when nothing was actually
-                # changed would be a false success.
-                return jsonify({"error": "This account no longer exists."}), 400
-            # 7.9: a fresh start: no remembered device, no waiting sign-in code, the wrong passwords before it forgotten
-            cur.execute("DELETE FROM trusted_devices WHERE user_id = %s", (user_id,))
-            cur.execute("DELETE FROM login_codes WHERE user_id = %s", (user_id,))
-            cur.execute("DELETE FROM auth_events WHERE user_id = %s AND kind = 'pw_wrong'", (user_id,))
+            # a fresh start: no session, no remembered or known device, no waiting code, the wrong tries before it forgotten
+            _ses.keep(cur, new_row, None)
+            _keep_only_this_device(cur, user_id, "")
+            _guard_off(cur, user_id)
     finally:
         conn.close()
+    _security_mail(new_row, "password_reset")
 
     return jsonify({"message": "Password updated — you can log in with your new password now"})
 
@@ -7627,6 +7809,9 @@ def google_signin():
                         cur.execute("UPDATE users SET google_sub = %s, email_verified = TRUE, email_proven = TRUE, password_hash = NULL, "
                                     "token_version = token_version + 1 WHERE id = %s RETURNING *", (google_sub, row["id"]))
                         row = cur.fetchone()
+                        _ses.keep(cur, row, None)
+                        _keep_only_this_device(cur, row["id"], "")
+                        _guard_off(cur, row["id"])
                         logger.warning(f"Account {row['id']} reclaimed on Google sign-in by the address's owner (old password and links switched off)")
                     except psycopg2.errors.UniqueViolation:
                         conn.rollback()
@@ -7671,7 +7856,7 @@ def google_signin():
     sent = None
     if _needs_verification(row) and not _active_code(row["id"]):
         sent, _, _ = _send_verification_code(row)
-    out = {"token": _token_for(row), "user": user_row_to_dict(row), "verify": _verify_info(row, sent)}
+    out = {"token": _token_for(row, "google"), "user": user_row_to_dict(row), "verify": _verify_info(row, sent)}
     if notice:
         out["notice"] = notice
     return jsonify(out)
@@ -7710,12 +7895,16 @@ def verify_email():
             if not ec or ec["expires_at"] <= datetime.now(timezone.utc):
                 conn.rollback()
                 return jsonify({"error": "That code has expired — tap “Send a new code”.", "expired": True}), 400
+            if _auth_count(cur, row["id"], "verify_wrong", 24 * 60) >= CODE_WRONG_PER_DAY:
+                conn.rollback()
+                return jsonify({"error": "Too many wrong codes today. Please try again tomorrow."}), 429
             if ec["attempts"] >= EMAIL_CODE_MAX_TRIES:
                 conn.rollback()
                 return jsonify({"error": "Too many tries with that code — tap “Send a new code”.", "expired": True}), 429
             if not ec["code_hash"] or not hmac.compare_digest(ec["code_hash"], _code_hash(row["id"], code, target)):
                 cur.execute("UPDATE email_codes SET attempts = attempts + 1 WHERE user_id = %s RETURNING attempts", (row["id"],))
                 left = max(0, EMAIL_CODE_MAX_TRIES - cur.fetchone()["attempts"])
+                _auth_event(cur, row["id"], "verify_wrong")
                 conn.commit()
                 more = f" {left} {'try' if left == 1 else 'tries'} left." if left else " Tap “Send a new code”."
                 return jsonify({"error": "That code isn't right — check the email and try again." + more, "tries_left": left}), 400
@@ -7737,6 +7926,16 @@ def verify_email():
                                     "taken": True}), 409
             user = cur.fetchone()
             cur.execute("DELETE FROM email_codes WHERE user_id = %s", (row["id"],))
+            cur.execute("DELETE FROM auth_events WHERE user_id = %s AND kind = 'verify_wrong'", (row["id"],))
+            if changed:
+                # 11.6: the account has a new address: every other sign-in ends (this one carries on, with the token it has)
+                sid = getattr(request, "current_sid", None)
+                if sid:
+                    user = _ses.end_others(cur, row["id"], sid)
+                else:                                            # signed in before 11.6: ended where there is a session to end
+                    cur.execute("DELETE FROM user_sessions WHERE user_id = %s", (row["id"],))
+                _keep_only_this_device(cur, row["id"], request.headers.get("X-Device", ""))
+                cur.execute("DELETE FROM login_tickets WHERE user_id = %s", (row["id"],))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -7833,8 +8032,10 @@ def two_step_endpoint():
     row = request.current_user
     if not row.get("password_hash"):
         return jsonify({"error": "Your account signs in with Google, which keeps its own second step. Two-step sign-in here is for signing in with a password."}), 400
-    if not _pw_check(row["password_hash"], str(data.get("password") or "")):
-        return jsonify({"error": "That password isn't right." if data.get("password") else "Enter your password.", "field": "password"}), 403
+    bad = _password_wrong(row, data.get("password"))
+    if bad:
+        return jsonify({"error": {"missing": "Enter your password.", "many": MANY_WRONG_SAY}.get(bad, "That password isn't right."),
+                        "field": "password"}), 429 if bad == "many" else 403
     on = data.get("on") is True
     if on and not _email_ready():
         return jsonify({"error": "We can't send emails right now, so two-step sign-in can't be turned on. Please try again later."}), 503
@@ -7867,8 +8068,10 @@ def change_password_endpoint():
     row = request.current_user
     if not row.get("password_hash"):
         return jsonify({"error": "Your account signs in with Google and has no password here. To add one, use “Forgot password?” on the sign-in screen."}), 400
-    if not _pw_check(row["password_hash"], str(data.get("current") or "")):
-        return jsonify({"error": "Your current password isn't right." if data.get("current") else "Enter your current password.", "field": "current"}), 403
+    bad = _password_wrong(row, data.get("current"))
+    if bad:
+        return jsonify({"error": {"missing": "Enter your current password.", "many": MANY_WRONG_SAY}.get(bad, "Your current password isn't right."),
+                        "field": "current"}), 429 if bad == "many" else 403
     new = _text(data.get("password"))
     if len(new) < 8:
         return jsonify({"error": "Password must be at least 8 characters", "field": "password"}), 400
@@ -7884,14 +8087,14 @@ def change_password_endpoint():
             cur.execute("UPDATE users SET password_hash = %s, token_version = token_version + 1 WHERE id = %s RETURNING *",
                         (_pw_hash(new), row["id"]))
             new_row = cur.fetchone()
+            _ses.keep(cur, new_row, None)
             _keep_only_this_device(cur, row["id"], request.headers.get("X-Device", ""))
-            cur.execute("DELETE FROM login_codes WHERE user_id = %s", (row["id"],))
-            cur.execute("DELETE FROM auth_events WHERE user_id = %s AND kind = 'pw_wrong'", (row["id"],))
+            _guard_off(cur, row["id"])
     finally:
         conn.close()
     logger.info(f"Account {row['id']}: password changed; every other device signed out")
     _security_mail(new_row, "password")
-    return jsonify({"token": _token_for(new_row), "user": user_row_to_dict(new_row)})
+    return jsonify({"token": _token_anew(new_row), "user": user_row_to_dict(new_row)})
 
 
 @app.route("/api/auth/sign-out-others", methods=["POST", "OPTIONS"])
@@ -7904,13 +8107,53 @@ def sign_out_others_endpoint():
     conn = get_db()
     try:
         with conn.cursor() as cur:
-            cur.execute("UPDATE users SET token_version = token_version + 1 WHERE id = %s RETURNING *", (row["id"],))
-            new_row = cur.fetchone()
+            new_row = _ses.end_others(cur, row["id"], None)
             _keep_only_this_device(cur, row["id"], request.headers.get("X-Device", ""))
+            cur.execute("DELETE FROM login_tickets WHERE user_id = %s", (row["id"],))
     finally:
         conn.close()
     logger.info(f"Account {row['id']}: every other device signed out")
-    return jsonify({"token": _token_for(new_row), "user": user_row_to_dict(new_row)})
+    return jsonify({"token": _token_anew(new_row), "user": user_row_to_dict(new_row)})
+
+
+@app.route("/api/auth/logout", methods=["POST", "OPTIONS"])
+@limiter.limit("120 per hour", key_func=_account_or_ip_key)
+def logout_endpoint():
+    """11.6: logging out ends this sign-in on the server too, so its token opens nothing from then on. The answer is the same
+    for a token that had already ended: there is nothing left to do."""
+    if request.method == "OPTIONS":
+        return "", 204
+    token = _bearer()
+    uid, _version, sid, _at = _token_parts(token) if token else (None, 0, None, None)
+    if uid:
+        conn = get_db()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM users WHERE id = %s", (uid,))
+                if cur.fetchone():
+                    _ses.end(cur, uid, token, sid)
+                _auth_tidy(cur)
+        finally:
+            conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/auth/logout-everywhere", methods=["POST", "OPTIONS"])
+@limiter.limit("10 per hour", key_func=_account_or_ip_key)
+@auth_required
+def logout_everywhere():
+    """11.6: every phone and computer signed in to this account is signed out, this one too, and none is remembered."""
+    row = request.current_user
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            _ses.end_all(cur, row["id"])
+            _keep_only_this_device(cur, row["id"], "")
+            cur.execute("DELETE FROM login_tickets WHERE user_id = %s", (row["id"],))
+    finally:
+        conn.close()
+    logger.info(f"Account {row['id']}: signed out everywhere")
+    return jsonify({"ok": True})
 
 
 _DEVICE_RE = re.compile(r"^[A-Za-z0-9_-]{16,80}$")
@@ -7943,11 +8186,29 @@ def _device_seen(row, device_id):
     return row
 
 
+def _session_device(row):
+    """11.6: a sign-in whose request didn't name its phone or computer (signing up, Google) learns it the first time the app
+    opens; it is never changed after that. One from before 11.6 has nowhere to keep it: its account knows the phone."""
+    sid, dh = getattr(request, "current_sid", None), _device_hash(request.headers.get("X-Device", ""))
+    if not dh or getattr(request, "session_device", None):
+        return
+    try:
+        conn = get_db()
+        try:
+            with conn.cursor() as cur:
+                _ses.name_device(cur, row["id"], sid, dh) if sid else _ses.know_device(cur, row["id"], dh)
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"Couldn't note a session's device: {_why(e)}")
+
+
 @app.route("/api/auth/me", methods=["GET", "OPTIONS"])
 @limiter.limit(ME_LIMIT, key_func=_account_or_ip_key)
 @auth_required
 def me():
     row = _device_seen(request.current_user, request.headers.get("X-Device", ""))
+    _session_device(row)
     row = _invite_joined(row, request.headers.get("X-Device", ""))
     if _needs_verification(row) and not _active_code(row["id"]):
         sent, _, _ = _send_verification_code(row)
@@ -7989,9 +8250,13 @@ def update_profile():
     # 7.9: a new email address needs the account's password (someone using a phone left signed in, or a stolen session,
     # can't move the account to an address of theirs and then reset its password). An account that signs in with Google
     # keeps its Google link whatever the address, and the old address is told either way.
-    if changed and me_row.get("password_hash") and not _pw_check(me_row["password_hash"], str(data.get("password") or "")):
-        return jsonify({"error": "That password isn't right, so your email wasn't changed." if data.get("password")
-                        else "Enter your password to change your email.", "password_needed": True}), 403
+    if changed and me_row.get("password_hash"):
+        bad = _password_wrong(me_row, data.get("password"))
+        if bad:
+            return jsonify({"error": {"missing": "Enter your password to change your email.", "many": MANY_WRONG_SAY}.get(
+                bad, "That password isn't right, so your email wasn't changed."), "password_needed": True}), 429 if bad == "many" else 403
+    elif changed and not _fresh_sign_in():                      # 11.6: no password to ask for: a sign-in made just now instead
+        return jsonify({"error": "Log out and sign in again, then change your email.", "sign_in_again": True}), 403
 
     unconfirmed = me_row.get("email_verified", True) is False
     # A confirmed account's new address waits in pending_email until its code is entered —
@@ -8459,7 +8724,7 @@ def _apply_gifts(conn, raw=None):
                 if cur.fetchone():
                     conn.rollback()
                     continue
-                cur.execute("SELECT * FROM users WHERE lower(email) = %s FOR UPDATE", (g["email"],))
+                cur.execute("SELECT * FROM users WHERE lower(email) = %s AND email_verified IS NOT FALSE FOR UPDATE", (g["email"],))
                 row = cur.fetchone()
                 if not row:
                     conn.rollback()
@@ -8703,7 +8968,7 @@ def paystack_webhook():
         return jsonify({"ok": False}), 503
     raw = request.get_data() or b""
     expected = hmac.new(PAYSTACK_SECRET_KEY.encode(), raw, hashlib.sha512).hexdigest()
-    if not hmac.compare_digest(expected, request.headers.get("x-paystack-signature", "")):
+    if not hmac.compare_digest(expected.encode(), request.headers.get("x-paystack-signature", "").encode("utf-8", "replace")):
         return jsonify({"error": "bad signature"}), 401
     event = request.get_json(silent=True) or {}
     if event.get("event") == "charge.success":
@@ -9249,8 +9514,7 @@ def referral_check():
     code = _clean_code((request.get_json(silent=True) or {}).get("code"))
     if len(code) < 4:
         return jsonify({"valid": False, "error": "Enter the whole code."})
-    header = request.headers.get("Authorization", "")
-    uid = verify_token(header.split(" ", 1)[1]) if header.startswith("Bearer ") else None
+    uid = (_signed_in(_bearer())[0] or {}).get("id")
     conn = get_db()
     try:
         with conn.cursor() as cur:
@@ -23889,10 +24153,13 @@ def delete_account_endpoint():
     user = request.current_user
     stored = user.get("password_hash") if hasattr(user, "get") else None
     if stored:
-        if not _pw_check(stored, str(data.get("password") or "")):
-            return jsonify({"error": "That password isn't right — your account hasn't been deleted."}), 403
+        bad = _password_wrong(user, data.get("password"))
+        if bad:
+            return jsonify({"error": MANY_WRONG_SAY if bad == "many" else "That password isn't right — your account hasn't been deleted."}), 429 if bad == "many" else 403
     elif str(data.get("confirm") or "").strip().upper() != "DELETE":
         return jsonify({"error": "Type DELETE to confirm."}), 400
+    elif not _is_guest(user) and not _fresh_sign_in():           # 11.6: no password to ask for: a sign-in made just now instead
+        return jsonify({"error": "Log out and sign in again, then delete your account.", "sign_in_again": True}), 403
     conn = get_db()
     try:
         with conn.cursor() as cur:
@@ -23920,11 +24187,19 @@ def delete_account_endpoint():
 # happened, the app version and the browser type — no names, emails or file
 # content (the privacy policy's "basic technical logs"). Reports are written
 # to the server log, capped per phone, and trimmed to fixed lengths.
+def _log_safe(text):
+    """11.6: a report without what could be someone's: email addresses, what follows a ? in an address, and signed tokens."""
+    text = re.sub(r"[^\s@<>\"'(),;:]{1,64}@[^\s@<>\"'(),;:]{1,190}", "[email]", text)
+    text = re.sub(r"(https?://[^\s?#]{1,300})[?#]\S*", r"\1", text)
+    text = re.sub(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{16,}", "[token]", text)
+    return re.sub(r"(?i)\b(bearer\s+|(?:reset_token|token|code|password)\s*=\s*)\S{6,}", r"\1[removed]", text)
+
+
 @app.route("/api/client-error", methods=["POST", "OPTIONS"])
 @limiter.limit("20 per hour")
 def client_error_report():
     data = request.get_json(silent=True) or {}
-    clip = lambda v, n: re.sub(r"\s+", " ", str(v or ""))[:n]
+    clip = lambda v, n: _log_safe(re.sub(r"\s+", " ", str(v or ""))[:n * 4])[:n]
     message = clip(data.get("message"), 300)
     if not message:
         return jsonify({"ok": True})
@@ -24177,19 +24452,8 @@ def _meet_open_room(cur, m):
 # ------------------------------------------------------------ who is asking
 def _meet_user():
     """The signed-in Academic-Home account behind this request, or None (guests may join meetings)."""
-    header = request.headers.get("Authorization", "")
-    token = header.split(" ", 1)[1] if header.startswith("Bearer ") else None
-    uid = verify_token(token) if token else None
-    if not uid:
-        return None
-    conn = get_db()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT * FROM users WHERE id = %s", (uid,))
-            row = cur.fetchone()
-    finally:
-        conn.close()
-    if not row or _token_version(token) != (row.get("token_version") or 0):
+    row, _why_not = _signed_in(_bearer())
+    if not row:
         return None
     return _with_promo(row)
 
