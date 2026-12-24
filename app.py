@@ -6900,7 +6900,7 @@ def add_cors_headers(resp):
     # were refused by every browser before they reached the server, since 3.x: the tests' stand-in server allowed them.
     resp.headers["Access-Control-Allow-Methods"] = "POST, GET, PUT, PATCH, DELETE, OPTIONS"
     resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Device, X-Collect-Key"      # 4.9: X-Device (sent with /api/auth/me since 4.1) was refused by browsers; 7.5: a survey's collecting key
-    resp.headers["Access-Control-Expose-Headers"] = "X-Batch-Summary, X-Docente-Note, X-Size-Info, Retry-After"   # 7.9: how long a "busy" asks the app to wait
+    resp.headers["Access-Control-Expose-Headers"] = "X-Batch-Summary, X-Docente-Note, X-Size-Info, Retry-After, Content-Length"   # 7.9: how long a "busy" asks the app to wait
     # 3.11: the browser may remember a preflight's answer for two hours (it asked before almost every request)
     if request.method == "OPTIONS":
         resp.headers["Access-Control-Max-Age"] = "7200"
@@ -9186,6 +9186,47 @@ def handout_fig(name):
         return jsonify({"error": "That drawing isn't in the Research Book."}), 404
     r = app.response_class(data, mimetype="image/png")
     r.headers["Cache-Control"] = "private, max-age=86400"
+    return r
+
+
+# 11.5: the Research Book as its finished PDF (204 pages, with its drawings), for people who own the book. Printing the
+# book from a new window didn't work in the installed iPhone app (it stayed on "Getting the Research Book ready…"), so the
+# app now downloads this file and saves or shares it. Kept locked like the text (handout/research-book.pdf.enc, the same key).
+_HANDOUT_PDF = None
+
+
+def _handout_pdf():
+    global _HANDOUT_PDF
+    if _HANDOUT_PDF is not None:
+        return _HANDOUT_PDF
+    base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "handout")
+    plain = os.path.join(base, "research-book.pdf")
+    try:
+        if os.path.exists(plain):  # local tests only; never committed (.gitignore)
+            with open(plain, "rb") as fh:
+                _HANDOUT_PDF = fh.read()
+        elif HANDOUT_KEY and os.path.exists(os.path.join(base, "research-book.pdf.enc")):
+            from cryptography.fernet import Fernet
+            with open(os.path.join(base, "research-book.pdf.enc"), "rb") as fh:
+                _HANDOUT_PDF = Fernet(HANDOUT_KEY.encode()).decrypt(fh.read())
+    except Exception as e:
+        logger.warning(f"Handout: couldn't unlock the Research Book PDF ({e.__class__.__name__}).")
+    return _HANDOUT_PDF
+
+
+@app.route("/api/handout/pdf", methods=["GET", "OPTIONS"])
+@limiter.limit("30 per hour", key_func=_account_or_ip_key)
+@auth_required
+def handout_pdf():
+    if not _handout_owned(request.current_user):
+        return jsonify({"error": "The PDF opens once the Research Book is yours."}), 402
+    data = _handout_pdf()
+    if not data:
+        return jsonify({"error": "The PDF isn't ready yet. Please try again later."}), 503
+    r = app.response_class(data, mimetype="application/pdf")
+    r.headers["Content-Disposition"] = 'attachment; filename="Research Book.pdf"'
+    r.headers["Content-Length"] = str(len(data))
+    r.headers["Cache-Control"] = "private, no-store"
     return r
 
 
@@ -17408,6 +17449,19 @@ WRITE_NATURAL_RULE = (
     "crucial role\"). Plain, clear words; no padding.\n"
     "- Every statement about the world still carries its citation; nothing is invented.")
 
+# 11.5 (the owner, 24 Dec 2026): research in one place. What the person filled in, stage by stage, reaches the writing whole.
+WRITE_DETAILS_MAX = 7000
+WRITE_DETAILS_RULE = (
+    "\n\nTHE PERSON'S RESEARCH DETAILS (what they set out stage by stage before writing). Use them as given: their working "
+    "title, problem statement, main and specific objectives, research questions, hypotheses, setting, population, design, "
+    "sampling, sample size, tools, variables, data sources and plan are theirs, so keep their wording and order, and build "
+    "every section on them. Where a detail is missing, write what the listed sources support and leave it at that. A line "
+    "\"Figure to use, with its source\" is a figure the person found: it may be used in the background or the literature "
+    "review exactly as given, cited to that source as they named it, and never changed. Never invent a figure, a source, data "
+    "or a result from these details: results come only from the person's own data or a named source. They never override the "
+    "rules above about using only real sources with their exact citations.")
+
+
 # 6.2 (the owner, 15 Nov 2026 12:46): "in the research don't forget to add prevalence, statistics, and other related
 # information. Always write them in the manner of providing information from the world wide aspect (about two paragraphs),
 # and coming down to the locality of where the person is conducting the research. This shouldn't be restrictive any way
@@ -17762,6 +17816,11 @@ def write_endpoint():
                   "instructions on style and layout. Where it asks for something the listed real sources can't support, write "
                   "what they do support under that heading and say plainly what is missing. It never overrides the rules above "
                   "about using only the listed real sources with their exact citations.\n<<<\n" + template + "\n>>>")
+    # 11.5: the details the person set out stage by stage in Research (title, objectives, questions, design, sampling,
+    # variables, data sources, and figures they found, each with its source). Used as given; nothing is invented from them.
+    details = str(data.get("details") or "").strip()[:WRITE_DETAILS_MAX]
+    if details:
+        extra += WRITE_DETAILS_RULE + "\n<<<\n" + details + "\n>>>"
     # 5.0: the language the person chose; and kinds they named that aren't in the list
     extra += language_rule(data.get("language"))
     # 5.9: a table titled as the Word file and the app read it (the title right over the table, a note under it)
