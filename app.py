@@ -77,6 +77,7 @@ import find12 as _find12                           # 12: a long title searched b
 import sure11 as _sure11                           # 11: how sure a result is, and why
 import money82 as _m82                             # 8.2: what AI work really costs, and the room for work nobody paid for
 import plan86 as _plan86                           # 8.6: Ramz's planner by rules (no AI)
+import live_chat as _live                          # 11.6: what an answer in the chat holds that can be tapped
 import contextvars as _cv
 
 # Load LibreOffice into memory in the background as each worker starts, so
@@ -3483,10 +3484,11 @@ class _AiStreamTrouble(Exception):
     then asked again the plain way (_ai_send), which is the path every other AI call takes."""
 
 
-def _ai_send_stream(payload, timeout, feature=None, on_text=None, on_search=None):
+def _ai_send_stream(payload, timeout, feature=None, on_text=None, on_search=None, on_step=None):
     """5.2: one request to the AI service, read while it is written (server-sent events), so Ramz's words can be
     shown as they come. Returns the same answer (a dict) that _ai_send returns. on_text(words): each new piece of the
-    answer's text; on_search(query): each web search as it starts.
+    answer's text; on_search(query): each web search as it starts; on_step(what, n): the model has begun to think
+    ("think"), or a search's pages have come back ("pages", how many), so the app can say what is really happening.
     ConversionError: the service refused the request before writing (the words the person sees).
     _AiStreamTrouble: the stream itself failed; the caller asks again the plain way."""
     try:
@@ -3540,6 +3542,12 @@ def _ai_send_stream(payload, timeout, feature=None, on_text=None, on_search=None
                         partial[ev.get("index")] = ""
                     elif b.get("type") == "text" and b.get("text") and on_text:
                         on_text(str(b["text"]))
+                    elif b.get("type") == "thinking" and on_step:
+                        on_step("think")
+                    elif b.get("type") == "web_search_tool_result" and on_step:
+                        n = len(b["content"]) if isinstance(b.get("content"), list) else 0
+                        if n:
+                            on_step("pages", n)
             elif kind == "content_block_delta":
                 i, d = ev.get("index"), ev.get("delta") or {}
                 b = blocks.get(i)
@@ -3618,7 +3626,8 @@ def _sys_without(system, part):
 
 
 def call_claude(system_prompt, user_message=None, max_tokens=600, use_search=False, return_meta=False, model=None, messages=None,
-                timeout=None, feature=None, on_text=None, on_search=None, no_think=False, effort=None, cache=None, system_extra=None):
+                timeout=None, feature=None, on_text=None, on_search=None, no_think=False, effort=None, cache=None, system_extra=None,
+                on_step=None):
     """messages, when given, is sent to the API exactly as the native
     multi-turn conversation it already is (alternating user/assistant
     turns) — the correct way to give Claude real conversational
@@ -3665,7 +3674,7 @@ def call_claude(system_prompt, user_message=None, max_tokens=600, use_search=Fal
         # whole answer).
         if stream:
             try:
-                return _ai_send_stream(payload, limit, feature, on_text, on_search)
+                return _ai_send_stream(payload, limit, feature, on_text, on_search, on_step)
             except _AiStreamTrouble as e:
                 logger.warning(f"AI: an answer couldn't be read as it was written ({_why(e)}); asked again the plain way ({feature or '-'})")
         return _ai_send(payload, limit, feature)
@@ -13804,6 +13813,10 @@ def sage_endpoint():
     # 5.2 (the owner: "make the chat Ai very straightforward"): in Chat the answer itself comes first, and little else
     if mode == "chat":
         system_prompt += "\n\n" + CHAT_VERY_STRAIGHT
+    # 11.6: an app whose chat can show them (it sends live: 1) gets things to tap in the same answer (see live_chat.py)
+    live = straight and data.get("live") in (1, True)
+    if live:
+        system_prompt += "\n\n" + _live.ASK + (" " + _live.STUDY if mode == "study" else "")
     # 8.2: what changes from one person (or message) to the next comes after the instructions, which are the same for
     # everyone in a mode and so are read from the AI service's prompt cache (call_claude's cache, system_extra)
     system_extra = ""
@@ -13834,7 +13847,7 @@ def sage_endpoint():
         """Ramz's answer: (what the app is sent, the HTTP status). With on_text the words are passed on while they
         are written (5.2); on_step says what is being done to an answer that is shown only when it is finished."""
         try:
-            meta = _chat_call(system_prompt, system_extra, turns, on_text, on_search)
+            meta = _chat_call(system_prompt, system_extra, turns, on_text, on_search, on_step)
             marked, pages = _c34_marked_text(meta.get("content"))
             result = marked if marked.strip() else meta["text"]
             if not (result or "").strip():
@@ -13857,6 +13870,10 @@ def sage_endpoint():
             return {"handoff": handoff}, 200
         thinking = C34_WMARK.sub("", thinking) if thinking else thinking
         note, reply = split_memory_note(result or "")
+        taps = {}
+        if live:
+            reply, taps = _live.take(reply, lambda x: _finish_text(C34_WMARK.sub("", x), "words") or "")
+            result = reply
         note = C34_WMARK.sub("", note).strip() if note else note
         noted, memory_full = None, False
         if note and memory_on:
@@ -13875,6 +13892,7 @@ def sage_endpoint():
         out = {"reply": reply, "thinking": thinking, "papers": used, "title": _topic_title(message) if papers else None,
                "sources": web, "searched": (meta.get("queries") or [])[:5], "unsourced": unsourced,
                "unchecked": int(report.get("unchecked") or 0), "noted": noted}
+        out.update(taps)
         if memory_full:
             out["memory_full"] = True
         if meta.get("stop_reason") == "max_tokens":
@@ -13907,11 +13925,11 @@ def _chat_model_off(why):
                  f"page for that model.")
 
 
-def _chat_call(system_prompt, system_extra, turns, on_text=None, on_search=None):
+def _chat_call(system_prompt, system_extra, turns, on_text=None, on_search=None, on_step=None):
     """One answer of Ramz's chat (call_claude's meta): the chat's model, its effort, the prompt cache (the instructions,
     the tools and the conversation so far). A request the AI service refuses as badly made (400) on that model goes once
     more on Opus 5, the way 8.1 asked, so the chat never stops over a setting."""
-    stream = {"on_text": on_text, "on_search": on_search} if on_text else {}
+    stream = {"on_text": on_text, "on_search": on_search, "on_step": on_step} if on_text else {}
     model = _chat_model()
     new = model == ANTHROPIC_MODEL_CHAT
     try:
@@ -14031,7 +14049,7 @@ def _sage_visible(raw):
             break
         t = t[:a] + t[b + len(THINK_END):]
         a = t.find(THINK_START)
-    for mark in (MEMORY_START, "[[HANDOFF"):
+    for mark in (MEMORY_START, "[[HANDOFF") + _live.HIDE:
         i = t.find(mark)
         if i != -1:
             t = t[:i]
@@ -14039,7 +14057,9 @@ def _sage_visible(raw):
     if not t.strip():
         return ""
     try:
-        return _finish_text(t, "chat")
+        done, block = _live.showable(t)            # 11.6: a block still being written stays as it is until it closes
+        shown = _finish_text(done, "chat") if done.strip() else ""
+        return (shown + "\n\n" + block.lstrip()) if block and shown else block.lstrip() if block else shown
     except Exception:
         return t.strip()
 
@@ -14048,8 +14068,9 @@ def _sage_as_written(answer, show_words=True):
     """5.2: Ramz's answer, sent while it is written, as lines of JSON (the way /api/research sends its steps):
       {"t": words}                 the next words of the answer;
       {"set": words}               the answer so far, when it changed by more than growing;
-      {"step": "search", "q": …}   a web search has started; {"step": "write"} / {"step": "check"}: an answer that is
-                                   shown only when finished is being written / checked against its sources;
+      {"step": "search", "q": …}   a web search has started; {"step": "pages", "n": …}: its pages came back;
+                                   {"step": "think"}: the model has begun to think; {"step": "write"} / {"step": "check"}:
+                                   an answer that is shown only when finished is being written / checked against its sources;
       {"hb": 1}                    nothing new for a few seconds (the connection stays open);
       {"done": {…}}                the whole answer, exactly what /api/sage answers the plain way; or
       {"error": words, "status": n}.
@@ -14086,8 +14107,8 @@ def _sage_as_written(answer, show_words=True):
         seen["wrote"] = False
         lines.put({"step": "search", "q": query})
 
-    def on_step(what):
-        lines.put({"step": what})
+    def on_step(what, n=None):
+        lines.put({"step": what} if n is None else {"step": what, "n": n})
 
     @copy_current_request_context
     def work():
