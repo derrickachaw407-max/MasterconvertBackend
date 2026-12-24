@@ -73,11 +73,35 @@ A._ai_send = lambda payload, timeout, feature=None: _fake(payload, timeout, feat
 A._ai_send_stream = _fake
 # Made-up accounts for the screen checks: a person with a running Month pass, and the owner (reads answer ratings).
 _c = A.app.test_client()
-for email, name in (("ama.test@example.com", "Ama Mensah"), ("owner.test@example.com", "Owner Test")):
+for email, name in (("ama.test@example.com", "Ama Mensah"), ("owner.test@example.com", "Owner Test"), ("chat.test@example.com", "Kofi Asare")):
     _c.post("/api/auth/signup", json={"name": name, "email": email, "password": "violet-river-42"})
 _conn = A.get_db()
 with _conn.cursor() as cur:
     cur.execute("UPDATE users SET email_verified = TRUE, email_proven = TRUE, research_points = 40, remy_credits = 50, plan = 'month', "
                 "plan_expires_at = now() + interval '20 days' WHERE email IN ('ama.test@example.com', 'owner.test@example.com')")
+    # the chat checks ask some fifty questions in a minute: this account has the points for it
+    cur.execute("UPDATE users SET email_verified = TRUE, email_proven = TRUE, remy_credits = 5000, plan = 'month', "
+                "plan_expires_at = now() + interval '20 days' WHERE email = 'chat.test@example.com'")
 _conn.commit(); _conn.close()
+# What the tools make (a quiz, a sheet, slides from notes, a deck), fixed: the chat's cards for them are checked against
+# the real routes' sign-in and their "kept for a while" answers. MADE_WAIT: how long it takes; "please fail" in the words fails, "slowly" takes five times as long.
+MADE_WAIT = float(os.environ.get("MADE_WAIT") or 1.5)
+QUIZ = [{"question": q, "options": o, "correct_answer": o[k], "explanation": w, "type": "multiple_choice", "topic": "Photosynthesis"} for q, o, k, w in (
+    ("Where do the light reactions happen?", ["Stroma", "Thylakoids", "Nucleus", "Cell wall"], 1, "The pigment that catches light sits there."),
+    ("What does the Calvin cycle build?", ["Sugar", "Oxygen", "Water", "Light"], 0, "It joins carbon dioxide into sugar."),
+    ("Which gas leaves the leaf?", ["Nitrogen", "Carbon dioxide", "Oxygen", "Hydrogen"], 2, "Splitting water lets it go."))]
+def _made(answer):
+    def view():
+        said = json.dumps(A.request.get_json(silent=True) or {})
+        time.sleep(MADE_WAIT * (5 if "slowly" in said else 1))
+        if "please fail" in said.lower():
+            return A.jsonify({"error": "The quiz couldn't be made this time. Try again."}), 502
+        return A.jsonify(answer(A.request.get_json(silent=True) or {}))
+    return A.auth_required(A._once(view))
+_KIND = {"sheet": "Revision sheet", "map": "Mind map", "questions": "Exam questions", "terms": "Key terms"}
+A.app.view_functions["quiz_generate_endpoint"] = _made(lambda d: {"questions": QUIZ, "title": "Photosynthesis", "audience": d.get("audience"), "question_style": d.get("question_style")})
+A.app.view_functions["study_notes_endpoint"] = _made(lambda d: {"kind": d.get("kind") or "sheet", "name": _KIND.get(d.get("kind"), "Revision sheet"), "title": "Photosynthesis", "notes": "# Photosynthesis\n\n## The two stages\n- Light reactions\n- The Calvin cycle"})
+A.app.view_functions["summarize_endpoint"] = _made(lambda d: {"title": "Photosynthesis", "slides": [{"header": "The two stages", "bullets": ["Light reactions", "The Calvin cycle"]}] * 3})
+A.app.view_functions["slides_draft_endpoint"] = _made(lambda d: {"deck": {"title_slide": {"main": "Photosynthesis"}, "slides": [{"kind": "content", "title": "The two stages", "list_style": "bullets", "bullets": [{"text": "Light reactions", "level": 0}]}] * 4}, "references": []})
+A.limiter.enabled = False      # only here: the checks ask more in a minute than a person does in an hour
 A.app.run(host="127.0.0.1", port=5092, debug=False, threaded=True)
