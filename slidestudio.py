@@ -2526,9 +2526,12 @@ def _student_title_slide(prs, deck):
         rpr.set("cap", "none")
         rpr.set("spc", "0")
 
+    # 11.5: the topic is the slide's title (what PowerPoint, screen readers and the app read back as the
+    # title); the institution lines go in their own box at the top. With no topic, those lines are the title.
+    inst = t if (lines and not main) else (s.shapes.add_textbox(0, Inches(0.45), SLIDE_W, Inches(1.5)) if lines else None)
     if lines:
-        t.left, t.top, t.width, t.height = 0, Inches(0.45), SLIDE_W, Inches(1.5)
-        tf = t.text_frame
+        inst.left, inst.top, inst.width, inst.height = 0, Inches(0.45), SLIDE_W, Inches(1.5)
+        tf = inst.text_frame
         tf.word_wrap = True
         tf.vertical_anchor = MSO_ANCHOR.MIDDLE
         tf.text = ""
@@ -2550,9 +2553,7 @@ def _student_title_slide(prs, deck):
     bar.line.fill.background()
     bar.shadow.inherit = False
     if main:
-        if lines:
-            box = s.shapes.add_textbox(Inches(0.79), Inches(top + 0.2), Inches(11.75), Inches(1.7 if logo else 2.2))
-        else:      # no institution lines: the topic is the slide's title, where the topic goes
+        if True:   # the topic is the slide's title, where the topic goes
             box = t
             box.left, box.top, box.width, box.height = Inches(0.79), Inches(top + 0.2), Inches(11.75), Inches(1.7 if logo else 2.2)
             bp = box.text_frame._txBody.find(qn("a:bodyPr"))

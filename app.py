@@ -6744,7 +6744,7 @@ def add_cors_headers(resp):
     # were refused by every browser before they reached the server, since 3.x: the tests' stand-in server allowed them.
     resp.headers["Access-Control-Allow-Methods"] = "POST, GET, PUT, PATCH, DELETE, OPTIONS"
     resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Device, X-Collect-Key"      # 4.9: X-Device (sent with /api/auth/me since 4.1) was refused by browsers; 7.5: a survey's collecting key
-    resp.headers["Access-Control-Expose-Headers"] = "X-Batch-Summary, X-Docente-Note, X-Size-Info, Retry-After"   # 7.9: how long a "busy" asks the app to wait
+    resp.headers["Access-Control-Expose-Headers"] = "X-Batch-Summary, X-Docente-Note, X-Size-Info, Retry-After, Content-Length"   # 7.9: how long a "busy" asks the app to wait
     # 3.11: the browser may remember a preflight's answer for two hours (it asked before almost every request)
     if request.method == "OPTIONS":
         resp.headers["Access-Control-Max-Age"] = "7200"
@@ -8921,6 +8921,47 @@ def handout_fig(name):
         return jsonify({"error": "That drawing isn't in the Research Book."}), 404
     r = app.response_class(data, mimetype="image/png")
     r.headers["Cache-Control"] = "private, max-age=86400"
+    return r
+
+
+# 11.5: the Research Book as its finished PDF (204 pages, with its drawings), for people who own the book. Printing the
+# book from a new window didn't work in the installed iPhone app (it stayed on "Getting the Research Book ready…"), so the
+# app now downloads this file and saves or shares it. Kept locked like the text (handout/research-book.pdf.enc, the same key).
+_HANDOUT_PDF = None
+
+
+def _handout_pdf():
+    global _HANDOUT_PDF
+    if _HANDOUT_PDF is not None:
+        return _HANDOUT_PDF
+    base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "handout")
+    plain = os.path.join(base, "research-book.pdf")
+    try:
+        if os.path.exists(plain):  # local tests only; never committed (.gitignore)
+            with open(plain, "rb") as fh:
+                _HANDOUT_PDF = fh.read()
+        elif HANDOUT_KEY and os.path.exists(os.path.join(base, "research-book.pdf.enc")):
+            from cryptography.fernet import Fernet
+            with open(os.path.join(base, "research-book.pdf.enc"), "rb") as fh:
+                _HANDOUT_PDF = Fernet(HANDOUT_KEY.encode()).decrypt(fh.read())
+    except Exception as e:
+        logger.warning(f"Handout: couldn't unlock the Research Book PDF ({e.__class__.__name__}).")
+    return _HANDOUT_PDF
+
+
+@app.route("/api/handout/pdf", methods=["GET", "OPTIONS"])
+@limiter.limit("30 per hour", key_func=_account_or_ip_key)
+@auth_required
+def handout_pdf():
+    if not _handout_owned(request.current_user):
+        return jsonify({"error": "The PDF opens once the Research Book is yours."}), 402
+    data = _handout_pdf()
+    if not data:
+        return jsonify({"error": "The PDF isn't ready yet. Please try again later."}), 503
+    r = app.response_class(data, mimetype="application/pdf")
+    r.headers["Content-Disposition"] = 'attachment; filename="Research Book.pdf"'
+    r.headers["Content-Length"] = str(len(data))
+    r.headers["Cache-Control"] = "private, no-store"
     return r
 
 

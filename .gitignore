@@ -2,3 +2,4 @@ handout/*.md
 __pycache__/
 handout/*.png
 handout/fig/*.png
+handout/*.pdf
