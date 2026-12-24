@@ -26,6 +26,7 @@ Each file prints PASS/FAIL lines and ends with ALL PASS (exit code 0) or a count
 - `python tests/test_voices91.py` — slide designs' type and Morph motions (no database).
 - `python tests/test_analyze90.py` — the analyses (numpy, scipy, statsmodels).
 - `python tests/test_server90.py` — handout sale, sign-in with an emailed code, research plans.
+- `python tests/test_accounts116.py` — accounts from sign-up to logging out, one check for each thing an account's owner can count on.
 - `python tests/test_feedback92.py` — rating Ramz's answers, and the owner's summary.
 
 The server tests need a throwaway Postgres in `TEST_DATABASE_URL` (never the real database) and, for the

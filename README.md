@@ -35,7 +35,7 @@ Keys and passwords go **only** into Render's Environment page — never into a f
 | `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | Meetings (they stay switched off until all three are set). |
 | `APPLE_*`, `GOOGLE_PLAY_*`, `GOOGLE_RTDN_TOKEN` | Purchases in the store apps. |
 | `FRONTEND_URL` | Optional: the app's address in emails (default `https://getdocente.vercel.app`). |
-| `EXTRA_ALLOWED_ORIGINS` | Optional: a custom domain for the app (any `*.vercel.app` address is already accepted). |
+| `EXTRA_ALLOWED_ORIGINS` | Needed when the app gets a custom domain: its address, such as `https://example.com` (several: with commas). The app's own Vercel addresses and previews are already accepted. |
 | `PROMO_PRO_UNTIL` | Optional: free Pro for everyone until this date and time (`off` to stop). |
 | `SOFFICE_AT_ONCE` | Optional: LibreOffice conversions at the same time (default 1, for a 512 MB server). |
 
