@@ -10,6 +10,9 @@ os.environ.update(DATABASE_URL=os.environ.get("TEST_DATABASE_URL", "postgresql:/
                   FRONTEND_URL="https://acadhome.vercel.app", ANTHROPIC_API_KEY="x")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import app as A
+class Now(A._threading.Thread):                # 11.6: an emailed code goes out beside the answer; here it goes at once
+    def start(self): self.run()
+A._threading = type("T", (), {**vars(A._threading), "Thread": Now})
 sent = []
 A.send_email = lambda to, subj, body, html=None: sent.append((to, subj, body))
 A._email_paused = lambda: False
@@ -24,8 +27,9 @@ r = c.post("/api/auth/signup", json={"name": "Ama Test", "email": "ama@example.c
 ok(r.status_code == 200, "signup %s" % r.status_code)
 tok = r.get_json()["token"]
 ok(r.get_json()["verify"]["required"] is True, "signup needs a code")
+# 11.6: the answer is the same with an account and without one, so it no longer tells who has an account
 r = c.post("/api/auth/email-code", json={"email": "nobody@example.com"})
-ok(r.status_code == 404 and r.get_json().get("no_account"), "unknown email 404")
+ok(r.status_code == 200 and r.get_json()["ticket"] and not any(m[0] == "nobody@example.com" for m in sent), "an unknown email: the same answer, and no email")
 r = c.post("/api/auth/email-code", json={"email": "not an email"})
 ok(r.status_code == 400, "bad email 400")
 n0 = len(sent)
@@ -47,7 +51,8 @@ with conn.cursor() as cur:
     cur.execute("UPDATE users SET two_step = TRUE WHERE email = 'ama@example.com'")
 conn.commit(); conn.close()
 r = c.post("/api/auth/email-code", json={"email": "ama@example.com"})
-ok(r.status_code == 409 and r.get_json().get("password_needed"), "two-step needs password")
+ok(r.status_code == 200 and not re.search(r"\d{6}", sent[-1][1]) and "password" in sent[-1][2], "two-step needs password: the email says so, with no code (11.6)")
+ok(c.post("/api/auth/login-code", json={"ticket": r.get_json()["ticket"], "code": "000000"}).status_code == 400, "and no code opens it")
 conn = A.get_db()
 with conn.cursor() as cur:
     cur.execute("UPDATE users SET two_step = FALSE WHERE email = 'ama@example.com'")
