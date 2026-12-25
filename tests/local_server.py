@@ -4,6 +4,7 @@ Local Postgres with made-up accounts; no real email (codes are written to /tmp/x
 model calls answer with a fixed text that cites two papers. Never point it at the real database.
 Run: TEST_DATABASE_URL=... python tests/local_server.py   (listens on 127.0.0.1:5092)
 """
+import shutil
 import os, sys, json, re, time
 os.environ.update(DATABASE_URL=os.environ.get("TEST_DATABASE_URL", "postgresql://pgt@/ah?host=/tmp&port=5544"), SECRET_KEY="t"*40, EMAIL_ADDRESS="codes@example.com",
                   BREVO_API_KEY="x", EMAIL_LOGIN_CHECK="off", PAYSTACK_SECRET_KEY="sk_test_x", PAYSTACK_PUBLIC_KEY="pk_test_x",
@@ -38,6 +39,10 @@ LIVE = [
         '[[NEXT: Make it more formal | Make it shorter | Add a reason]]'),
     (r"plan my|revision plan|timetable", 'Five short steps are enough for this week.\n\n- [ ] Read the photosynthesis notes\n- [ ] Draw the two stages from memory\n- [ ] Answer ten past questions\n- [ ] Go over the ones you missed\n- [ ] Explain it aloud to a friend\n\nStart with the drawing if you have only twenty minutes.\n\n[[NEXT: Give each step a day | Add a rest day | What should I do first?]]'),
     (r"help me revise|teach me", 'I can start wherever you are.\n\nHow well do you know this topic?\n[[CHOICES: It is new to me | I know the basics | Exam is this week]]'),
+    (r"which comes first", 'The light reactions come first.\n\nThey catch the energy, and the Calvin cycle spends it. No light, no energy to spend, so the second stage soon stops too.\n\n[[NEXT: What happens at night? | Quiz me on the stages]]'),
+    (r"at night", 'At night the light reactions stop.\n\nThe leaf still breathes, so it uses some of the sugar it made by day. That is why a plant needs more day than night to grow.\n\n[[NEXT: Which comes first? | Quiz me on the stages]]'),
+    (r"equation", 'Here it is in words first.\n\nCarbon dioxide and water, with light, become sugar and oxygen.\n\n6CO₂ + 6H₂O → C₆H₁₂O₆ + 6O₂\n\n[[NEXT: Why six of each? | Quiz me on the stages]]'),
+    (r"my notes", 'Your notes have the two stages, and one thing is missing.\n\n**What you have:** light reactions in the thylakoids, then the Calvin cycle in the stroma.\n\n**What to add:** the energy that joins them. The first stage makes it, and the second one spends it.\n\n[[NEXT: Quiz me on my notes | Make them shorter]]'),
     (r"latest|news|today", None),
 ]
 
@@ -103,5 +108,16 @@ A.app.view_functions["quiz_generate_endpoint"] = _made(lambda d: {"questions": Q
 A.app.view_functions["study_notes_endpoint"] = _made(lambda d: {"kind": d.get("kind") or "sheet", "name": _KIND.get(d.get("kind"), "Revision sheet"), "title": "Photosynthesis", "notes": "# Photosynthesis\n\n## The two stages\n- Light reactions\n- The Calvin cycle"})
 A.app.view_functions["summarize_endpoint"] = _made(lambda d: {"title": "Photosynthesis", "slides": [{"header": "The two stages", "bullets": ["Light reactions", "The Calvin cycle"]}] * 3})
 A.app.view_functions["slides_draft_endpoint"] = _made(lambda d: {"deck": {"title_slide": {"main": "Photosynthesis"}, "slides": [{"kind": "content", "title": "The two stages", "list_style": "bullets", "bullets": [{"text": "Light reactions", "level": 0}]}] * 4}, "references": []})
+# Words in photos: where this machine has no reader (tesseract), a photo named "notes..." holds these words and any other holds none.
+if not shutil.which("tesseract"):
+    _read = A.extract_text
+    def _photo(path, ext):
+        if ext in ("jpg", "jpeg", "png", "webp", "heic"):
+            time.sleep(3 if "slowly" in (A.request.files["file"].filename or "").lower() else 0.6)
+            if "notes" in (A.request.files["file"].filename or "").lower():
+                return "The two stages of photosynthesis\nLight reactions happen in the thylakoids and split water.\nThe Calvin cycle builds sugar in the stroma."
+            raise A.ConversionError("No readable text was found in that photo. A sharp, well-lit photo taken straight on works best.")
+        return _read(path, ext)
+    A.extract_text = _photo
 A.limiter.enabled = False      # only here: the checks ask more in a minute than a person does in an hour
-A.app.run(host="127.0.0.1", port=5092, debug=False, threaded=True)
+A.app.run(host="127.0.0.1", port=int(os.environ.get("PORT") or 5092), debug=False, threaded=True)
