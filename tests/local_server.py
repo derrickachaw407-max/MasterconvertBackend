@@ -35,6 +35,8 @@ LIVE = [
     (r"check me|quiz me on the stages|test me", 'Three quick ones.\n\n```quiz\nQ: Where do the light reactions happen?\nA) In the stroma\nB) In the thylakoids\nC) In the nucleus\nAnswer: B\nWhy: The green pigment that catches light sits in the thylakoids.\n\n'
         'Q: What does the Calvin cycle build?\nA) Sugar\nB) Oxygen\nC) Water\nAnswer: A\nWhy: It joins carbon dioxide into sugar with the energy already caught.\n\n'
         'Q: Which gas leaves the leaf?\nA) Carbon dioxide\nB) Nitrogen\nC) Oxygen\nAnswer: C\nWhy: Splitting water lets oxygen go.\n```\n\n[[NEXT: Go over what I missed | Ask me harder ones]]'),
+    (r"^make it shorter", 'Three lines now.\n\n```draft Extension for my biology report\nDear Dr Mensah,\n\nMay I hand in my biology report on Friday by 5 pm? The discussion needs two more days.\n\nKind regards,\nAma\n```\n'
+        '[[NEXT: Make it more formal | Add a reason]]'),
     (r"email|letter", 'Here it is, short and polite.\n\n```draft Extension for my biology report\nDear Dr Mensah,\n\nMay I have two more days for my biology report? I have finished the results, and the discussion still needs work.\n\nI can hand it in on Friday by 5 pm.\n\nKind regards,\nAma\n```\n\n'
         '[[NEXT: Make it more formal | Make it shorter | Add a reason]]'),
     (r"plan my|revision plan|timetable", 'Five short steps are enough for this week.\n\n- [ ] Read the photosynthesis notes\n- [ ] Draw the two stages from memory\n- [ ] Answer ten past questions\n- [ ] Go over the ones you missed\n- [ ] Explain it aloud to a friend\n\nStart with the drawing if you have only twenty minutes.\n\n[[NEXT: Give each step a day | Add a rest day | What should I do first?]]'),
