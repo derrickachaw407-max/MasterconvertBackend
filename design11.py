@@ -129,12 +129,17 @@ def _mended(options, r):
     return out + rest
 
 
+def _bare(t):
+    """the question with the pairs that are one thing taken out (fixed pairs, "between … and …", two names)"""
+    bare = _PAIR_RX.sub(" ", t)
+    bare = re.sub(r"\bbetween\s+\S+(?:\s+\S+){0,4}?\s+and\s+\S+|\bentre\s+\S+(?:\s+\S+){0,4}?\s+(?:y|et|e)\s+\S+", " ", bare, flags=re.I)
+    return re.sub(r"\b[A-Z][a-z]+\s+(?:and|y|et|e)\s+[A-Z][a-z]+\b", " ", bare)              # (two names)
+
+
 def _advise(add, q, kind, opts):
     t = q["text"]
     qid = q.get("id")
-    bare = _PAIR_RX.sub(" ", t)
-    bare = re.sub(r"\bbetween\s+\S+(?:\s+\S+){0,4}?\s+and\s+\S+|\bentre\s+\S+(?:\s+\S+){0,4}?\s+(?:y|et|e)\s+\S+", " ", bare, flags=re.I)
-    bare = re.sub(r"\b[A-Z][a-z]+\s+(?:and|y|et|e)\s+[A-Z][a-z]+\b", " ", bare)              # (two names)
+    bare = _bare(t)
     if kind in ("scale", "one") and _AND.search(bare) and not (kind == "one" and len(opts) > 2 and re.search(r"\bor\b", bare) and not re.search(r"\band\b", bare)):
         two = _split(t)
         add("two things", qid, say("“{q}” may ask two things at once. Someone who thinks one but not the other can’t answer it.", q=t[:120]), {"split": two} if two else None,
@@ -245,6 +250,10 @@ def guide_advice(questions):
             add("leading", i, say("“{q}” leans towards one answer (“{w}”), so people may agree to please you.", q=t[:120], w=m.group(0).strip()[:40]), None, say("Ask it evenly, such as “What effect, if any, does … have on …?”"))
         if t.count("?") >= 2:
             add("two things", i, say("“{q}” asks more than one question. People will answer the last one.", q=t[:120]), None, say("Ask one, and keep the other as a follow-up."))
+        elif _CLOSED.search(t) and _AND.search(_bare(t)):     # a yes-or-no question about two things: someone who feels one way about each can't answer
+            two = _split(t)
+            add("two things", i, say("“{q}” may ask two things at once. Someone who thinks one but not the other can’t answer it.", q=t[:120]), {"split": two} if two else None,
+                say("Ask them as two questions."))
     if len(qs) > 15:
         add("time", None, say("{n} main questions are a lot for one interview. Most people talk well for about an hour.", n=len(qs)), None, say("Keep 6 to 12 main questions, with follow-ups under them."))
     return out[:40]
