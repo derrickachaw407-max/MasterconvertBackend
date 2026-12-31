@@ -186,6 +186,9 @@ st, r = call("/api/surveys/advice", {"form": good}, None, TOKEN)
 check("a good question gets no complaint", st == 200 and not [x for x in r.get("advice") or [] if x.get("q") == "0_0"], (st, r))
 st, r = call("/api/surveys/advice", {"guide": ["Do you like your job?", "Tell me about a normal day at work."]}, None, TOKEN)
 check("a closed interview question is pointed out", st == 200 and bool(r.get("advice")), (st, r))
+st, r = call("/api/surveys/advice", {"guide": ["Do you like your job and your manager?", "Tell me about your work and your family.", "Is there a difference between day and night shifts?"]}, None, TOKEN)
+k = [(x.get("q"), x.get("kind")) for x in r.get("advice") or []]
+check("a yes-or-no interview question about two things is pointed out, an open one and a fixed pair are not", st == 200 and (0, "two things") in k and not [q for q, kind in k if kind == "two things" and q != 0], (st, k))
 
 # ---- how sure a report is: more and better papers must never be rated lower, and four small ones are never "strong"
 paper = lambda n, design, people, answer="yes": {"n": n, "design": design, "people": people, "answer": answer, "read": "paper", "year": 2024, "cited": True}
