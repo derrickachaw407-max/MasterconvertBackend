@@ -174,6 +174,8 @@ def clean_plan(raw):
         # who it is written for (their level, their field), and anything the person said it must follow
         "about": _line(raw.get("about"), 200),
         "notes": _line(raw.get("notes"), 600),
+        # 12.0: the ethics choices answered once on the Research page (clean_ethics); the consent form follows them
+        "eth": clean_ethics(raw.get("eth")),
     }
     for a in (raw.get("authors") if isinstance(raw.get("authors"), list) else [])[:12]:
         if isinstance(a, dict):
@@ -640,6 +642,37 @@ _ADULT_OF = re.compile(r"\b(?:mothers?|fathers?|parents?|caregivers?|care-givers
                        re.I)
 
 
+# ---------------------------------------------------------------- 12.0: ethics, answered once
+# The owner, 31 Dec 2026 18:07 ("How can I make the entire research features highly ethical and extremely easy to use?") and
+# 1 Jan 2027 11:12 ("Yes do it"): a few choices on the Research page (who takes part, extra care, how they agree, recording,
+# names, the ethics committee's approval, how long the data are kept) write the ethics section, the information sheet and
+# consent form, the survey's consent text and the interview's permission step. Here: the consent form of a proposal's Word
+# file follows them. A missing approval is said as "will be sought", never a reason to stop.
+ETH_WHO = ("adults", "children", "both", "none")
+ETH_CARE = ("sensitive", "patients", "own")
+ETH_CONSENT = ("written", "spoken", "online", "none")
+ETH_REC = ("audio", "video", "photos")
+ETH_NAMES = ("anon", "codes", "named")
+ETH_APPR = ("approved", "applied", "notyet", "notneeded")
+
+
+def clean_ethics(raw):
+    """The ethics choices as the app sends them, made safe; {} when none was made."""
+    raw = raw if isinstance(raw, dict) else {}
+    one = lambda k, ok: raw.get(k) if raw.get(k) in ok else ""
+    many = lambda k, ok: [x for x in ok if x in (raw.get(k) if isinstance(raw.get(k), list) else [])]
+    e = {"who": one("who", ETH_WHO), "care": many("care", ETH_CARE), "consent": one("consent", ETH_CONSENT), "rec": many("rec", ETH_REC),
+         "names": one("names", ETH_NAMES), "appr": one("appr", ETH_APPR), "body": _line(raw.get("body"), 160).strip(" ."),
+         "num": _line(raw.get("num"), 60).strip(" ."), "keep": _line(raw.get("keep"), 80).strip(" .")}
+    return {k: v for k, v in e.items() if v}
+
+
+def _rec_words(rec):
+    words = {"audio": "audio-recorded", "video": "video-recorded", "photos": "photographed"}
+    got = [words[r] for r in ETH_REC if r in rec]
+    return got[0] if len(got) == 1 else ", ".join(got[:-1]) + " and " + got[-1] if got else ""
+
+
 def minors(plan):
     """Do the participants include children (under 18)? From who will be studied (or, when that isn't given, the title):
     pupils, children, adolescents, secondary-school students; not the adults around them ("mothers of children under
@@ -650,7 +683,7 @@ def minors(plan):
 
 def ethics_gaps(plan, ethics):
     """What chapter three's ethics section leaves out for children: ["parent", "assent"] (empty when nothing)."""
-    if not minors(plan):
+    if not (minors(plan) or (plan.get("eth") or {}).get("who") in ("children", "both")):
         return []
     t = str(ethics or "")
     out = []
@@ -667,10 +700,15 @@ ETHICS_MINORS_ASK = ("Write ONLY the ⟦ethics⟧ section again, after its marke
                      "when a parent has agreed, and that permission will be obtained from the setting; keep the rest of the section.")
 
 
-def consent(plan):
+def consent(plan, _kids=None):
     """The informed consent form: [(heading or "", paragraph)]. Standard wording, filled with what the person gave; a
     line they didn't give (a contact) is left as a line to write on, never made up. For children (6.6, round 64): the
     form speaks to a parent or guardian, and the child gives assent."""
+    eth0 = plan.get("eth") or {}
+    if _kids is None and eth0.get("who") == "both":
+        # 12.0: adults and children take part: a form for the adults, then one for the parents of those under 18
+        ad, ch = consent(plan, False), consent(plan, True)
+        return [("For adult participants", ad[0][1])] + ad[1:] + [("For parents or guardians of participants under 18", ch[0][1])] + ch[1:]
     who = "we" if how_many(plan) > 1 else "I"
     Who = who.capitalize()
     are = "are" if who == "we" else "am"
@@ -686,6 +724,74 @@ def consent(plan):
     task = ("take part in an interview" if plan.get("instrument") in ("interview", "focus_group") else
             "complete a questionnaire and, if you agree, take part in a short interview" if plan.get("instrument") == "questionnaire_interview" else
             "complete %s" % instrument)
+    eth = plan.get("eth") or {}
+    if not eth:
+        return _consent_plain(plan, who, Who, are, lead, task, minutes, contact, sup)
+    # 12.0: the form follows the ethics choices; every line the person didn't choose stays as the standard form has it
+    kids = (minors(plan) or eth.get("who") in ("children", "both")) if _kids is None else _kids
+    you, your = ("your child", "your child’s") if kids else ("you", "your")
+    rec = _rec_words(eth.get("rec") or [])
+    ask = "%s will be asked to %s. This will take about %s%s." % ("Your child" if kids else "You", task, minutes,
+                                                              ", at a time that does not disturb lessons or care" if kids else " of your time")
+    if rec:
+        ask += (" With %s permission, the session will be %s so that what is said is kept correctly. %s may say no to this and still "
+                "take part." % ("your" if not kids else "your and your child’s", rec, "You" if not kids else "You or your child"))
+    names = eth.get("names")
+    conf = ("No name is asked, and nothing that could identify %s will appear in any report of the study." % you if names == "anon" else
+            "%s name will be replaced with a code, and the list that links codes to names will be kept apart and seen only by the research team."
+            % your.capitalize() if names == "codes" else
+            "%s name will appear in a report only if %s agree to it in writing; otherwise a code is used." % (your.capitalize(), "you" if not kids else "you and your child")
+            if names == "named" else
+            "%s answers will be kept confidential. No name, index number or other detail that could identify %s will appear in any report of the study." % (your.capitalize(), you))
+    keep = (" It will be kept for %s, then destroyed." % eth["keep"]) if eth.get("keep") else ""
+    conf += " The information will be stored securely, will be seen only by the research team, and will be used for academic purposes only." + keep
+    risk = "There are no known risks in taking part beyond those of everyday life."
+    if "sensitive" in (eth.get("care") or []):
+        risk = ("Some questions are about personal matters. %s may skip any of them or stop at any time, and the researcher can say where "
+                "to find support." % ("You" if not kids else "Your child"))
+    risk += (" %s will receive no payment or direct benefit, but the answers will help to improve understanding of the subject of the study."
+             % ("Your child" if kids else "You"))
+    if "own" in (eth.get("care") or []):
+        risk += " Taking part or not will not affect %s marks, grades, care or work in any way." % your
+    appr = eth.get("appr")
+    body = eth.get("body") or "the institution’s ethics committee"
+    approval = ("This study has been approved by %s%s." % (body, " (approval number %s)" % eth["num"] if eth.get("num") else "") if appr == "approved" else
+                "Approval for this study has been sought from %s, and no information will be collected until it is given." % body if appr == "applied" else
+                "Approval for this study will be sought from %s, and no information will be collected until it is given." % body if appr == "notyet" else "")
+    out = [("", ("Dear parent or guardian. %s. %s %s inviting your child to take part in a research study titled “%s”." if kids else
+                 "%s. %s %s inviting you to take part in a research study titled “%s”.") % (lead, Who, are, plan.get("title") or "")),
+           ("Purpose of the study", (plan.get("general") or "").replace("To ", "The study aims to ", 1) if plan.get("general") else "The purpose of the study will be explained to you by the researcher."),
+           ("Voluntary participation", ("Your child’s taking part is entirely voluntary. You or your child may refuse, your child may decline to answer any question, and you or your "
+                                        "child may withdraw from the study at any time without giving a reason and without any penalty.") if kids else
+            "Taking part is entirely voluntary. You may refuse to take part, decline to answer any question, or withdraw from the study at any time without giving a reason and without any penalty."),
+           ("What your child will be asked to do" if kids else "What you will be asked to do", ask),
+           ("Confidentiality", conf),
+           ("Risks and benefits", risk)]
+    if approval:
+        out.append(("Ethical approval", approval))
+    if kids:
+        out.append(("Your child’s agreement", "The study will also be explained to your child in words they understand, and your child will be asked to agree. A child who does not "
+                                              "want to take part will not be included, even when a parent or guardian has agreed. A participant aged 18 or over signs for themselves."))
+    out.append(("Questions", "If you have any question about the study, please contact the researcher%s at %s.%s" % ("s" if who == "we" else "", contact, sup)))
+    how = eth.get("consent")
+    if kids:
+        out.append(("Consent of the parent or guardian", "I am the parent or guardian of the child named below. I have read and understood the information above, my questions "
+                                                         "have been answered, and I agree that my child may take part in this study."
+                    + (" I agree that the session may be %s: Yes / No." % rec if rec else "")))
+        out.append(("Assent of the child", "The study has been explained to me. I know that I can stop at any time, and I agree to take part."))
+    elif how == "spoken":
+        out.append(("Consent given aloud", "The researcher read this information to me, my questions were answered, and I agreed aloud to take part."
+                    + (" I agreed that the session may be %s." % rec if rec else "") + " The researcher signs below to record it."))
+    elif how == "online":
+        out.append(("Consent", "I have read the information above. By ticking the box and going on, I agree to take part in this study."))
+    else:
+        out.append(("Consent", "I have read and understood the information above. My questions have been answered, and I agree to take part in this study."
+                    + (" I agree that the session may be %s: Yes / No." % rec if rec else "")))
+    return out
+
+
+def _consent_plain(plan, who, Who, are, lead, task, minutes, contact, sup):
+    """The consent form as it was before 12.0 (no ethics choices made)."""
     if minors(plan):
         return [
             ("", "Dear parent or guardian. %s. %s %s inviting your child to take part in a research study titled “%s”." % (lead, Who, are, plan.get("title") or "")),

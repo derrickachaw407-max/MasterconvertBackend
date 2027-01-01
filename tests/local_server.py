@@ -76,7 +76,80 @@ def _fake(payload, timeout, feature=None, on_text=None, on_search=None, on_step=
                 time.sleep(pace)
     return {"content": [{"type": "text", "text": text}], "usage": {"input_tokens": 100, "output_tokens": 120},
             "stop_reason": "end_turn", "model": payload.get("model", "x")}
-A._ai_send = lambda payload, timeout, feature=None: _fake(payload, timeout, feature)
+# Manual research writing (/api/guide/statements) on made-up papers: the paper search gives 22 made-up papers, and the
+# writer and the two checks answer as the real ones would, from those papers alone. A few statements are dropped by the
+# first check and one by the second, so the app is seen with what passes. Nothing here is a real paper or a real answer.
+_GF = [  # surname, first name, group, place, n, minutes, share, year
+    ("Okafor", "Chidi", "secondary school pupils", "a coastal city", 412, 38, 61, 2021), ("Lindqvist", "Maja", "university students", "a northern town", 530, 27, 48, 2022),
+    ("Haddad", "Rami", "nurses on rotating shifts", "two district hospitals", 188, 44, 57, 2020), ("Moreau", "Elise", "adolescents aged 13 to 17", "a rural district", 296, 31, 66, 2023),
+    ("Tanaka", "Ren", "office workers", "a large metropolitan area", 640, 22, 39, 2019), ("Silva", "Bruna", "first-year medical students", "a teaching hospital", 221, 35, 54, 2022),
+    ("Kowalski", "Adam", "older adults", "community centres", 174, 18, 29, 2021), ("Mensah", "Efua", "senior high school students", "a mid-sized town", 358, 41, 63, 2024),
+    ("Rossi", "Luca", "young adults", "an online panel", 1022, 24, 45, 2020), ("Nguyen", "Thao", "night-shift factory workers", "an industrial zone", 265, 47, 58, 2023),
+    ("Petrov", "Ivan", "boarding school pupils", "three boarding schools", 199, 29, 52, 2021), ("Adeyemi", "Tolu", "postgraduate students", "two universities", 312, 33, 50, 2022),
+    ("Fischer", "Lena", "new parents", "a maternity clinic", 146, 21, 34, 2019), ("Ortega", "Sofia", "call-centre staff", "a business district", 233, 39, 55, 2024),
+    ("Banda", "Kondwani", "pupils aged 10 to 12", "primary schools", 287, 26, 43, 2023), ("Kim", "Jiwoo", "gamers who play at night", "an online survey", 845, 52, 71, 2022),
+    ("Dubois", "Claire", "teachers", "a school network", 204, 19, 37, 2020), ("Osei", "Kwame", "commercial drivers", "a transport union", 167, 36, 49, 2021),
+    ("Ahmed", "Sara", "pregnant women", "an antenatal clinic", 158, 17, 31, 2024), ("Walsh", "Aoife", "athletes", "a sports academy", 121, 23, 40, 2023),
+    ("Costa", "Rui", "retail workers", "a shopping centre", 244, 28, 46, 2022), ("Ibrahim", "Musa", "undergraduate nursing students", "a nursing college", 276, 34, 59, 2024),
+]
+_GP = []
+for _i, (_sn, _fn, _grp, _pl, _n, _m, _sh, _y) in enumerate(_GF):
+    _GP.append({"title": "Phone use in bed and sleep among %s in %s" % (_grp, _pl), "authors": ["%s %s" % (_fn, _sn), "Example Author%d" % _i],
+                "year": _y, "venue": "Example Journal of Sleep Studies", "doi": "10.5555/example.%d.%02d" % (_y, _i + 1),
+                "url": "https://example.org/papers/%02d" % (_i + 1), "pdf": "https://example.org/papers/%02d.pdf" % (_i + 1), "kind": "article",
+                "abstract": ("This cross-sectional study surveyed %d %s in %s. " % (_n, _grp, _pl)
+                             + "Participants who used a phone in bed slept %d minutes less on weeknights than those who did not. " % _m
+                             + "In total, %d%% reported using a phone in bed on most nights. " % _sh
+                             + "Phone use in bed was associated with poorer self-rated sleep quality. "
+                             + "The authors suggest that bedtime phone routines may be a useful target for sleep advice in this group.")})
+_GS = {}
+def _guide_fake(payload, feature):
+    said = ""
+    for m in payload.get("messages") or []:
+        if m.get("role") == "user":
+            said = m["content"] if isinstance(m["content"], str) else " ".join(str(b.get("text") or "") for b in m["content"])
+    sysw = json.dumps(payload.get("system") or "")
+    if feature == "guide" and "\nPapers:\n" in said:
+        nums = [int(x) for x in re.findall(r"^\[(\d+)\] ", said, re.M)]
+        out = []
+        for k in nums:
+            sn, fn, grp, pl, n, mi, sh, y = _GF[[x["title"] for x in _GP].index(re.search(r"^\[%d\] \S.*?\) (.*?) \(" % k, said, re.M).group(1))]
+            a = "Bedtime phone users slept about %d fewer minutes on weeknights, in a study of %s (%s)." % (mi, grp, pl)
+            b = "Most nights, %d%% of the %s surveyed in %s kept a phone with them in bed." % (sh, grp, pl)
+            out.append({"paper": k, "paraphrase": a, "kind": "finding"}); _GS[a] = (k, 1)
+            if len(out) < 26 and k % 3:
+                out.append({"paper": k, "paraphrase": b, "kind": "context" if k % 2 else "evidence"}); _GS[b] = (k, 2)
+        out = sorted(out[:26], key=lambda x: {"context": 0, "evidence": 1, "finding": 2}[x["kind"]])
+        return json.dumps({"statements": out})
+    if feature == "guide-check":
+        sents = re.findall(r"^(\d+)\. (.+)$", said.split("SENTENCES:")[-1], re.M)
+        res = []
+        for n, t in sents:
+            k, si = _GS.get(t.strip(), (None, None))
+            if k is None or int(n) % 9 == 0:
+                res.append({"n": int(n), "drop": True})
+            else:
+                res.append({"n": int(n), "cite": [{"p": k, "s": ["S%d-0" % k, "S%d-%d" % (k, si)], "v": "full"}]})
+        return json.dumps({"sentences": res})
+    if feature == "guide-verify":
+        items = re.findall(r"^(\d+)\. SENTENCE:", said, re.M)
+        return json.dumps({"items": [{"n": int(n), "v": "no" if int(n) == 5 else "ok", "why": "the quotes give another group"} for n in items]})
+    return None
+_real_search = A.search_papers
+def _search(query, max_results=8, **kw):
+    if re.search(r"\bphone\b.*\bsleep|\bsleep\b.*\bphone", str(query), re.I):
+        ex = kw.get("since")
+        return [dict(p) for p in _GP if not ex or p["year"] >= ex][:max_results], None
+    return _real_search(query, max_results=max_results, **kw)
+A.search_papers = _search
+def _send(payload, timeout, feature=None):
+    t = _guide_fake(payload, feature) if str(feature or "").startswith("guide") and feature != "guide-outline" else None
+    if t is not None:
+        time.sleep(float(os.environ.get("GUIDE_WAIT") or 0.5))
+        return {"content": [{"type": "text", "text": t}], "usage": {"input_tokens": len(json.dumps(payload)) // 4, "output_tokens": len(t) // 4},
+                "stop_reason": "end_turn", "model": payload.get("model", "x")}
+    return _fake(payload, timeout, feature)
+A._ai_send = _send
 A._ai_send_stream = _fake
 # Made-up accounts for the screen checks: a person with a running Month pass, and the owner (reads answer ratings).
 _c = A.app.test_client()
