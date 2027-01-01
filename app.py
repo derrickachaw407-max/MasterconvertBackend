@@ -18293,8 +18293,13 @@ GUIDE_LONG = {"research proposal", "whole project or thesis", "methodology", "sy
 
 
 # ---------- 4.0 Guided citing: statements with real references, one tap at a time ----------
-GUIDE_STATEMENTS = 10          # suggestions in one batch
-GUIDE_PAPERS = 12              # real papers searched for one batch
+# 12.0 (the owner, 1 Jan 2027 11:12: "extend the number of statements suggestions to 20 each"): twenty in a batch (it was
+# ten). The writer is asked for more than twenty, from more papers, because both checks take out what a paper doesn't
+# fully support; when fewer pass, the app says how many the papers support (asked), and nothing is added to make twenty.
+GUIDE_STATEMENTS = 20          # suggestions in one batch, at most
+GUIDE_DRAFT = 26               # what the writer is asked for, so that twenty can pass both checks
+GUIDE_PAPERS = 20              # real papers for one batch (one per first author's surname)
+GUIDE_EXCLUDE = 200            # papers already offered in earlier batches, never offered again
 
 
 def _guide_json(raw):
@@ -18396,8 +18401,9 @@ def _c45_pick_papers(papers, known):
 @_turns("ai")
 @_once
 def guide_statements():
-    """About ten statements for one topic or subtopic, each grounded in one real, downloadable paper, with
-    the in-text citation and the reference entry in the chosen style, and a paraphrase ready to insert."""
+    """Up to twenty statements for one topic or subtopic, each grounded in one real, downloadable paper, with the in-text
+    citation and the reference entry in the chosen style, a paraphrase ready to insert, and (12.0: "show the papers with
+    the statements suggested") the paper's own sentences that support it, word for word, as the first check named them."""
     t0 = time.time()                 # (the app waits 150 s for this answer)
     data = request.get_json(silent=True) or {}
     topic = _guide_clip(data.get("topic"), 300)
@@ -18419,7 +18425,7 @@ def guide_statements():
         _yf, _yt = _yt, _yf
     since = _yf or since
     until_kw = {"until": _yt} if (_yt and _yt < _this) else {}
-    exclude = set(str(x) for x in (data.get("exclude") or [])[:60] if x)
+    exclude = set(str(x) for x in (data.get("exclude") or [])[-GUIDE_EXCLUDE:] if x)
     if not (topic or sub):
         return jsonify({"error": "Type the topic first."}), 400
     gate = _scholar_gate(request.current_user, "Manual research writing", research=True)
@@ -18435,14 +18441,14 @@ def guide_statements():
         if free_work is False:
             return _free_rest_reply()
     query = f"{topic} {sub}".strip() if sub and topic and sub.lower() not in topic.lower() else (sub or topic)
-    papers, diag = search_papers(query, max_results=GUIDE_PAPERS, since=since, kinds=kinds, **until_kw)
+    papers, diag = search_papers(query, max_results=GUIDE_PAPERS + 4, since=since, kinds=kinds, **until_kw)
     papers = [p for p in papers if (p.get("kind") or "article") in kinds]
     if len(papers) < 3 and sub:                     # the subtopic alone was too narrow: widen to the topic
-        more, _ = search_papers(topic or sub, max_results=GUIDE_PAPERS, since=since, kinds=kinds, **until_kw)
+        more, _ = search_papers(topic or sub, max_results=GUIDE_PAPERS + 4, since=since, kinds=kinds, **until_kw)
         more = [p for p in more if (p.get("kind") or "article") in kinds]
         seen = {p.get("doi") or p["title"] for p in papers}
         papers += [p for p in more if (p.get("doi") or p["title"]) not in seen]
-    papers = [p for p in papers if (p.get("doi") or p.get("url") or "") not in exclude and p.get("abstract")][:GUIDE_PAPERS]
+    papers = [p for p in papers if (p.get("doi") or p.get("url") or "") not in exclude and p.get("abstract")]
     if not papers:
         if _find12.busy(diag):
             return jsonify({"error": PAPERS_BUSY_SHORT, "busy": True}), 404      # (the status the app already shows as a message)
@@ -18452,7 +18458,7 @@ def guide_statements():
     # citation changed (2021a/2021b, initials, more names), and two such papers here could leave an "a" with no "b":
     # each surname comes once, and never one the page already has (from a different paper), so every citation in the
     # page stays right as it is
-    picked = _c45_pick_papers(papers, data.get("known"))
+    picked = _c45_pick_papers(papers, data.get("known"))[:GUIDE_PAPERS]
     if not picked:
         return jsonify({"error": "The papers found for that are by authors already cited in your page. Try other words, or a wider topic.",
                         "no_papers": True}), 404
@@ -18469,16 +18475,16 @@ def guide_statements():
     heading = sub or topic
     system = ("You help a researcher write, one evidence-based statement at a time. You are given real papers, each with a "
               "number, its citation key and its abstract. Reply with one JSON object only, no code fences: "
-              '{"statements": [{"paper": <number>, "text": "...", "paraphrase": "...", "kind": "..."}]}. '
-              f"Write {GUIDE_STATEMENTS} statements a careful academic writer could put under the heading given, in the order "
+              '{"statements": [{"paper": <number>, "paraphrase": "...", "kind": "..."}]}. '
+              f"Write {GUIDE_DRAFT} statements a careful academic writer could put under the heading given, in the order "
               "that builds the argument: context and definitions first, then findings and evidence, then limits, gaps or "
               "implications. Each statement says ONE thing the abstract of its paper actually supports; never go beyond the "
               "abstract, never invent numbers, and quote a figure only when the abstract gives it. 18 to 40 words each, plain "
               + (f"academic {lang} (numbers in digits)" if lang and lang.lower() != "english" else "academic English (or the topic's language)")
-              + ", no citation inside the text (the app adds it). paraphrase says the "
-              "same thing in clearly different words and sentence shape, the version that will go into the document. kind is one "
-              "of: context, definition, finding, method, evidence, limitation, gap, implication. Use at least 6 different papers; "
-              "each paper at most twice. Use only the numbers given. "
+              + ", no citation inside the text (the app adds it). paraphrase is the statement in your own words and sentence "
+              "shape, never the abstract's wording, the version that will go into the document. kind is one "
+              "of: context, definition, finding, method, evidence, limitation, gap, implication. Use as many different papers "
+              "as you can, at least 10 when there are that many; each paper at most twice. Use only the numbers given. "
               # 6.5: what the check holds each statement to
               "Say exactly as much as the paper says: a link or an association is never a cause; keep the paper's own caution "
               "(\"may\", \"suggests\"); a finding belongs to the people, the place and the years that paper studied (not "
@@ -18492,7 +18498,7 @@ def guide_statements():
     user = f"Heading: {heading}" + (f"\nMain topic: {topic}" if topic and sub else "") + "\n\nPapers:\n" + "\n".join(lines)
     try:
         strong = _special(request.current_user)    # 6.2: Half year and Year: RamzAI's strongest model
-        raw = call_claude(system, user, max_tokens=3200, timeout=120, feature="guide",
+        raw = call_claude(system, user, max_tokens=4200, timeout=110, feature="guide",
                           model=_research_model() if strong else None, no_think=strong)
     except ConversionError as e:
         _refund_sage_message(request.current_user, charged_from, POINTS_RESEARCH, research=True)
@@ -18509,11 +18515,12 @@ def guide_statements():
             continue
         if not 1 <= n <= len(sources):
             continue
-        text, para = _guide_clip(x.get("text"), 600), _guide_clip(x.get("paraphrase"), 600)
-        if len(text.split()) < 6:
+        # 12.0: one wording, the one that goes in (its first version, close to the abstract, is no longer asked for: the
+        # paper's own sentences are shown beside it instead)
+        para = _guide_clip(x.get("paraphrase") or x.get("text"), 600)
+        text = para
+        if len(para.split()) < 6:
             continue
-        if len(para.split()) < 6 or para.lower() == text.lower():
-            para = text
         src = sources[n - 1]
         ab = (src.get("title") or "") + " " + " ".join(sum(_v65_sents(src), []))
         nums = _c45_numbers(text) + _c45_numbers(para)
@@ -18527,7 +18534,7 @@ def guide_statements():
                     "ref": {"text": src["ref_text"], "url": src["url"], "pdf": src.get("pdf") or None, "doi": src.get("doi") or None,
                             "key": src["citation_key"], "title": src["title"], "year": src.get("year"), "authors": src.get("authors") or [],
                             "group": src.get("group") or "", "after": src.get("ref_after") or ""}})
-        if len(out) >= GUIDE_STATEMENTS:
+        if len(out) >= GUIDE_DRAFT:
             break
     # each statement is checked against the papers by a second pass: it stays only when its own paper supports it.
     # 6.5: by that paper's own sentences that state it (labelled, and every label verified), the whole of it: every figure
@@ -18548,6 +18555,10 @@ def guide_statements():
         for i, o in enumerate(out):
             own = [c for c in dec["cite"].get(i, []) if c[0] == o["paper"]]
             if own and _v65_keep(o["paraphrase"], own, dec["doubt"].get(i, False), gby, grams, alone=True)[0]:
+                # the paper's own sentences that state it, word for word (12.0: shown with the statement; no AI call)
+                p_ = gby[o["paper"]]
+                o["quote"] = [p_["sents"][k][:600] for _pn, ks, _v in own for k in ks[:2] if 0 <= k < len(p_["sents"])][:2]
+                o["quote_abstract"] = all(k < p_.get("abs_n", 0) for _pn, ks, _v in own for k in ks)
                 kept.append(o)
                 verify.append((len(kept) - 1, o["paraphrase"], _v65_quotes(own, gby)))
         # 6.5, further: a second, independent check of each statement against its paper's sentences named for it
@@ -18556,7 +18567,7 @@ def guide_statements():
             for k, why in got[0].items():
                 logger.info(f"Manual research writing: the second check took a statement out: {why}")
             kept = [o for k, o in enumerate(kept) if k not in got[0]]
-        out = kept
+        out = kept[:GUIDE_STATEMENTS]
         for i, o in enumerate(out):
             o["id"] = f"{i + 1}"
     if len(out) < 3:
@@ -18592,7 +18603,8 @@ def guide_statements():
     return jsonify({"topic": topic, "subtopic": sub, "style": cite_plan["style"] if cite_plan else style,
                     "style_name": cite_plan["name"] if cite_plan else CITE_STYLES[style]["name"],
                     "references_title": ref_title_for(lang) or ("References" if marks else CITE_STYLES[style]["heading"]), "statements": out, "cite_marks": marks,
-                    "papers": len(sources), "points": POINTS_RESEARCH, "source_note": note, "checked": checked})
+                    "papers": len(sources), "points": POINTS_RESEARCH, "source_note": note, "checked": checked,
+                    "asked": GUIDE_STATEMENTS})
 
 
 

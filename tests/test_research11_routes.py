@@ -190,6 +190,20 @@ st, r = call("/api/surveys/advice", {"guide": ["Do you like your job and your ma
 k = [(x.get("q"), x.get("kind")) for x in r.get("advice") or []]
 check("a yes-or-no interview question about two things is pointed out, an open one and a fixed pair are not", st == 200 and (0, "two things") in k and not [q for q, kind in k if kind == "two things" and q != 0], (st, k))
 
+# ---- 12.0: manual research writing gives up to twenty statements, each with its paper's own sentences (the test copy's
+# paper search and Ramz answer with made-up papers for a topic about phones and sleep)
+st, r = call("/api/guide/statements", {"topic": "Phone use in bed and sleep quality", "style": "apa", "recent_years": 10, "exclude": []}, None, TOKEN)
+got = r.get("statements") or [] if st == 200 else []
+print("     statements:", len(got), "of", r.get("asked") if st == 200 else (st, r))
+check("a batch gives at most twenty statements and says twenty were asked for", st == 200 and 3 <= len(got) <= 20 and r.get("asked") == 20, (st, r))
+check("each statement carries its paper's own sentences, whole, with its paper's title and link", got and all(
+    s.get("quote") and all(q[:1].isupper() and q.rstrip()[-1:] in ".!?" for q in s["quote"]) and s["ref"].get("title") and (s["ref"].get("pdf") or s["ref"].get("url")) for s in got), got[:1])
+check("each paper's sentence is whole and short enough to show", got and all(isinstance(q, str) and 8 < len(q) <= 600 for s in got for q in s["quote"]), got[:1])
+seen = [s["ref"].get("doi") or s["ref"].get("url") for s in got]
+st2, r2 = call("/api/guide/statements", {"topic": "Phone use in bed and sleep quality", "style": "apa", "recent_years": 10, "exclude": seen}, None, TOKEN)
+again = [s["ref"].get("doi") or s["ref"].get("url") for s in (r2.get("statements") or [])] if st2 == 200 else []
+check("another batch never offers a paper offered before", not (set(again) & set(seen)), (st2, again))
+
 # ---- how sure a report is: more and better papers must never be rated lower, and four small ones are never "strong"
 paper = lambda n, design, people, answer="yes": {"n": n, "design": design, "people": people, "answer": answer, "read": "paper", "year": 2024, "cited": True}
 level = {}
