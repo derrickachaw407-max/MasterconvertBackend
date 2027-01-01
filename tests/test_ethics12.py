@@ -39,5 +39,11 @@ s = P.consent(P.clean_plan(dict(base, eth={"who": "adults", "consent": "spoken"}
 check("consent given aloud: the researcher records it", s[-1][0] == "Consent given aloud", s[-1])
 o = P.consent(P.clean_plan(dict(base, eth={"who": "adults", "consent": "online"})))
 check("consent online: a box to tick", "ticking the box" in o[-1][1], o[-1])
+b = P.consent(P.clean_plan(dict(base, eth={"who": "both", "consent": "written", "rec": ["audio"]})))
+hb = [h for h, _ in b]; cut = hb.index("For parents or guardians of participants under 18") if "For parents or guardians of participants under 18" in hb else -1
+check("adults and children: a form for the adults first, then one for the parents", hb[0] == "For adult participants" and cut > 0, hb)
+check("adults and children: the adults' form speaks to them and they sign for themselves",
+      cut > 0 and "Consent" in hb[:cut] and "parent" not in words(b[:cut]).lower() and hb[-2:] == ["Consent of the parent or guardian", "Assent of the child"], hb)
 print(f"\n{OK} passed, {BAD} failed")
 sys.exit(1 if BAD else 0)
+

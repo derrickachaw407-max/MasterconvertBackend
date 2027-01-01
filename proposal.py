@@ -700,10 +700,15 @@ ETHICS_MINORS_ASK = ("Write ONLY the ⟦ethics⟧ section again, after its marke
                      "when a parent has agreed, and that permission will be obtained from the setting; keep the rest of the section.")
 
 
-def consent(plan):
+def consent(plan, _kids=None):
     """The informed consent form: [(heading or "", paragraph)]. Standard wording, filled with what the person gave; a
     line they didn't give (a contact) is left as a line to write on, never made up. For children (6.6, round 64): the
     form speaks to a parent or guardian, and the child gives assent."""
+    eth0 = plan.get("eth") or {}
+    if _kids is None and eth0.get("who") == "both":
+        # 12.0: adults and children take part: a form for the adults, then one for the parents of those under 18
+        ad, ch = consent(plan, False), consent(plan, True)
+        return [("For adult participants", ad[0][1])] + ad[1:] + [("For parents or guardians of participants under 18", ch[0][1])] + ch[1:]
     who = "we" if how_many(plan) > 1 else "I"
     Who = who.capitalize()
     are = "are" if who == "we" else "am"
@@ -723,7 +728,7 @@ def consent(plan):
     if not eth:
         return _consent_plain(plan, who, Who, are, lead, task, minutes, contact, sup)
     # 12.0: the form follows the ethics choices; every line the person didn't choose stays as the standard form has it
-    kids = minors(plan) or eth.get("who") in ("children", "both")
+    kids = (minors(plan) or eth.get("who") in ("children", "both")) if _kids is None else _kids
     you, your = ("your child", "your child’s") if kids else ("you", "your")
     rec = _rec_words(eth.get("rec") or [])
     ask = "%s will be asked to %s. This will take about %s%s." % ("Your child" if kids else "You", task, minutes,
